@@ -213,16 +213,14 @@ This version has no command that asks again, so merge such a pull request yourse
 
 Which answer counts:
 
-- It comes from your login, and its first non-empty line (lines end at `
-`, `
-`, ``, U+2028 or
+- It comes from your login, and its first non-empty line (lines end at `CRLF`, `LF`, `CR`, U+2028 or
   U+2029; surrounding whitespace and letter case do not matter) is one of these:
   - `/merge` alone merges. The lines below it change nothing.
   - `/merge` followed by whitespace and more text (`/merge later`) is answered and not carried out:
     Night Shift posts a note that starts with "Not merged:", says a merge needs `/merge` alone on the
     first line and that nothing was done, and names that comment, so it is not used again.
-  - `/close`, alone or followed by text, closes. The rest of its line and the lines below, except
-    quoted (`>`) lines, are your reason.
+  - `/close` closes when it stands alone or is followed by whitespace and more text (`/close too thin`).
+    The rest of its line and the lines below, except quoted (`>`) lines, are your reason.
   - Anything else (`/merged`, `/merge.`, `/merge?`) is not a command and is ignored.
 
   Night Shift's own comments come from the same login, but none of them starts with a command, and
