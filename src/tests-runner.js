@@ -49,9 +49,9 @@ async function detect(dir) {
 			// A broken package.json is the coder's problem to find, not ours.
 		}
 		const script = pkg?.scripts?.test;
-		// A declared script wins, even the failing stub `npm init` writes: that failure is the
-		// repository's own answer, and quietly running another tool instead would hide it.
-		if (typeof script === "string" && script.trim() !== "") return "npm test";
+		// A declared script wins, even the failing stub `npm init` writes or a blank one: that result is
+		// the repository's own answer, and quietly running another tool instead would hide it.
+		if (typeof script === "string") return "npm test";
 	}
 	const pythonMarkers = ["pytest.ini", "conftest.py", "tox.ini", "setup.cfg", "setup.py", "pyproject.toml"];
 	for (const marker of pythonMarkers) {

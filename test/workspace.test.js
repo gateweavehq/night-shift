@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { lstat, mkdir, mkdtemp, readFile, readlink, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readdir, readFile, readlink, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
@@ -335,6 +335,18 @@ test("a submodule is refused by name, before any blob is fetched", async () => {
 		await assert.rejects(createWorkspace({ gateway, repo: REPO, dir }), /vendor\/lib is a submodule \(mode 160000\)/);
 		assert.ok(calls.every((c) => !c.includes("/git/blobs/")));
 	});
+});
+
+test("a symbolic link whose target is not valid UTF-8 is refused by path before any file blob is fetched", async () => {
+	for (const platform of ["win32", "linux"]) {
+		const { gateway, calls } = fakeGitHub({ ...sample, "bad/link": { content: Buffer.from([0x61, 0xff, 0x62]), mode: "120000" } });
+		await withDir(async (dir) => {
+			await assert.rejects(createWorkspace({ gateway, repo: REPO, dir, platform }), /bad\/link is a symbolic link whose target is not valid UTF-8/);
+			const fetched = calls.filter((c) => c.includes("/git/blobs/"));
+			assert.equal(fetched.length, 1, "only the link's own blob was fetched");
+			assert.deepEqual(await readdir(dir), [], "nothing was written");
+		});
+	}
 });
 
 test("a mode the workspace cannot keep is refused by name", async () => {

@@ -132,30 +132,48 @@ export async function createWorkspace({ gateway, repo, dir, branch = "main", run
 		throw new WorkspaceError(`the repository is ${totalBytes} bytes, more than the limit of ${MAX_BYTES}`);
 	}
 
-	const links = [];
-	await mapLimit(blobs, FETCH_CONCURRENCY, async (entry) => {
+	async function fetchBlob(entry) {
 		const blob = await get(`/git/blobs/${entry.sha}`);
 		const content = blob.encoding === "base64" ? Buffer.from(blob.content ?? "", "base64") : Buffer.from(blob.content ?? "", "utf8");
 		if (blobSha(content) !== entry.sha) throw new WorkspaceError(`blob ${entry.sha} for ${entry.path} did not arrive intact`);
-		if (entry.mode === SYMLINK_MODE) {
-			links.push({ entry, content });
-			return;
+		return content;
+	}
+
+	// Link targets come first, and a target that is not valid UTF-8 stops the build before any file's
+	// blob is fetched or written: the link text would be changed on the way to the disk.
+	const links = [];
+	const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+	for (const entry of blobs.filter((e) => e.mode === SYMLINK_MODE)) {
+		const content = await fetchBlob(entry);
+		let linkText;
+		try {
+			linkText = decoder.decode(content);
+		} catch {
+			throw new WorkspaceError(`${entry.path} is a symbolic link whose target is not valid UTF-8, which Night Shift cannot copy`);
 		}
-		const target = path.join(root, ...entry.path.split("/"));
-		await mkdir(path.dirname(target), { recursive: true });
-		await writeFile(target, content);
-		if (entry.mode === "100755") await chmod(target, 0o755);
-	});
+		if (linkText === "" || linkText.includes("\0")) throw new WorkspaceError(`${entry.path} is a symbolic link with an empty or unusable target`);
+		links.push({ entry, content, linkText });
+	}
+
+	await mapLimit(
+		blobs.filter((e) => e.mode !== SYMLINK_MODE),
+		FETCH_CONCURRENCY,
+		async (entry) => {
+			const content = await fetchBlob(entry);
+			const target = path.join(root, ...entry.path.split("/"));
+			await mkdir(path.dirname(target), { recursive: true });
+			await writeFile(target, content);
+			if (entry.mode === "100755") await chmod(target, 0o755);
+		},
+	);
 
 	// Links come last: a link never takes the place of a directory that a file needs. Where the disk
 	// cannot hold a link (Windows), the file holds the link text and git is told it is a link.
 	const nativeLinks = platform !== "win32";
-	for (const { entry, content } of links) {
+	for (const { entry, content, linkText } of links) {
 		const target = path.join(root, ...entry.path.split("/"));
 		await mkdir(path.dirname(target), { recursive: true });
 		if (nativeLinks) {
-			const linkText = content.toString("utf8");
-			if (linkText === "" || linkText.includes("\0")) throw new WorkspaceError(`${entry.path} is a symbolic link with an empty or unusable target`);
 			await symlink(linkText, target);
 		} else {
 			await writeFile(target, content);

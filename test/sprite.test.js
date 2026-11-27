@@ -55,6 +55,41 @@ test("checkpoint reads the id even when the comment looks like the front of it",
 	assert.equal(third.calls.length, 2);
 });
 
+test("the id is read from the result line even when the comment is the id itself", async () => {
+	const same = fakeRunner([ok("Checkpoint created: v12\n")]);
+	assert.equal(await createSpriteEnv({ run: same.run }).checkpoint("v12"), "v12");
+	assert.equal(same.calls.length, 1, "no list call is needed");
+
+	const field = fakeRunner([ok("comment: v99\nid: v5\n")]);
+	assert.equal(await createSpriteEnv({ run: field.run }).checkpoint("v99"), "v5");
+
+	const json = fakeRunner([ok(JSON.stringify({ id: "v6", comment: "v9" }))]);
+	assert.equal(await createSpriteEnv({ run: json.run }).checkpoint("v9"), "v6");
+
+	const echoOnly = fakeRunner([ok("Creating checkpoint v3 ...\n"), ok("v4  2026-11-27T10:00:00Z  v3\n")]);
+	assert.equal(await createSpriteEnv({ run: echoOnly.run }).checkpoint("v3"), "v4", "an id-like token that is not the result is not taken");
+});
+
+test("the fallback keeps a listed comment as printed and prefers an exact match over a newer near match", async () => {
+	const dash = fakeRunner([ok("done\n"), ok("v3  2026-11-27T10:00:00Z  - retry\nv4  2026-11-27T10:01:00Z  other\n")]);
+	const env = createSpriteEnv({ run: dash.run });
+	assert.equal(await env.checkpoint("- retry"), "v3");
+
+	const list = "v3  2026-11-27T10:00:00Z  retry\nv4  2026-11-27T10:01:00Z  - retry\n";
+	const exactFirst = fakeRunner([ok("done\n"), ok(list)]);
+	assert.equal(await createSpriteEnv({ run: exactFirst.run }).checkpoint("retry"), "v3", "the newer '- retry' is only a near match");
+
+	const json = JSON.stringify([
+		{ id: "v1", comment: "pre" },
+		{ id: "v2", comment: "pre-x" },
+		{ id: "v3", comment: "- pre" },
+	]);
+	const jsonRun = fakeRunner([ok("done\n"), ok(json)]);
+	assert.equal(await createSpriteEnv({ run: jsonRun.run }).checkpoint("pre"), "v1", "the newer near matches lose");
+	const near = fakeRunner([ok("done\n"), ok("v7  2026-11-27T10:00:00Z  - only near\n")]);
+	assert.equal(await createSpriteEnv({ run: near.run }).checkpoint("only near"), "v7");
+});
+
 test("the fallback matches a comment that ends in a separator", async () => {
 	const { run } = fakeRunner([
 		ok("done\n"),
@@ -77,7 +112,7 @@ test("the text list keeps the whole comment and trims only column separators", a
 		[
 			["v1", "retry-"],
 			["v2", "-dash first"],
-			["v3", "spaced - out"],
+			["v3", "- spaced - out"],
 			["v4", "a  double  space"],
 			["v5", ""],
 		],

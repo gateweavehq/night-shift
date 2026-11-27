@@ -44,10 +44,18 @@ test("a declared test script selects npm test, whatever it says", async () => {
 			assert.deepEqual(await chooseTestCommand({ dir }), { command: "npm test", source: "detected" }, script);
 		});
 	}
-	// A blank script runs nothing, so it is not a test command and detection goes on.
-	await withDir({ "package.json": pkg({ test: "  " }), "go.mod": "" }, async (dir) => {
-		assert.equal((await chooseTestCommand({ dir })).command, "go test ./...");
-	});
+	// A blank declaration is still a declaration: npm runs it, and its answer is the repository's own.
+	for (const script of ["", "  "]) {
+		await withDir({ "package.json": pkg({ test: script }), "go.mod": "" }, async (dir) => {
+			assert.deepEqual(await chooseTestCommand({ dir }), { command: "npm test", source: "detected" }, JSON.stringify(script));
+		});
+	}
+	// Detection goes on only for a package that declares no test script (or a non-string one).
+	for (const scripts of [{ build: "tsc" }, undefined, { test: 5 }]) {
+		await withDir({ "package.json": pkg(scripts), "go.mod": "" }, async (dir) => {
+			assert.equal((await chooseTestCommand({ dir })).command, "go test ./...", JSON.stringify(scripts));
+		});
+	}
 });
 
 test("detection runs in the order npm, pytest, go, cargo", async () => {
