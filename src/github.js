@@ -126,7 +126,8 @@ export function createGithub({ gateway, repo, perPage = PER_PAGE }) {
 		},
 		// A signed webhook body is only a hint. This read is how a claim is checked against GitHub.
 		getIssue: (number) => request("GET", `/repos/${repo}/issues/${number}`),
-		listComments: (number) => paged(`/repos/${repo}/issues/${number}/comments`, (c) => c?.id),
+		// `since` (an ISO time) lists only comments updated at or after it, so a short window is read instead of the whole thread.
+		listComments: (number, { since } = {}) => paged(`/repos/${repo}/issues/${number}/comments${since ? `?since=${encodeURIComponent(since)}` : ""}`, (c) => c?.id),
 		// Newest page first; see pagedBackwards.
 		listCommentsBackwards: (number, onPage) => pagedBackwards(`/repos/${repo}/issues/${number}/comments`, (c) => c?.id, onPage),
 		createComment: (number, body) => request("POST", `/repos/${repo}/issues/${number}/comments`, { body }),
