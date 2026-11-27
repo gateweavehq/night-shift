@@ -86,3 +86,8 @@ test("real-looking keys are redacted, and names such as sk-SK.json are left alon
 		assert.equal(hasKeyShape(name), false, name);
 	}
 });
+
+test("the fake key the repository's tests use is still redacted", () => {
+	assert.equal(redactKeyShapes("a sk-test-not-a-key b"), "a [redacted] b");
+	assert.equal(redactKeyShapes("a sk-or-test-not-a-key b"), "a [redacted] b");
+});

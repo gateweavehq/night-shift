@@ -3,9 +3,9 @@
 // is checked once more for the secrets, whose escaped forms can differ from the raw ones.
 
 // A key-shaped value, not in the middle of a word. The lengths are those of real keys, so a file name such as
-// sk-SK.json is not taken for one: sk- with 20 or more characters (this covers sk-or-v1- and sk-ant- keys), ghp_, gho_,
+// sk-SK.json is not taken for one: sk- with 12 or more characters (this covers sk-or-v1- and sk-ant- keys, and the fake keys the tests use), ghp_, gho_,
 // ghu_, ghs_ and ghr_ with 36 or more, github_pat_ with 22 or more, and xox tokens.
-export const KEY_SOURCE = "(?<![A-Za-z0-9])(?:sk-[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9_-]{36,}|github_pat_[A-Za-z0-9_-]{22,}|xox[A-Za-z0-9_-]+)";
+export const KEY_SOURCE = "(?<![A-Za-z0-9])(?:sk-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9_-]{36,}|github_pat_[A-Za-z0-9_-]{22,}|xox[A-Za-z0-9_-]+)";
 
 export function hasKeyShape(text) {
 	return new RegExp(KEY_SOURCE).test(String(text));
