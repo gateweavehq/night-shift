@@ -67,7 +67,8 @@ checkpoint took about 0.2 s, and the Sprite answered again about 1.4 s after a r
 `setup` creates the service with `sprite-env services create night-shift --cmd node --args <path>/bin/night-shift.js,serve --http-port 8080`.
 Sprites runs `night-shift serve` and sends the Sprite's URL to port 8080. On our Sprite the service was
 running again about 1.4 s after a restore. While an issue is worked, Night Shift holds a Sprites task, so
-the Sprite stays awake; it ends the task before a restore.
+the Sprite stays awake; it ends the task before a restore. A Sprite sleeps when no request is open, so Night
+Shift takes a keep-awake task before it answers a webhook and ends it when the work is done.
 
 ### Gateway connectors
 

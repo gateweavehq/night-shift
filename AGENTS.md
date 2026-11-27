@@ -121,6 +121,19 @@ await spriteEnv.task.refresh(name);
 await spriteEnv.task.end(name);
 ```
 
+### Keep-awake hold (src/wake.js)
+
+A Sprite sleeps about a second after its last inbound request closes, and outbound requests do not keep it awake.
+`createWake({ spriteEnv, log, name = "night-shift-wake", expire = "5m", everyMs = 60_000, halted })` returns `{ hold }`.
+`await hold()` resolves once the task is registered and gives a `release()` that is safe to call twice. Holds are
+counted: the task starts on the first, is refreshed every `everyMs` while any is open and ends with the last. A start
+that fails tries a refresh of the same name (a task the last process left); if that fails too it logs a warning and
+the hold still resolves. Once `halted()` is true, a release leaves the task to expire, so the Sprite stays awake
+through the restart. The webhook handler awaits a hold before it answers a queued issue (released when the queue is
+idle) or a handed-on comment (released when the hook settles); an ignored, repeated or halted delivery takes none.
+`serve` holds from before the start-up recovery until the queue is idle and the scan of asked pull requests is done.
+The runner's own heartbeat is separate and unchanged.
+
 ### Changed files (src/workspace.js)
 
 `workspace.changedFiles()` returns

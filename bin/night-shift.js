@@ -19,6 +19,7 @@ import { binaryStatus, createSandbox, findExecutable, resolveSandboxSetting } fr
 import { createApp } from "../src/server.js";
 import { SANDBOX_RECORD, main as setupMain } from "../src/setup.js";
 import { createSpriteEnv } from "../src/sprite.js";
+import { createWake } from "../src/wake.js";
 
 const CREDENTIAL_FILES = {
 	".claude": [".credentials.json", "credentials.json"],
@@ -165,8 +166,9 @@ async function doctorSandbox({ env, stdout, stderr, deps = {} }) {
  * `hooks` ({ afterPullRequest, onIssueComment }) replaces the ask and merge hooks; without it serve wires
  * src/ask.js in. `deps` is for tests only; each part defaults to the real one:
  * `gateway` (the raw gateway, before the secret filter is put around it), `spriteEnv`, `coder`, `coderOptions`
- * (passed to createCoder), `reader`, `runnerOptions` (passed to createRunner), `retry`, `logWrite` and
- * `onListening({ app, runner, port, close })`. With `onListening`, serve installs no signal handlers.
+ * (passed to createCoder), `reader`, `runnerOptions` (passed to createRunner), `retry`, `logWrite`, `wakeOptions`
+ * (passed to createWake) and `onListening({ app, runner, port, close, recovery, startup })`. With `onListening`, serve
+ * installs no signal handlers.
  */
 async function serve({ env, stdout, hooks, deps = {} }) {
 	const { config, webhookSecret } = await loadConfig({ env });
@@ -198,6 +200,11 @@ async function serve({ env, stdout, hooks, deps = {} }) {
 	let app;
 	let recovery;
 	let port;
+	let startupRelease;
+	const spriteEnv = deps.spriteEnv ?? createSpriteEnv({ redact });
+	// A Sprite sleeps once no request is open. After a restore nothing holds it between the start and the runner's own
+	// heartbeat, so the start-up work holds it too.
+	const wake = createWake({ spriteEnv, log, halted: () => runner?.halted() ?? false, ...deps.wakeOptions });
 	try {
 		const coder =
 			deps.coder ??
@@ -216,7 +223,7 @@ async function serve({ env, stdout, hooks, deps = {} }) {
 		runner = createRunner({
 			config,
 			gateway,
-			spriteEnv: deps.spriteEnv ?? createSpriteEnv({ redact }),
+			spriteEnv,
 			coder,
 			reader: deps.reader ?? createReader({ models, model: config.reader?.model, redact }),
 			journal,
@@ -232,6 +239,7 @@ async function serve({ env, stdout, hooks, deps = {} }) {
 		// The journal is rebuilt from the ledger first, because a restore rolled it back. It starts before the
 		// server listens, so no job can start without it: `runner.run` waits for a recovery that has begun, and
 		// a job that read the journal half-built could pick another test command. Both steps can be repeated.
+		startupRelease = await wake.hold();
 		recovery = runner.recover().catch((error) => log.error("journal rebuild failed", { error }));
 		// The queue runs one job at a time, so one issue is worked at once.
 		app = createApp({
@@ -247,17 +255,24 @@ async function serve({ env, stdout, hooks, deps = {} }) {
 			afterReconcile: ask ? () => ask.scan().catch((error) => log.error("scan of the asked pull requests failed", { error })) : undefined,
 			onIssue: ({ number }) => runner.run({ number }),
 			onComment: (event) => runner.onIssueComment(event),
+			wake,
 		});
 		({ port } = await app.listen(Number(env.PORT ?? config.port ?? 8080)));
 		log.info("listening", { port, repo: config.repo, label: config.label });
 		stdout.write(`night-shift is listening on port ${port}\n`);
 	} catch (error) {
+		await startupRelease?.();
 		await proxy?.close();
 		throw error;
 	}
 
 	// After listen, so a delivery that arrives while we catch up is not lost, and after the journal is rebuilt.
-	recovery.then(() => app.reconcile()).catch((error) => log.error("reconcile failed", { error }));
+	// The start-up hold ends once the queue is idle and the scan of asked pull requests (in reconcile) is done.
+	const startup = recovery
+		.then(() => app.reconcile())
+		.catch((error) => log.error("reconcile failed", { error }))
+		.then(() => app.queue.idle())
+		.finally(startupRelease);
 
 	const close = async () => {
 		app.server.closeAllConnections?.();
@@ -265,7 +280,7 @@ async function serve({ env, stdout, hooks, deps = {} }) {
 		await proxy?.close();
 	};
 	if (deps.onListening) {
-		deps.onListening({ app, runner, port, close, recovery });
+		deps.onListening({ app, runner, port, close, recovery, startup });
 		return;
 	}
 	const stop = () => {

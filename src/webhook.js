@@ -84,13 +84,17 @@ export function verifySignature(secret, rawBody, header) {
 	return given.length === expected.length && timingSafeEqual(given, expected);
 }
 
+const NO_WAKE = { hold: async () => () => {} };
+
 function first(value) {
 	return Array.isArray(value) ? value[0] : value;
 }
 
 // `halted` says a checkpoint was restored and this process is about to be replaced. Until then a delivery gets
 // a 503 and starts nothing, and is not recorded as handled: GitHub or the owner can send it again.
-export function createWebhookHandler({ secret, label, repo, queue, onComment = async () => {}, log, deliveries, halted = () => false }) {
+// `wake` (src/wake.js) keeps the Sprite awake: a Sprite sleeps once no request is open, so a delivery that starts
+// work takes a hold before it is answered and gives it back when that work is done.
+export function createWebhookHandler({ secret, label, repo, queue, onComment = async () => {}, log, deliveries, halted = () => false, wake = NO_WAKE }) {
 	if (!secret) throw new Error("a webhook secret is required");
 	if (!repo) throw new Error("the repository is required");
 	const wanted = String(label).toLowerCase();
@@ -99,7 +103,7 @@ export function createWebhookHandler({ secret, label, repo, queue, onComment = a
 		deliveries ?? createDeliveryStore({ onError: (error) => log.warn("delivery ids could not be saved", { error }) });
 
 	// headers: lower-case names, as node:http gives them. rawBody: the Buffer as it arrived.
-	function handle({ headers, rawBody }) {
+	async function handle({ headers, rawBody }) {
 		if (!verifySignature(secret, rawBody, first(headers["x-hub-signature-256"]))) {
 			log.warn("webhook rejected: bad signature");
 			return { status: 401, body: { error: "bad signature" } };
@@ -144,16 +148,21 @@ export function createWebhookHandler({ secret, label, repo, queue, onComment = a
 			if (String(payload.label?.name ?? "").toLowerCase() !== wanted || !Number.isInteger(number)) {
 				return { status: 202, body: { ignored: "other label" } };
 			}
+			const release = await wake.hold();
 			const added = queue.enqueue(number);
 			log.info("issue queued", { issue: number, delivery: deliveryId, alreadyQueued: !added });
+			// The queue goes on to the next waiting issue before it is idle, so back-to-back issues share one task.
+			Promise.resolve(queue.idle()).finally(release);
 			return { status: 202, body: { queued: added } };
 		}
 
 		if (event === "issue_comment" && payload.action === "created") {
 			// Later slices decide what a comment means. A failing hook must not fail the delivery.
+			const release = await wake.hold();
 			Promise.resolve()
 				.then(() => onComment(payload, { deliveryId }))
-				.catch((error) => log.error("comment hook failed", { error }));
+				.catch((error) => log.error("comment hook failed", { error }))
+				.finally(release);
 			return { status: 202, body: { handed: "comment" } };
 		}
 
