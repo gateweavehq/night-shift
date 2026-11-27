@@ -14,10 +14,13 @@ const noted = (text, commentId) => `${text}\n\n<!-- night-shift:note ${JSON.stri
 
 const short = (sha) => String(sha).slice(0, 7);
 
+// Every line terminator counts, U+2028 and U+2029 too: whitespace matching treats them as whitespace, so splitting
+// only on \n would read "/merge now" and "/merge<U+2028>now" differently.
+const LINE_BREAK = /\r\n|[\n\r\u2028\u2029]/;
 function firstLine(text) {
 	return (
 		String(text ?? "")
-			.split(/\r?\n/)
+			.split(LINE_BREAK)
 			.map((line) => line.trim())
 			.find((line) => line !== "") ?? ""
 	);
@@ -25,7 +28,7 @@ function firstLine(text) {
 
 // What follows the first line, or the rest of it after the keyword, as the owner's reason.
 function reasonOf(text, restOfFirstLine) {
-	const lines = String(text ?? "").split(/\r?\n/);
+	const lines = String(text ?? "").split(LINE_BREAK);
 	const at = lines.findIndex((line) => line.trim() !== "");
 	const tail = lines.slice(at + 1).filter((line) => !line.trimStart().startsWith(">"));
 	return [restOfFirstLine, ...tail].join(" ").replace(/\s+/g, " ").trim();
@@ -39,13 +42,17 @@ function reasonOf(text, restOfFirstLine) {
  * line, which therefore must never parse as a command. Every text Night Shift writes on a pull request starts with
  * something else: the ask with a mention (`@owner`), every note with "Not merged:", "Not closed:" or "Closed this
  * pull request". Keep it so.
- * Returns { action: "merge" | "close", reason } or null.
+ *
+ * A merge needs `/merge` alone on that line. `/merge` followed by whitespace and more text is still a command, so it
+ * is answered and never stands in for an ask or a note, but it is not carried out: its action is "merge-with-text".
+ * `/close` keeps the rest of its line, and the lines below, as the owner's reason.
+ * Returns { action: "merge" | "merge-with-text" | "close", reason } or null.
  */
 export function parseCommentCommand(body) {
 	const match = /^\/(merge|close)(?=\s|$)(.*)$/i.exec(firstLine(body));
 	if (!match) return null;
-	const action = match[1].toLowerCase();
-	return { action, reason: action === "close" ? reasonOf(body, match[2]) : "" };
+	if (match[1].toLowerCase() === "close") return { action: "close", reason: reasonOf(body, match[2]) };
+	return { action: match[2].trim() === "" ? "merge" : "merge-with-text", reason: "" };
 }
 
 function must(res, what) {
@@ -238,6 +245,11 @@ export function createMerger({ github, pulls, config, log, journal, retry, redac
 			if (busy.has(key)) return { result: "busy" };
 			busy.add(key);
 			try {
+				if (action === "merge-with-text") {
+					// Answered and not carried out: the note names the command, so it is not used again.
+					await post(ask.pr, noted("Not merged: a merge needs `/merge` alone on the first line of the comment. Nothing was done. Comment `/merge` on its own to merge.", commentId));
+					return { result: "not-alone" };
+				}
 				return action === "merge" ? await merge({ issue, ask, commentId }) : await close({ issue, ask, reason, commentId });
 			} finally {
 				busy.delete(key);

@@ -173,6 +173,88 @@ test("the parser reads only the first line", () => {
 	assert.equal(parseCommentCommand("NO"), null);
 });
 
+test("the parser splits lines on every terminator, U+2028 and U+2029 included", () => {
+	for (const text of ["/merge\r\nlater", "/merge\rlater", "/merge\u2028now please", "/merge\u2029now", "\u2028/merge\u2029"]) {
+		assert.deepEqual(parseCommentCommand(text), { action: "merge", reason: "" }, JSON.stringify(text));
+	}
+	assert.deepEqual(parseCommentCommand("/merge now please"), { action: "merge-with-text", reason: "" });
+	assert.deepEqual(parseCommentCommand("/MERGE\tnow"), { action: "merge-with-text", reason: "" });
+	// Text after /close is still the reason, on its line and below it.
+	assert.deepEqual(parseCommentCommand("/close too thin\u2028and slow"), { action: "close", reason: "too thin and slow" });
+	assert.deepEqual(parseCommentCommand("/CLOSE\r\nwrong approach"), { action: "close", reason: "wrong approach" });
+	// Anything else is no command.
+	for (const text of ["/merged", "/mergefoo", "/merge.", "/merge?", "/merge ", "/closed", "merge"]) {
+		const out = parseCommentCommand(text);
+		assert.ok(out === null || out.action === "merge", JSON.stringify(text));
+	}
+	for (const text of ["/merged", "/mergefoo", "/merge.", "/merge?", "/closed", "merge"]) {
+		assert.equal(parseCommentCommand(text), null, JSON.stringify(text));
+	}
+});
+
+test("/merge alone on its first line merges, in any letter case and with whitespace around it", async () => {
+	for (const text of ["/merge", "/MERGE", "  /merge  ", "\n\n/Merge\n", "/merge\r\nthanks, later", "/merge\u2028later"]) {
+		const { gateway, build } = await asked();
+		assert.equal((await build().onIssueComment(commentEvent(text))).result, "merged", JSON.stringify(text));
+		assert.equal(gateway.state.merges.length, 1, JSON.stringify(text));
+	}
+});
+
+const notAlone = (gateway) => gateway.commentsOn(7).filter((c) => /^Not merged: a merge needs `\/merge` alone/.test(c.body));
+
+test("/merge with more text on its line is answered with a note and is not carried out", async () => {
+	for (const text of ["/merge later", "/merge after CI", "/MERGE\tnow", "/merge now please\r\n/merge", "/merge now\u2028/merge", "  /merge   later  "]) {
+		const { gateway, build } = await asked();
+		const out = await build().onIssueComment(commentEvent(text));
+		assert.equal(out.result, "not-alone", JSON.stringify(text));
+		assert.deepEqual(gateway.state.merges, [], JSON.stringify(text));
+		assert.deepEqual(gateway.state.closed, [], JSON.stringify(text));
+		assert.deepEqual(steps(gateway), ["asked"], JSON.stringify(text));
+		const notes = notAlone(gateway);
+		assert.equal(notes.length, 1, JSON.stringify(text));
+		assert.match(notes[0].body, /first line/);
+		assert.match(notes[0].body, /Nothing was done/);
+		assert.match(notes[0].body, /<!-- night-shift:note \{"answers":\d+\} -->$/);
+	}
+});
+
+test("after the note for a hedged /merge, a plain /merge merges and the hedged one is not used again", async () => {
+	const { gateway, build } = await asked();
+	const hedged = gateway.comment(7, "owner", "/merge later");
+	// A restart finds the command, answers it once and merges nothing.
+	assert.deepEqual(await build().scan(), [{ pullRequest: 7, result: "not-alone" }]);
+	assert.equal(notAlone(gateway).length, 1);
+	assert.equal(JSON.parse(/night-shift:note (\{.*\})/.exec(notAlone(gateway)[0].body)[1]).answers, hedged.id);
+	// The same command is not answered again, by a scan or by another hint.
+	assert.deepEqual(await build().scan(), []);
+	assert.equal(notAlone(gateway).length, 1);
+	assert.deepEqual(gateway.state.merges, []);
+	// A plain /merge after it counts.
+	assert.equal((await build().onIssueComment(commentEvent("/merge"))).result, "merged");
+	assert.equal(gateway.state.merges.length, 1);
+	assert.deepEqual(steps(gateway), ["asked", "merged"]);
+});
+
+test("/merged, /merge? and /merge. are no command: nothing merges and nothing is posted", async () => {
+	const { gateway, build } = await asked();
+	const before = gateway.commentsOn(7).length;
+	for (const text of ["/merged", "/merge?", "/merge.", "/mergefoo"]) {
+		const out = await build().onIssueComment(commentEvent(text));
+		assert.deepEqual(out, { result: "ignored", reason: "not a command" }, text);
+	}
+	assert.deepEqual(gateway.state.merges, []);
+	// Only the four comments the events stored.
+	assert.equal(gateway.commentsOn(7).length, before + 4);
+	assert.equal(notAlone(gateway).length, 0);
+});
+
+test("/close with text after it still closes, with the text as the reason", async () => {
+	const { gateway, build } = await asked();
+	assert.equal((await build().onIssueComment(commentEvent("/close not now\u2028too risky"))).result, "closed");
+	const declined = readLedger(gateway.commentsOn(5), { login: "owner" }).find((e) => e.step === "declined");
+	assert.equal(declined.lesson, "The owner declined the pull request for issue #5: not now too risky.");
+});
+
 const NO_ANSWER = { result: "ignored", reason: "no new answer from the owner" };
 
 test("a signed /merge that GitHub does not hold as the owner's command does not merge", async () => {
