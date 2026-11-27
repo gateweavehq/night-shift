@@ -72,7 +72,9 @@ async function serve({ env, stdout, hooks, deps = {} }) {
 	const redact = createRedactor({ secrets: [webhookSecret] });
 	// Every GitHub write of every module goes through this one filter, as defence in depth behind the redaction the
 	// runner already does. The model calls pass through it unchanged.
-	const gateway = redactingGateway(deps.gateway ?? createGateway(), redact);
+	// The same filter refuses every write once a restore has returned (`runner` is set below).
+	let runner;
+	const gateway = redactingGateway(deps.gateway ?? createGateway(), redact, { halted: () => runner?.halted() ?? false });
 	const models = createModelClient({ gateway, redact });
 	const stateDir = dirname(configPaths({ env }).configPath);
 	const minute = 60_000;
@@ -88,9 +90,9 @@ async function serve({ env, stdout, hooks, deps = {} }) {
 			...deps.coderOptions,
 		});
 	// The owner's yes or no is read from the pull request. Mail is not part of the first version.
-	const ask = hooks ? null : createAskAndMerge({ gateway, config, log, journal, retry: deps.retry });
+	const ask = hooks ? null : createAskAndMerge({ gateway, config, log, journal, retry: deps.retry, redact });
 	// The runner checks that the reader's model family differs from the coder's, and refuses to start if not.
-	const runner = createRunner({
+	runner = createRunner({
 		config,
 		gateway,
 		spriteEnv: deps.spriteEnv ?? createSpriteEnv({ redact }),
@@ -118,6 +120,8 @@ async function serve({ env, stdout, hooks, deps = {} }) {
 		retry: deps.retry,
 		// After a restore returns, the restart is coming: no job starts and no delivery is taken.
 		halted: () => runner.halted(),
+		// An answer that came while the service was away is carried out after each reconcile.
+		afterReconcile: ask ? () => ask.scan().catch((error) => log.error("scan of the asked pull requests failed", { error })) : undefined,
 		onIssue: ({ number }) => runner.run({ number }),
 		onComment: (event) => runner.onIssueComment(event),
 	});

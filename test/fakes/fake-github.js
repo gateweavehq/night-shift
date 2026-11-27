@@ -21,7 +21,9 @@ export function createFakeGithub({ repo = "acme/widgets", agentLogin = "night-sh
 	const root = `/repos/${repo}`;
 
 	function addComment(number, body, login = agentLogin) {
-		const comment = { id: state.nextCommentId++, user: { login }, body, issue_url: `https://api.github.com/repos/${repo}/issues/${number}` };
+		const id = state.nextCommentId++;
+		const created_at = new Date(Date.UTC(2026, 0, 1, 0, 0, id)).toISOString();
+		const comment = { id, user: { login }, body, created_at, issue_url: `https://api.github.com/repos/${repo}/issues/${number}` };
 		state.comments.set(number, [...(state.comments.get(number) ?? []), comment]);
 		const match = /<!-- night-shift:v1 (\{.*\}) -->\s*$/.exec(body);
 		if (match) state.onComment(JSON.parse(match[1]).step, comment);

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { createGateway, modelBaseUrl, redactingGateway, SecretInContentError } from "../src/gateway.js";
+import { HaltedError, MISS_RETRY_MS, createGateway, modelBaseUrl, redactingGateway, SecretInContentError } from "../src/gateway.js";
 import { createRedactor } from "../src/log.js";
 import { createScriptedGateway } from "./fakes/scripted-gateway.js";
 import { startFakeGateway } from "./fakes/fake-gateway.js";
@@ -95,7 +95,10 @@ test("baseUrl gives the connector's base from the list, without a trailing slash
 		const gateway = createGateway({ listUrl: fake.listUrl });
 		assert.equal(await gateway.baseUrl("openrouter"), `${fake.base}/v1/gateway/openrouter/conn_fake2`);
 		await assert.rejects(() => gateway.baseUrl("nothing"), /no gateway connector/);
-		assert.equal(fake.state.requests.filter((r) => r.path === "/v1/gateway/list").length, 2, "one look, and one more for a connector that is missing");
+		const lists = () => fake.state.requests.filter((r) => r.path === "/v1/gateway/list").length;
+		assert.equal(lists(), 2, "one look, and one more for a connector that is missing");
+		await assert.rejects(() => gateway.baseUrl("nothing"), /no gateway connector/);
+		assert.equal(lists(), 2, "a connector the list lacks is not looked for again at once");
 	} finally {
 		await fake.close();
 	}
@@ -179,4 +182,70 @@ test("file content with a fake key, or with no secret, is forwarded byte for byt
 test("the filter keeps the gateway's other methods", async () => {
 	const gateway = redactingGateway({ call: async () => ({ status: 200 }), baseUrl: async () => "https://x.test" }, createRedactor());
 	assert.equal(await gateway.baseUrl("openrouter"), "https://x.test");
+});
+
+test("overlapping reads of the gateway list make one request, and a missing connector is not fetched twice", async () => {
+	const fake = await startFakeGateway();
+	try {
+		const lists = () => fake.state.requests.filter((r) => r.path === "/v1/gateway/list").length;
+		const gateway = createGateway({ listUrl: fake.listUrl });
+		const [a, b, c] = await Promise.all([gateway.baseUrl("github"), gateway.baseUrl("openrouter"), gateway.call("github", "GET", "/repos/acme/widgets/issues?state=open&labels=night-shift")]);
+		assert.match(a, /\/github\/conn_fake$/);
+		assert.match(b, /\/openrouter\/conn_fake2$/);
+		assert.equal(c.status, 200);
+		assert.equal(lists(), 1);
+
+		// A connector the list does not have: overlapping callers share one request, and later ones use the answer.
+		const fresh = createGateway({ listUrl: fake.listUrl });
+		const before = lists();
+		const misses = await Promise.allSettled([fresh.baseUrl("agentmail"), fresh.baseUrl("agentmail"), fresh.baseUrl("agentmail")]);
+		assert.deepEqual(misses.map((m) => m.status), ["rejected", "rejected", "rejected"]);
+		await assert.rejects(() => fresh.baseUrl("agentmail"), /no gateway connector/);
+		assert.equal(lists() - before, 1);
+	} finally {
+		await fake.close();
+	}
+});
+
+test("a connector the list lacked is looked for again after a while, and a failed list is not kept", async () => {
+	let clock = 0;
+	let calls = 0;
+	let healthy = false;
+	const fetch = async () => {
+		calls++;
+		if (!healthy) return { status: 503, json: async () => ({}) };
+		return { status: 200, json: async () => ({ connections: [{ provider: "github", gateway_base_url: "https://gw.test/github/1/" }] }) };
+	};
+	const gateway = createGateway({ fetch, now: () => clock });
+	await assert.rejects(() => gateway.baseUrl("github"), /status 503/);
+	healthy = true;
+	assert.equal(await gateway.baseUrl("github"), "https://gw.test/github/1");
+	assert.equal(calls, 2);
+	await assert.rejects(() => gateway.baseUrl("openrouter"), /no gateway connector/);
+	await assert.rejects(() => gateway.baseUrl("openrouter"), /no gateway connector/);
+	assert.equal(calls, 3);
+	clock += MISS_RETRY_MS;
+	await assert.rejects(() => gateway.baseUrl("openrouter"), /no gateway connector/);
+	assert.equal(calls, 4);
+});
+
+test("once halted, the filter refuses every call that is not a GET, and nothing reaches the gateway", async () => {
+	let halted = false;
+	const inner = createScriptedGateway(() => ({ status: 200, data: {} }));
+	const gateway = redactingGateway(inner, createRedactor(), { halted: () => halted });
+	await gateway.call("github", "PUT", "/repos/o/r/pulls/3/merge", { sha: "a" });
+	halted = true;
+	for (const [provider, method, path] of [
+		["github", "PUT", "/repos/o/r/pulls/3/merge"],
+		["github", "POST", "/repos/o/r/issues/1/comments"],
+		["github", "PATCH", "/repos/o/r/pulls/3"],
+		["github", "DELETE", "/repos/o/r/git/refs/heads/b"],
+		["openrouter", "POST", "/v1/chat/completions"],
+	]) {
+		const error = await gateway.call(provider, method, path, { body: "x" }).catch((e) => e);
+		assert.ok(error instanceof HaltedError, `${method} ${path}`);
+		assert.equal(error.code, "halted");
+	}
+	assert.equal((await gateway.call("github", "GET", "/repos/o/r/pulls/3")).status, 200);
+	assert.equal(inner.calls.length, 2, "the first write and the read");
 });

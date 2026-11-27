@@ -12,7 +12,7 @@ let nextEventId = 90_000;
 
 /**
  * A signed `issue_comment.created` payload, and the comment as GitHub shows it. By default GitHub shows what the
- * payload says. `shown` changes that: `{ login, body, number }` for a comment GitHub shows differently, `null` for one
+ * payload says. `shown` changes that: `{ login, body, number, repo }` for a comment GitHub shows differently, `null` for one
  * GitHub does not have.
  */
 export function commentEvent(body, { login = "owner", sender = login, number = 7, pull = true, shown } = {}) {
@@ -23,7 +23,7 @@ export function commentEvent(body, { login = "owner", sender = login, number = 7
 			id,
 			body: real.body,
 			user: { login: real.login },
-			issue_url: `https://api.github.com/repos/acme/widgets/issues/${real.number}`,
+			issue_url: `https://api.github.com/repos/${real.repo ?? "acme/widgets"}/issues/${real.number}`,
 		});
 	}
 	return {

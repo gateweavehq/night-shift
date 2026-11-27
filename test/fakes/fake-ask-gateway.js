@@ -21,7 +21,10 @@ export function createFakeAskGateway({ repo = "acme/widgets", agentLogin = "nigh
 	const root = `/repos/${repo}`;
 
 	function addComment(number, login, body) {
-		const comment = { id: state.nextId++, user: { login }, body, issue_url: `https://api.github.com/repos/${repo}/issues/${number}` };
+		const id = state.nextId++;
+		// Time follows the id, as on GitHub.
+		const created_at = new Date(Date.UTC(2026, 0, 1, 0, 0, id)).toISOString();
+		const comment = { id, user: { login }, body, created_at, issue_url: `https://api.github.com/repos/${repo}/issues/${number}` };
 		state.comments.set(number, [...(state.comments.get(number) ?? []), comment]);
 		return comment;
 	}

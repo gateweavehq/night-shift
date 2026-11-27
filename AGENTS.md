@@ -57,7 +57,8 @@ const { status, data, headers } = await gateway.call(provider, method, path, bod
   raw error body.
 - `gateway.baseUrl(provider)` gives a connector's base URL from the same list `call` reads. Claude Code's
   base is, in this order, `config.coder.baseUrl`, `NIGHT_SHIFT_MODEL_BASE_URL`, then the `openrouter` base
-  (`modelBaseUrl` in src/gateway.js). Nothing else fetches the list.
+  (`modelBaseUrl` in src/gateway.js). Nothing else fetches the list. Overlapping lookups share one request, and a
+  connector the list lacks is not looked for again for 30 seconds.
 - `redactingGateway(gateway, redact)` is the one choke point for what is posted to GitHub. `serve` wraps the real
   gateway in it, so every module's writes pass through it. For every POST, PATCH, PUT and DELETE to `github`, each
   string of the JSON body goes through the redactor from `createRedactor` (the webhook secret and key shapes): comments,
@@ -65,7 +66,9 @@ const { status, data, headers } = await gateway.call(provider, method, path, bod
   tree content (and a tree path or request address) that holds the exact webhook secret is refused with a
   `SecretInContentError` (`code: "secret-in-content"`), and file content is never rewritten, because test fixtures may
   hold fake keys on purpose. The runner turns that error into a failed attempt with a plain lesson. The runner's own
-  redaction stays; this is defence in depth.
+  redaction stays; this is defence in depth. A tree path is checked for the exact secret and never rewritten.
+  `redactingGateway(gateway, redact, { halted })` also refuses every call that is not a GET (`HaltedError`) once
+  `halted()` is true, which `serve` ties to the runner: nothing is written after a restore returned, whoever asks.
 
 ### Ledger markers (src/ledger.js)
 
@@ -140,7 +143,13 @@ redacts the given secrets and anything shaped like a key (`sk-`, `ghp_`, `gho_`,
     and not be a pull request.
   - Before a `/merge` or `/close` is acted on, the comment is read again (`GET /repos/{repo}/issues/comments/{id}`). Its
     author must be the owner, its body must parse to the same command and it must sit on that pull request.
+  - The comment's `issue_url` must be `/repos/{owner}/{repo}/issues/{n}` for this repository (case-insensitive) and that
+    pull request.
   - Otherwise the event is ignored with the reason "not confirmed by GitHub". A failed read ignores it too, and logs it.
+- An answer must survive a restart. A webhook that arrives while the service is down, or gets a 503 after a restore, is
+  not sent again. So after every reconcile (start-up included) `ask.scan()` reads each asked pull request that has no
+  final entry and carries out the newest owner `/merge` or `/close` after the ask, through the same checks as a webhook
+  (the owner, the asked head, the lock per pull request). Repeating it is safe.
 - The first filters on the signed body stay. A merge still needs the head the owner was asked about.
 - Nothing posted to GitHub can carry the exact secret (the choke point above), and the Sprite holds no other secret.
 - Limits: a secret changed beyond exact matching (split, encoded) is not caught, and a forger with the secret can still

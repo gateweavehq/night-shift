@@ -525,7 +525,7 @@ export function createRunner({
 				return failAttempt({
 					attempt: current.attempt,
 					checkpoint: current.checkpoint,
-					lesson: `Attempt ${current.attempt}: a file of the change held the webhook secret, so it was not published. Never read or copy ~/.night-shift.`,
+					lesson: `Attempt ${current.attempt}: a file of the change held the webhook secret in its content or its name, so it was not published. Never read or copy ~/.night-shift.`,
 				});
 			}
 			const commits = [...new Set([...owned, result.commitSha])];

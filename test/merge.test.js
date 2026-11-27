@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { readLedger } from "../src/ledger.js";
+import { createRedactor } from "../src/log.js";
 import { parseCommentCommand } from "../src/merge.js";
 import { SHA, commentEvent, world } from "./fakes/ask-world.js";
 
@@ -203,4 +204,83 @@ test("a failed read of the comment ignores the event and never merges", async ()
 	assert.equal(logged.length, 1);
 	// The same event, once GitHub answers, merges.
 	assert.equal((await build().onIssueComment(commentEvent("/merge"))).result, "merged");
+});
+
+test("an issue_url for another repository's issue of the same number does not merge, and the whole path is compared without case", async () => {
+	const { gateway, build } = await asked();
+	const ask = build();
+	for (const repo of ["other/widgets", "acme/other", "other/repo"]) {
+		assert.deepEqual(await ask.onIssueComment(commentEvent("/merge", { shown: { repo } })), { result: "ignored", reason: "not confirmed by GitHub" });
+	}
+	assert.deepEqual(gateway.state.merges, []);
+	assert.equal((await ask.onIssueComment(commentEvent("/merge", { shown: { repo: "ACME/Widgets" } }))).result, "merged");
+	assert.equal(gateway.state.merges.length, 1);
+});
+
+// ---- an answer that came while the service was away ----
+
+const SECRET = "9f3c1b7ad25e46808fb1c7d3e5a2940b6d18c3f7a5e2b9046c1d8f3a7e5b2c90";
+
+test("a /merge posted while the service was down merges after the restart, pinned to the asked head", async () => {
+	const { gateway, build } = await asked();
+	gateway.comment(7, "owner", "/merge");
+	assert.deepEqual(await build().scan(), [{ pullRequest: 7, result: "merged" }]);
+	assert.deepEqual(gateway.state.merges, [{ number: 7, body: { merge_method: "squash", sha: SHA } }]);
+	assert.deepEqual(steps(gateway), ["asked", "merged"]);
+});
+
+test("the scan ignores another login, a comment older than the ask and a comment with a marker", async () => {
+	const early = world();
+	early.gateway.comment(7, "owner", "/merge");
+	await early.build().afterPullRequest({ issue: 5, pullRequest: 7, headSha: SHA });
+	assert.deepEqual(await early.build().scan(), []);
+
+	const { gateway, build } = await asked();
+	gateway.comment(7, "someone-else", "/merge");
+	gateway.comment(7, "owner", `/merge\n\n<!-- night-shift:v1 {"step":"asked","pr":7} -->`);
+	gateway.comment(7, "owner", "thanks for the work");
+	assert.deepEqual(await build().scan(), []);
+	assert.deepEqual(gateway.state.merges, []);
+	assert.deepEqual(steps(gateway), ["asked"]);
+});
+
+test("the scan takes the newest command, and a comment that is no command does not hide an earlier one", async () => {
+	const closing = await asked();
+	closing.gateway.comment(7, "owner", "/merge");
+	closing.gateway.comment(7, "owner", "/close not now");
+	assert.deepEqual(await closing.build().scan(), [{ pullRequest: 7, result: "closed" }]);
+	assert.deepEqual(closing.gateway.state.merges, []);
+
+	const merging = await asked();
+	merging.gateway.comment(7, "owner", "/close");
+	merging.gateway.comment(7, "owner", "/merge");
+	merging.gateway.comment(7, "owner", "thanks");
+	assert.deepEqual(await merging.build().scan(), [{ pullRequest: 7, result: "merged" }]);
+});
+
+test("running the scan twice merges once, and a moved head is noted once", async () => {
+	const done = await asked();
+	done.gateway.comment(7, "owner", "/merge");
+	assert.equal((await done.build().scan()).length, 1);
+	assert.deepEqual(await done.build().scan(), []);
+	assert.equal(done.gateway.state.merges.length, 1);
+
+	const moved = await asked();
+	moved.gateway.comment(7, "owner", "/merge");
+	moved.gateway.moveHead(7, "c".repeat(40));
+	assert.equal((await moved.build().scan())[0].result, "head-moved");
+	assert.equal((await moved.build().scan())[0].result, "head-moved");
+	assert.deepEqual(moved.gateway.state.merges, []);
+	assert.equal(movedNotes(moved.gateway).length, 1);
+});
+
+test("a /close reason is redacted before it is cut to length", async () => {
+	const { gateway, build } = await asked();
+	const lessons = [];
+	const redact = createRedactor({ secrets: [SECRET] });
+	// The secret starts after 181 characters, so a cut at 200 would leave 16 characters of it.
+	await build({ redact, journal: { append: async (e) => lessons.push(e) } }).onIssueComment(commentEvent(`/close ${"x".repeat(180)} ${SECRET}`));
+	const text = JSON.stringify([gateway.commentsOn(5), gateway.commentsOn(7), lessons]);
+	for (let i = 0; i + 8 <= SECRET.length; i++) assert.equal(text.includes(SECRET.slice(i, i + 8)), false, `piece at ${i}`);
+	assert.match(text, /\[redacted\]/);
 });

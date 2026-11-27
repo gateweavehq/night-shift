@@ -124,14 +124,15 @@ function numberOf(value, name) {
  * @param {object} deps.log
  * @param {{ append: Function }} [deps.journal] optional: where a lesson is also written at once
  * @param {object} [deps.retry] `{ delays, sleep }` for the GitHub reads and writes
+ * @param {(text: string) => string} [deps.redact] cleans the owner's text before it is cut to length
  */
-export function createAskAndMerge({ gateway, config, log, journal, github, pulls, retry }) {
+export function createAskAndMerge({ gateway, config, log, journal, github, pulls, retry, redact }) {
 	if (!config?.ownerLogin) throw new Error('ask: config needs "ownerLogin"');
 
 	github ??= createGithub({ gateway, repo: config.repo });
 	pulls ??= createPulls({ gateway, repo: config.repo });
 	const store = createAskStore({ github, config });
-	const merger = createMerger({ github, pulls, config, log, journal, retry });
+	const merger = createMerger({ github, pulls, config, log, journal, retry, redact });
 	const owner = String(config.ownerLogin).toLowerCase();
 	const asking = new Map(); // pull request -> promise, so two calls cannot both send
 
@@ -199,18 +200,72 @@ export function createAskAndMerge({ gateway, config, log, journal, github, pulls
 			return false;
 		}
 		const again = parseCommentCommand(real?.body);
-		const issueUrl = /\/issues\/(\d+)$/.exec(String(real?.issue_url ?? ""));
+		// The whole address: /repos/{owner}/{repo}/issues/{n}. A comment on another repository's issue of the same
+		// number must not count. Owner and repository names are case-insensitive on GitHub.
+		const issueUrl = /^\/?(?:.*?)\/repos\/([^/]+)\/([^/]+)\/issues\/(\d+)\/?$/.exec(String(real?.issue_url ?? ""));
 		return (
 			String(real?.user?.login ?? "").toLowerCase() === owner &&
 			again !== null &&
 			again.action === command.action &&
 			again.reason === command.reason &&
 			issueUrl !== null &&
-			Number(issueUrl[1]) === event.issue.number
+			`${issueUrl[1]}/${issueUrl[2]}`.toLowerCase() === config.repo.toLowerCase() &&
+			Number(issueUrl[3]) === event.issue.number
 		);
 	}
 
+	// The newest ask comment of the agent for this pull request and head. Its hidden last line names both.
+	function askCommentOf(comments, pullRequest, sha) {
+		const trusted = String(config.agentLogin).toLowerCase();
+		for (const comment of [...comments].reverse()) {
+			if (String(comment?.user?.login ?? "").toLowerCase() !== trusted) continue;
+			const last = String(comment.body ?? "").trimEnd().split(/\r?\n/).at(-1).trim();
+			const found = /^<!-- night-shift:ask (\{.*\}) -->$/.exec(last);
+			if (!found) continue;
+			try {
+				const data = JSON.parse(found[1]);
+				if (data.pr === pullRequest && data.sha === sha) return comment;
+			} catch {
+				// Not ours.
+			}
+		}
+		return null;
+	}
+
+	const timeOf = (comment) => Date.parse(comment?.created_at ?? "");
+
+	/**
+	 * Start-up and every reconcile: an answer can arrive while the service is down, or be turned away with a 503 while
+	 * it restarts, and GitHub does not send it again. So each asked pull request that has no final entry is read: the
+	 * newest owner comment after its ask that parses to /merge or /close is carried out, through the same checks as a
+	 * webhook (the ask's own head, the lock per pull request). These comments come straight from GitHub, so no second
+	 * read is needed. Repeating it is safe: a finished ask is skipped, and a note is posted once per text.
+	 */
+	async function scan() {
+		const results = [];
+		for (const { issue, ask } of await store.pending()) {
+			try {
+				const comments = await github.listComments(ask.pr);
+				const asked = askCommentOf(comments, ask.pr, ask.sha);
+				if (!asked) continue;
+				const later = comments.filter((c) => c.id > asked.id && !(timeOf(c) < timeOf(asked)));
+				for (const comment of later.reverse()) {
+					if (String(comment?.user?.login ?? "").toLowerCase() !== owner) continue;
+					const command = parseCommentCommand(comment.body);
+					if (!command) continue;
+					log?.info("acting on an answer that came while the service was away", { pullRequest: ask.pr, action: command.action });
+					results.push({ pullRequest: ask.pr, ...(await merger.answer({ issue, ask, action: command.action, reason: command.reason })) });
+					break;
+				}
+			} catch (error) {
+				log?.error("could not act on an answer found at start-up", { pullRequest: ask.pr, error });
+			}
+		}
+		return results;
+	}
+
 	return {
+		scan,
 		/** Asks once for this pull request. Hook for the runner. */
 		afterPullRequest(args) {
 			const key = numberOf(args?.pullRequest, "pullRequest");

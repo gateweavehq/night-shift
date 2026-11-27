@@ -46,7 +46,7 @@ const writeApp = (content) => async ({ workdir }) => {
 };
 
 /** Starts `main(["serve"])` over an in-memory GitHub, a Sprite whose restore returns at once, and scripted coder, tests and reader. */
-async function startService({ coderKind = "edit-loop", configExtra = {}, deps: extraDeps = {}, issues = {}, baseUrl } = {}) {
+async function startService({ coderKind = "edit-loop", configExtra = {}, deps: extraDeps = {}, issues = {}, baseUrl, github: sharedGithub } = {}) {
 	const dir = mkdtempSync(path.join(tmpdir(), "ns-serve-e2e-"));
 	const config = {
 		repo: REPO,
@@ -60,7 +60,11 @@ async function startService({ coderKind = "edit-loop", configExtra = {}, deps: e
 	};
 	writeFileSync(path.join(dir, "config.json"), JSON.stringify(config));
 	writeFileSync(path.join(dir, "webhook-secret"), SECRET);
-	const github = createFakeGithub({ agentLogin: OWNER, issues, hexShas: true });
+	// `github` is a GitHub that outlives this service, as GitHub does when the service restarts.
+	const github = sharedGithub ?? createFakeGithub({ agentLogin: OWNER, issues, hexShas: true });
+	// A read of a pull request that a test holds back until it says so.
+	const held = { gate: null, reads: 0 };
+	const gatewayOf = baseUrl ? { call: github.call, baseUrl } : github;
 	const script = { coder: [], tests: [], reviews: [] };
 	const seen = { coder: [], tests: [], restores: [], checkpoints: 0, logs: [] };
 	const sprite = {
@@ -74,7 +78,16 @@ async function startService({ coderKind = "edit-loop", configExtra = {}, deps: e
 	let live;
 	const deps = {
 		// With `baseUrl`, the gateway can also say where a connector lives, as the real one does.
-		gateway: baseUrl ? { call: github.call, baseUrl } : github,
+		gateway: {
+			...gatewayOf,
+			call: async (provider, method, route, ...rest) => {
+				if (held.gate && method === "GET" && /\/pulls\/\d+$/.test(route.split("?")[0])) {
+					held.reads++;
+					await held.gate;
+				}
+				return gatewayOf.call(provider, method, route, ...rest);
+			},
+		},
 		spriteEnv: sprite,
 		reader: { review: async () => script.reviews.shift() ?? { findings: [], notChecked: "runtime behaviour" } },
 		retry: { delays: [], sleep: async () => {} },
@@ -113,6 +126,7 @@ async function startService({ coderKind = "edit-loop", configExtra = {}, deps: e
 		script,
 		seen,
 		sprite,
+		held,
 		app: live.app,
 		runner: live.runner,
 		deliveriesFile: path.join(dir, "deliveries.jsonl"),
@@ -252,7 +266,8 @@ test("the coder's output, the reader's findings and the issue text leave no secr
 		await t.label(1);
 		await until(() => t.steps(1).includes("asked"), "the ask");
 		// The owner pastes the secret into a /close reason. Nothing upstream cleaned that text.
-		assert.equal(await t.comment(`/close it printed ${SECRET} and ${KEY}`), 202);
+		// The secret starts after 180 characters, where a cut to 200 characters used to leave a piece of it.
+		assert.equal(await t.comment(`/close ${"x".repeat(180)} ${SECRET} and ${KEY}`), 202);
 		await until(() => t.steps(1).includes("declined"), "the decline");
 
 		const writes = writesOf(t.github);
@@ -306,6 +321,26 @@ test("a file with a fake key in it is committed as it is: file content is never 
 		await until(() => t.steps(1).includes("asked"), "the ask");
 		assert.equal(t.github.state.blobs.length, 1);
 		assert.equal(t.github.state.blobs[0].toString("utf8"), content);
+	});
+});
+
+test("a file whose name holds the exact secret is refused and the attempt fails with a plain reason", async () => {
+	await withService({}, async (t) => {
+		t.issue(1);
+		t.script.coder.push(async ({ workdir }) => {
+			await writeFile(path.join(workdir, "src", `${SECRET}.js`), "export const harmless = 1;\n");
+			return { ok: true, summary: "Added a file." };
+		});
+		await t.label(1);
+		await until(() => t.seen.restores.length === 1, "the restore");
+
+		assert.deepEqual(t.steps(1), ["claimed", "checkpoint", "green", "review", "attempt-failed"]);
+		assert.equal(t.github.state.requests.filter((r) => r.path.endsWith("/git/trees")).length, 0, "the tree was never sent");
+		assert.deepEqual(t.github.state.pulls, []);
+		assert.deepEqual(t.github.state.commits, []);
+		assert.match(t.ledger(1).at(-1).lesson, /held the webhook secret in its content or its name/);
+		assert.deepEqual(leaks(writesOf(t.github).join("\n")), []);
+		assert.deepEqual(leaks(JSON.stringify(t.github.commentsOn(1))), []);
 	});
 });
 
@@ -422,4 +457,99 @@ test("serve fails clearly when Claude Code has no base URL anywhere", async () =
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
+});
+
+// ---- an approval must survive a restart ----
+
+test("a /merge posted while the service was down merges after the restart, pinned to the asked head", async () => {
+	const github = createFakeGithub({ agentLogin: OWNER, hexShas: true });
+	const first = await startService({ github });
+	first.issue(1);
+	await first.label(1);
+	await until(() => first.steps(1).includes("asked"), "the ask");
+	await first.stop();
+
+	// While the service is down: another login's /merge, an owner comment that is no command, and the owner's /merge.
+	github.addComment(101, "/merge", "mallory");
+	github.addComment(101, "/merge", OWNER);
+	github.addComment(101, "thanks, I will look", OWNER);
+	const head = github.state.pulls[0].head.sha;
+
+	const second = await startService({ github });
+	try {
+		await until(() => second.steps(1).includes("merged"), "the merge after the restart");
+		assert.deepEqual(github.state.merges, [{ number: 101, sha: head }]);
+		assert.equal(github.state.pulls[0].merged, true);
+	} finally {
+		await second.stop();
+	}
+
+	// A third start finds the issue finished and merges nothing more.
+	const third = await startService({ github });
+	try {
+		await third.app.reconcile();
+		assert.equal(github.state.merges.length, 1);
+	} finally {
+		await third.stop();
+	}
+});
+
+test("a /merge that was turned away with a 503 while the service restarted merges once it is back", async () => {
+	const github = createFakeGithub({ agentLogin: OWNER, hexShas: true });
+	const first = await startService({ github });
+	first.issue(1);
+	first.issue(2);
+	await first.label(1);
+	await until(() => first.steps(1).includes("asked"), "the ask");
+	first.script.coder.push(async () => ({ ok: false, error: "gave up" }));
+	await first.label(2);
+	await until(() => first.seen.restores.length === 1, "the restore");
+	assert.equal(first.runner.halted(), true);
+	assert.equal(await first.comment("/merge"), 503);
+	assert.deepEqual(github.state.merges, []);
+	await first.stop();
+
+	github.state.issues.get(2).state = "closed";
+	const head = github.state.pulls[0].head.sha;
+	const second = await startService({ github });
+	try {
+		await until(() => second.steps(1).includes("merged"), "the merge after the restart");
+		assert.deepEqual(github.state.merges, [{ number: 101, sha: head }]);
+	} finally {
+		await second.stop();
+	}
+});
+
+// ---- no write after a restore ----
+
+test("an owner /merge whose pull request read is still pending when a restore happens sends no merge, no close and no comment", async () => {
+	await withService({}, async (t) => {
+		t.issue(1);
+		t.issue(2);
+		await t.label(1);
+		await until(() => t.steps(1).includes("asked"), "the ask");
+
+		// The owner's /merge is confirmed, and then waits on the read of the pull request.
+		let release;
+		t.held.gate = new Promise((resolve) => (release = resolve));
+		assert.equal(await t.comment("/merge"), 202);
+		await until(() => t.held.reads === 1, "the held read");
+
+		// Meanwhile another issue ends in a restore.
+		t.script.coder.push(async () => ({ ok: false, error: "gave up" }));
+		await t.label(2);
+		await until(() => t.seen.restores.length === 1, "the restore");
+		assert.equal(t.runner.halted(), true);
+		const written = writesOf(t.github, { blobs: true }).length;
+		const comments = [1, 2, 101].map((n) => t.github.commentsOn(n).length);
+
+		release();
+		await until(() => t.seen.logs.join("").includes("comment hook failed"), "the refused merge");
+		assert.deepEqual(t.github.state.merges, []);
+		assert.equal(t.github.state.pulls[0].state, "open");
+		assert.equal(writesOf(t.github, { blobs: true }).length, written);
+		assert.deepEqual([1, 2, 101].map((n) => t.github.commentsOn(n).length), comments);
+		assert.equal(t.steps(1).includes("merged"), false);
+		assert.match(t.seen.logs.join(""), /refused to write/);
+	});
 });

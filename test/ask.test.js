@@ -154,7 +154,7 @@ test("the four-dependency call works and has no mail hook", async () => {
 	const { gateway, config } = world();
 	const ask = createAskAndMerge({ gateway, config, log: { info() {}, warn() {}, error() {} } });
 	assert.deepEqual(await ask.afterPullRequest({ issue: 5, pullRequest: 7, headSha: SHA }), { asked: true });
-	assert.deepEqual(Object.keys(ask).sort(), ["afterPullRequest", "onIssueComment"]);
+	assert.deepEqual(Object.keys(ask).sort(), ["afterPullRequest", "onIssueComment", "scan"]);
 });
 
 test("the hook arguments are checked", async () => {

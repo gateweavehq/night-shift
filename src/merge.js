@@ -118,8 +118,9 @@ export function createAskStore({ github, config }) {
 	};
 }
 
-function clip(text, max) {
-	const flat = redactKeyShapes(String(text ?? ""))
+// The text is redacted whole before it is cut: a cut inside the webhook secret would leave a piece of it behind.
+function clipText(text, max, redact) {
+	const flat = redact(String(text ?? ""))
 		.replace(/[\u0000-\u001f\u007f]/g, " ")
 		.replace(/\s+/g, " ")
 		.replaceAll("<", "&lt;")
@@ -131,8 +132,9 @@ function clip(text, max) {
  * Carries out the owner's answer. It never trusts who answered: callers check that first.
  * `journal` is optional; the lesson is also in the ledger, which rebuilds the journal after a restore.
  */
-export function createMerger({ github, pulls, config, log, journal, retry }) {
+export function createMerger({ github, pulls, config, log, journal, retry, redact = redactKeyShapes }) {
 	const busy = new Set();
+	const clip = (text, max) => clipText(text, max, redact);
 
 	async function post(number, body) {
 		return withRetry(() => github.createComment(number, body), { log, what: `comment on ${number}`, ...retry });
@@ -178,7 +180,7 @@ export function createMerger({ github, pulls, config, log, journal, retry }) {
 			return { result: "head-moved" };
 		}
 		const why = clip(res.data?.message, 200);
-		await post(ask.pr, `Not merged: GitHub refused the merge with status ${res.status}${why ? ` (${why})` : ""}. Fix that and answer again.`);
+		await postOnce(ask.pr, `Not merged: GitHub refused the merge with status ${res.status}${why ? ` (${why})` : ""}. Fix that and answer again.`);
 		return { result: "refused", status: res.status };
 	}
 

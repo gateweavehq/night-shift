@@ -44,7 +44,8 @@ export function createServer({ handler, log, maxBodyBytes = MAX_BODY_BYTES }) {
 // onIssue runs after an issue is claimed; slice 2 fills it in. onComment gets issue_comment.created.
 // deliveriesPath keeps handled delivery ids across restarts. retry ({ delays, sleep }) tunes backoff.
 // halted() says a checkpoint was restored: no job starts and no delivery is taken until the restart.
-export function createApp({ config, webhookSecret, gateway, log, onIssue = async () => {}, onComment, deliveriesPath, retry, halted = () => false }) {
+// afterReconcile runs after every reconcile (start-up included), for work that GitHub will not send again.
+export function createApp({ config, webhookSecret, gateway, log, onIssue = async () => {}, onComment, deliveriesPath, retry, halted = () => false, afterReconcile }) {
 	const github = createGithub({ gateway, repo: config.repo });
 	const wanted = String(config.label).toLowerCase();
 
@@ -95,7 +96,11 @@ export function createApp({ config, webhookSecret, gateway, log, onIssue = async
 		server,
 		queue,
 		github,
-		reconcile: () => reconcile({ github, queue, label: config.label, login: config.agentLogin, log, retry }),
+		reconcile: async () => {
+			const queued = await reconcile({ github, queue, label: config.label, login: config.agentLogin, log, retry });
+			if (afterReconcile && !halted()) await afterReconcile();
+			return queued;
+		},
 		listen: (port, host) =>
 			new Promise((resolve, reject) => {
 				server.once("error", reject);
