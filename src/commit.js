@@ -57,9 +57,13 @@ function describe(res) {
  * @param {string} [input.base] branch the pull request targets
  * @param {string[]} [input.ownedCommits] commits this run made on the branch earlier, as the caller recorded them.
  *   An existing branch is reused only when its head is one of them; any other branch is left alone and refused.
+ * @param {(sha: string) => (void | Promise<void>)} [input.onCommit] called with every commit this call is about to
+ *   point the branch at, after the commit exists and before the branch is created or moved. A caller records the
+ *   SHA there, so a failure later on (the pull request call, say) still leaves the branch recognisable as its own.
+ *   If it throws, the branch is not touched.
  * @returns {Promise<{ branch: string, commitSha: string, treeSha: string, pullNumber: number, pullUrl: string }>}
  */
-export async function commitAndOpenPullRequest({ gateway, repo, issueNumber, baseSha, baseTree, files, title, body, message, base = "main", ownedCommits = [] }) {
+export async function commitAndOpenPullRequest({ gateway, repo, issueNumber, baseSha, baseTree, files, title, body, message, base = "main", ownedCommits = [], onCommit }) {
 	if (!/^[\w.-]+\/[\w.-]+$/.test(repo ?? "")) throw new CommitError(`repo must look like owner/name, got "${repo}"`);
 	if (!Number.isInteger(issueNumber)) throw new CommitError("issueNumber must be an integer");
 	if (!baseSha) throw new CommitError("baseSha is required");
@@ -136,6 +140,7 @@ export async function commitAndOpenPullRequest({ gateway, repo, issueNumber, bas
 			parents: [baseSha],
 		});
 		commitSha = commit.sha;
+		await onCommit?.(commitSha);
 		// The create call fails when the branch exists, so a branch that appeared in the meantime is never overwritten.
 		const ref = await gateway.call("github", "POST", `${root}/git/refs`, { ref: `refs/heads/${branch}`, sha: commitSha });
 		if (ref.status === 422) throw new CommitError(`GitHub refused to create the branch ${branch}, so it is left as it is${describe(ref)}`, { status: 422 });
@@ -153,6 +158,7 @@ export async function commitAndOpenPullRequest({ gateway, repo, issueNumber, bas
 				parents: [baseSha],
 			});
 			commitSha = commit.sha;
+			await onCommit?.(commitSha);
 			// GitHub's REST ref update has no compare-and-swap, so the window between this read and the update
 			// is a limit of the API. We accept it because the branch name belongs to Night Shift: read the ref
 			// again right before the update and leave it alone if its head is no longer the one recorded.

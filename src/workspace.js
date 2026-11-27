@@ -76,6 +76,69 @@ async function mapLimit(items, limit, fn) {
 }
 
 /**
+ * The handle on a working copy that already exists: `{ dir, baseSha, commitSha, changedFiles, diff }`.
+ * `createWorkspace` returns one. A later process opens the same directory again with the two SHAs it
+ * saved: `baseSha` is the local baseline commit, `commitSha` the GitHub commit the copy was built from.
+ *
+ * @param {object} options
+ * @param {string} options.dir
+ * @param {string} options.baseSha
+ * @param {string} [options.commitSha]
+ * @param {(args: string[], options: {cwd: string, input?: Buffer|string}) => Promise<Buffer>} [options.runGit]
+ */
+export function openWorkspace({ dir, baseSha, commitSha, runGit = defaultRunGit }) {
+	if (!dir || !baseSha) throw new WorkspaceError("opening a working copy needs its directory and its baseline commit");
+	const root = path.resolve(dir);
+	const git = (args, options = {}) => runGit([...GIT_SETTINGS, ...args], { cwd: root, ...options });
+
+	// Stage everything, so that new files show up, then compare the index with the baseline.
+	// The comparison uses the baseline, so it still works if the coder made a commit of its own.
+	async function stage() {
+		await git(["add", "--all"]);
+	}
+
+	// Content comes from the staged blob, never from the working tree: a path the coder turned into a
+	// link must not make us read whatever the link points at.
+	async function changedFiles() {
+		await stage();
+		const raw = (await git(["diff", "--cached", "--raw", "-z", "--no-renames", "--no-ext-diff", "--no-abbrev", baseSha])).toString("utf8");
+		const fields = raw.split("\0");
+		const files = [];
+		for (let i = 0; i + 1 < fields.length; i += 2) {
+			const meta = fields[i];
+			const filePath = fields[i + 1];
+			// ":oldmode newmode oldsha newsha status"
+			const parts = meta.replace(/^:/, "").split(" ");
+			const [oldMode, newMode, , newSha] = parts;
+			const code = parts[4]?.[0];
+			if (!filePath) continue;
+			const mode = code === "D" ? oldMode : newMode;
+			if (!SUPPORTED_MODES.has(mode)) {
+				throw new WorkspaceError(`${filePath} has mode ${mode}, which Night Shift cannot send (a submodule or a nested repository?)`);
+			}
+			if (code === "D") {
+				files.push({ path: filePath, status: "deleted", mode, content: null });
+				continue;
+			}
+			files.push({
+				path: filePath,
+				status: code === "A" ? "added" : "modified",
+				mode,
+				content: await git(["cat-file", "blob", newSha]),
+			});
+		}
+		return files;
+	}
+
+	async function diff() {
+		await stage();
+		return (await git(["diff", "--cached", "--no-renames", "--no-ext-diff", "--no-color", baseSha])).toString("utf8");
+	}
+
+	return { dir: root, baseSha, commitSha, changedFiles, diff };
+}
+
+/**
  * Builds the working copy and returns `{ dir, baseSha, changedFiles, diff }`.
  *
  * @param {object} options
@@ -202,49 +265,5 @@ export async function createWorkspace({ gateway, repo, dir, branch = "main", run
 	await git(["commit", "--quiet", "--allow-empty", "--no-verify", "-m", `baseline ${commitSha}`]);
 	const baseSha = (await git(["rev-parse", "HEAD"])).toString("utf8").trim();
 
-	// Stage everything, so that new files show up, then compare the index with the baseline.
-	// The comparison uses the baseline, so it still works if the coder made a commit of its own.
-	async function stage() {
-		await git(["add", "--all"]);
-	}
-
-	// Content comes from the staged blob, never from the working tree: a path the coder turned into a
-	// link must not make us read whatever the link points at.
-	async function changedFiles() {
-		await stage();
-		const raw = (await git(["diff", "--cached", "--raw", "-z", "--no-renames", "--no-ext-diff", "--no-abbrev", baseSha])).toString("utf8");
-		const fields = raw.split("\0");
-		const files = [];
-		for (let i = 0; i + 1 < fields.length; i += 2) {
-			const meta = fields[i];
-			const filePath = fields[i + 1];
-			// ":oldmode newmode oldsha newsha status"
-			const parts = meta.replace(/^:/, "").split(" ");
-			const [oldMode, newMode, , newSha] = parts;
-			const code = parts[4]?.[0];
-			if (!filePath) continue;
-			const mode = code === "D" ? oldMode : newMode;
-			if (!SUPPORTED_MODES.has(mode)) {
-				throw new WorkspaceError(`${filePath} has mode ${mode}, which Night Shift cannot send (a submodule or a nested repository?)`);
-			}
-			if (code === "D") {
-				files.push({ path: filePath, status: "deleted", mode, content: null });
-				continue;
-			}
-			files.push({
-				path: filePath,
-				status: code === "A" ? "added" : "modified",
-				mode,
-				content: await git(["cat-file", "blob", newSha]),
-			});
-		}
-		return files;
-	}
-
-	async function diff() {
-		await stage();
-		return (await git(["diff", "--cached", "--no-renames", "--no-ext-diff", "--no-color", baseSha])).toString("utf8");
-	}
-
-	return { dir: root, baseSha, commitSha, changedFiles, diff };
+	return openWorkspace({ dir: root, baseSha, commitSha, runGit });
 }

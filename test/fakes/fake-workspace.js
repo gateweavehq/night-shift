@@ -16,20 +16,19 @@ async function walk(dir, prefix = "") {
 /**
  * @param {Record<number|string, Record<string, string>>} repos files of the repository, by issue number
  * @param {{ calls?: object[], baseSha?: string }} [options]
- * @returns the function to pass to createRunner as `createWorkspace`; it builds for the issue named in the directory
+ * @returns the function to pass to createRunner as `createWorkspace`; it builds for the issue named in the directory.
+ *   Its `open` property stands in for `openWorkspace`.
  */
 export function createFakeWorkspaceFactory(repos, { calls = [], baseSha = "base-sha" } = {}) {
-	return async function createWorkspace({ dir, repo, branch }) {
+	const filesOf = (dir) => {
 		const number = Number(/issue-(\d+)/.exec(dir)?.[1]);
 		const base = repos[number] ?? repos.default;
 		if (!base) throw new Error(`the fake repository has no files for issue ${number}`);
-		await mkdir(dir, { recursive: true });
-		if ((await readdir(dir)).length > 0) throw new Error("the working directory is not empty");
-		calls.push({ dir, repo, branch });
-		for (const [file, content] of Object.entries(base)) {
-			await mkdir(path.dirname(path.join(dir, file)), { recursive: true });
-			await writeFile(path.join(dir, file), content);
-		}
+		return base;
+	};
+
+	// The handle on a directory that holds the working copy, as openWorkspace() gives it.
+	function handle(dir, base) {
 		async function changedFiles() {
 			const now = await walk(dir);
 			const files = [];
@@ -51,5 +50,24 @@ export function createFakeWorkspaceFactory(repos, { calls = [], baseSha = "base-
 				return (await changedFiles()).map((f) => `--- ${f.path} (${f.status})\n${f.content?.toString("utf8") ?? ""}`).join("\n");
 			},
 		};
+	}
+
+	async function createWorkspace({ dir, repo, branch }) {
+		const base = filesOf(dir);
+		await mkdir(dir, { recursive: true });
+		if ((await readdir(dir)).length > 0) throw new Error("the working directory is not empty");
+		calls.push({ dir, repo, branch });
+		for (const [file, content] of Object.entries(base)) {
+			await mkdir(path.dirname(path.join(dir, file)), { recursive: true });
+			await writeFile(path.join(dir, file), content);
+		}
+		return handle(dir, base);
+	}
+
+	// Like openWorkspace(): the directory must already hold a working copy.
+	createWorkspace.open = async ({ dir }) => {
+		await readdir(dir);
+		return handle(dir, filesOf(dir));
 	};
+	return createWorkspace;
 }

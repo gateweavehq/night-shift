@@ -59,8 +59,8 @@ Every state change is posted to the issue first, as a comment whose last line is
 
 - `marker(step, data)` returns that line. `readLedger(comments, { login })` returns the parsed
   entries `{ commentId, step, ...data }` in order, trusting only comments by the agent's own login.
-- Steps: `claimed`, `checkpoint`, `attempt-failed`, `green`, `review`, `pull-request`, `asked`,
-  and the final ones `merged`, `declined`, `gave-up`.
+- Steps: `claimed`, `checkpoint`, `attempt-failed`, `green`, `review`, `fix-started`, `publishing`,
+  `pull-request`, `asked`, and the final ones `merged`, `declined`, `gave-up`.
 
 ### `spriteEnv` (src/sprite.js)
 
@@ -110,7 +110,8 @@ hooks.afterPullRequest({ issue, pullRequest, headSha });
 hooks.onIssueComment(event);
 ```
 
-- `afterPullRequest` runs once the ledger has the `pull-request` entry. `issue` is
+- `afterPullRequest` runs once the ledger has the `pull-request` entry, and the Sprite stays awake
+  (the runner's task is kept alive) until the hook returns, on a first run and on a repeat alike. `issue` is
   `{ number, title, body }`, `pullRequest` is `{ number, url, branch }` and `headSha` is the commit
   the branch points at. If the process stops before this hook returns, the next run calls it again
   until an `asked` entry is in the ledger, so a hook must check the ledger and be safe to repeat.
@@ -120,9 +121,23 @@ hooks.onIssueComment(event);
 - The ledger steps the runner writes: `checkpoint` `{ attempt, id }`, `attempt-failed`
   `{ attempt, checkpoint, lesson, output, testCommand?, phase? }` (`phase: "fix"` for a failed fix
   round, which does not use up an attempt), `green` `{ attempt, checkpoint, testCommand? }`,
-  `review` `{ attempt, round, findings, notChecked }` (`round: 2` marks a finished fix round),
+  `review` `{ attempt, round, findings, notChecked, blocking? }` (`round: 1` is the reader's answer:
+  `findings` keeps at most 20, blocking ones first, and `blocking` counts all of them; `round: 2`
+  marks a finished fix round), `fix-started` `{ attempt }` (written before the fix coder runs, so a
+  review that was saved but never acted on can be told from a fix round that began),
+  `publishing` `{ attempt, commit }` (a commit SHA, written before the branch is made to point at it),
   `pull-request` `{ attempt, number, url, branch, headSha, commits }` and `gave-up` `{ reason }`.
-  `commits` lists every commit SHA the pull request writer returned. It is passed back as
-  `ownedCommits` on a later call.
+  `commits` lists every commit SHA the pull request writer returned or the runner recorded as
+  `publishing`. It is passed back as `ownedCommits` on a later call, so a branch left behind by a
+  failed pull request call is still recognised as the runner's own.
+- Everything that reaches the ledger or a pull request is redacted for key-shaped values before it is
+  cut to length, hidden marker fields included. A test command with a key-shaped value is never written
+  to the ledger.
+- `testCommand` is recorded once, by the first test run that really started the command (a timeout
+  counts as started). A fix round never records it.
+- A failed attempt writes a rollback marker (`rollback.json` in the data directory) before it posts
+  `attempt-failed`. The marker is on the disk a checkpoint covers, so the restore removes it. A run that
+  finds one restores that checkpoint first and starts no work. Jobs wait for start-up recovery
+  (`runner.recover()`) before they read the journal.
 - After `restore` the runner does nothing: a restarted run reads the ledger and carries on. Anything
   a hook needs to survive a restore belongs in the ledger, not on disk or in memory.

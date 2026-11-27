@@ -9,6 +9,8 @@ export const STEPS = [
 	"attempt-failed",
 	"green",
 	"review",
+	"fix-started",
+	"publishing",
 	"pull-request",
 	"asked",
 	"merged",

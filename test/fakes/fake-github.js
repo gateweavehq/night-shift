@@ -1,6 +1,8 @@
 // An in-memory GitHub behind the `gateway.call` shape: issues, issue comments, and the Git Data and
 // pull request calls that src/commit.js makes. It outlives a "restart" in a test, as GitHub does.
 
+import { createHash } from "node:crypto";
+
 const json = (status, data) => ({ status, data, headers: {} });
 
 export function createFakeGithub({ repo = "acme/widgets", agentLogin = "night-shift-bot", issues = {}, label = "night-shift" } = {}) {
@@ -61,10 +63,15 @@ export function createFakeGithub({ repo = "acme/widgets", agentLogin = "night-sh
 			return json(200, { sha: match[1], tree: { sha: known?.tree ?? `tree-of-${match[1]}` } });
 		}
 		if (method === "POST" && rest === "/git/blobs") {
-			state.blobs.push(Buffer.from(body.content, "base64"));
-			return json(201, { sha: `blob-${state.blobs.length}` });
+			const content = Buffer.from(body.content, "base64");
+			state.blobs.push(content);
+			return json(201, { sha: `blob-${createHash("sha1").update(content).digest("hex").slice(0, 12)}` });
 		}
-		if (method === "POST" && rest === "/git/trees") return json(201, { sha: `tree-${state.commits.length + 1}` });
+		// The tree id follows what is in it, as on GitHub: the same change gives the same tree.
+		if (method === "POST" && rest === "/git/trees") {
+			const hash = createHash("sha1").update(JSON.stringify([body.base_tree, body.tree])).digest("hex").slice(0, 12);
+			return json(201, { sha: `tree-${hash}` });
+		}
 		if (method === "POST" && rest === "/git/commits") {
 			const sha = `commit-${state.commits.length + 1}`;
 			state.commits.push({ sha, tree: body.tree, parents: body.parents, message: body.message });
@@ -75,6 +82,12 @@ export function createFakeGithub({ repo = "acme/widgets", agentLogin = "night-sh
 			if (state.branches.has(name)) return json(422, { message: "Reference already exists" });
 			state.branches.set(name, body.sha);
 			return json(201, {});
+		}
+		match = /^\/git\/refs\/heads\/(.+)$/.exec(rest);
+		if (match && method === "PATCH") {
+			if (!state.branches.has(match[1])) return json(422, { message: "Reference does not exist" });
+			state.branches.set(match[1], body.sha);
+			return json(200, {});
 		}
 		if (method === "GET" && rest === "/pulls") {
 			const head = params.get("head") ?? "";

@@ -8,17 +8,21 @@
 // tests. Red tests post `attempt-failed` and then restore, and that restore is the last call the
 // process makes. Green tests take a second checkpoint, the reader looks at the diff, and a blocking
 // finding starts exactly one fix round.
+//
+// A restore can be interrupted, and the ledger has already moved on by then. So a rollback marker is
+// written to the disk before the failure is posted. The restore brings back a disk from before the
+// marker, which is how the marker disappears. A run that finds one restores first and works after.
 
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { commitAndOpenPullRequest as defaultCommit } from "./commit.js";
 import { createGithub, withRetry } from "./github.js";
 import { isFinal, marker, readLedger } from "./ledger.js";
-import { redactKeyShapes } from "./log.js";
+import { hasKeyShape, redactKeyShapes } from "./log.js";
 import { renderPullRequestBody } from "./pr-body.js";
 import { assertFamilies } from "./reader.js";
 import { chooseTestCommand, NoTestCommandError, OUTPUT_TAIL_BYTES, runTests as defaultRunTests } from "./tests-runner.js";
-import { createWorkspace as defaultCreateWorkspace } from "./workspace.js";
+import { createWorkspace as defaultCreateWorkspace, openWorkspace as defaultOpenWorkspace } from "./workspace.js";
 
 const LESSON_BYTES = 600;
 const MAX_FINDINGS = 20;
@@ -56,6 +60,21 @@ function fenced(text) {
 	return `${fence}text\n${text}\n${fence}`;
 }
 
+/** How many blocking findings the reader listed. The ledger keeps up to MAX_FINDINGS of them, but counts all. */
+export function blockingCount(review) {
+	if (Number.isInteger(review?.blocking)) return review.blocking;
+	return (review?.findings ?? []).filter((f) => f.severity === "blocking").length;
+}
+
+/** The commits this run has put on the pull request's branch, as the ledger recorded them. */
+function ownedFromLedger(entries) {
+	return entries.flatMap((e) => {
+		if (e.step === "pull-request") return Array.isArray(e.commits) ? e.commits.filter((c) => typeof c === "string") : [];
+		if (e.step === "publishing" && typeof e.commit === "string") return [e.commit];
+		return [];
+	});
+}
+
 /** What a run needs from the ledger to decide where to go on. Pure. */
 export function planFromLedger(entries, { maxAttempts }) {
 	if (isFinal(entries)) return { kind: "final" };
@@ -65,7 +84,7 @@ export function planFromLedger(entries, { maxAttempts }) {
 	let asked = false;
 	for (const entry of entries) {
 		if (entry.step === "checkpoint") {
-			current = { attempt: entry.attempt, checkpoint: entry.id, green: null, review: null, fixFailed: false, fixed: false };
+			current = { attempt: entry.attempt, checkpoint: entry.id, green: null, review: null, fixStarted: false, fixFailed: false, fixed: false };
 		} else if (entry.step === "attempt-failed") {
 			// A failed fix round does not use up an attempt: the green work is kept.
 			if (entry.phase === "fix") {
@@ -81,6 +100,8 @@ export function planFromLedger(entries, { maxAttempts }) {
 				if (entry.round === 2) current.fixed = true;
 				else current.review = entry;
 			}
+		} else if (entry.step === "fix-started") {
+			if (current) current.fixStarted = true;
 		} else if (entry.step === "pull-request") {
 			pullRequest = entry;
 		} else if (entry.step === "asked") {
@@ -148,7 +169,7 @@ async function readIfExists(file) {
 
 // The change that goes into the pull request is saved to disk before the green checkpoint is taken,
 // so a restore of that checkpoint brings it back and a new process can open the pull request.
-async function saveSnapshot(dir, { files, summary, baseSha, command, durationMs }) {
+async function saveSnapshot(dir, { files, summary, baseSha, workspaceBase, command, durationMs }) {
 	await rm(dir, { recursive: true, force: true });
 	await mkdir(path.join(dir, "blobs"), { recursive: true });
 	const listed = [];
@@ -157,7 +178,7 @@ async function saveSnapshot(dir, { files, summary, baseSha, command, durationMs 
 		listed.push({ path: file.path, status: file.status, mode: file.mode, blob: file.content == null ? null : index });
 	}
 	const manifest = path.join(dir, "manifest.json");
-	await writeFile(`${manifest}.tmp`, JSON.stringify({ baseSha, summary, command, durationMs, files: listed }), "utf8");
+	await writeFile(`${manifest}.tmp`, JSON.stringify({ baseSha, workspaceBase, summary, command, durationMs, files: listed }), "utf8");
 	await rename(`${manifest}.tmp`, manifest);
 }
 
@@ -177,18 +198,46 @@ async function loadSnapshot(dir) {
 	return { ...manifest, files };
 }
 
-// What goes into the ledger about a finding: enough to write the pull request body later.
+// What goes into the ledger about a finding: enough to write the pull request body and the fix prompt
+// later. Every text is redacted before it is cut, so a cut cannot leave half a key behind. Blocking
+// findings are kept first, so the cap never drops one, and the reader's order is kept.
 function compactFindings(findings) {
-	return findings.slice(0, MAX_FINDINGS).map((f) => ({
-		rank: f.rank,
-		severity: f.severity,
-		file: headBytes(f.file, 200),
-		line: f.line,
-		claim: headBytes(f.claim, FIELD_BYTES),
-		evidence: headBytes(f.evidence, FIELD_BYTES),
-		fix: headBytes(f.fix, FIELD_BYTES),
+	const clean = findings.map((f, index) => ({
+		index,
+		blocking: f.severity === "blocking",
+		finding: {
+			rank: f.rank,
+			severity: f.severity,
+			file: headBytes(safe(f.file), 200),
+			line: f.line,
+			claim: headBytes(safe(f.claim), FIELD_BYTES),
+			evidence: headBytes(safe(f.evidence), FIELD_BYTES),
+			fix: headBytes(safe(f.fix), FIELD_BYTES),
+		},
 	}));
+	return [...clean]
+		.sort((a, b) => Number(b.blocking) - Number(a.blocking) || a.index - b.index)
+		.slice(0, MAX_FINDINGS)
+		.sort((a, b) => a.index - b.index)
+		.map((item) => item.finding);
 }
+
+// The paths whose bytes, mode or status differ between two lists of changed files.
+function changedPaths(before, after) {
+	const same = (a, b) => (a == null || b == null ? a == b : Buffer.compare(Buffer.from(a), Buffer.from(b)) === 0);
+	const known = new Map(before.map((f) => [f.path, f]));
+	const out = new Set();
+	for (const file of after) {
+		const old = known.get(file.path);
+		if (!old || old.status !== file.status || old.mode !== file.mode || !same(old.content, file.content)) out.add(file.path);
+		known.delete(file.path);
+	}
+	for (const missing of known.keys()) out.add(missing);
+	return [...out].sort();
+}
+
+// The command has started when it ran to an exit code or was still running when the timeout hit.
+const startedCommand = (result) => result.timedOut === true || result.exitCode !== null;
 
 /**
  * @param {object} deps
@@ -205,8 +254,8 @@ function compactFindings(findings) {
  * @param {object} [deps.retry] `{ delays, sleep }` for GitHub calls
  * @param {number} [deps.heartbeatMs]
  * @param {string} [deps.heartbeatExpire]
- * The rest are for tests: `runTests`, `createWorkspace` and `commitAndOpenPullRequest` default to
- * the real ones.
+ * The rest are for tests: `runTests`, `createWorkspace`, `openWorkspace` and `commitAndOpenPullRequest`
+ * default to the real ones.
  */
 export function createRunner({
 	config,
@@ -223,6 +272,7 @@ export function createRunner({
 	heartbeatExpire = "5m",
 	runTests = defaultRunTests,
 	createWorkspace = defaultCreateWorkspace,
+	openWorkspace = defaultOpenWorkspace,
 	commitAndOpenPullRequest = defaultCommit,
 }) {
 	assertFamilies(config);
@@ -288,6 +338,29 @@ export function createRunner({
 	const issueDir = (number) => path.join(dataDir, `issue-${number}`);
 	const snapshotDir = (number, round) => path.join(issueDir(number), `change-${round}`);
 
+	// The rollback marker lives on the disk a checkpoint covers. It is written after the checkpoint it names
+	// was taken, so restoring that checkpoint removes it. It is what a restore that never finished leaves.
+	const rollbackFile = path.join(dataDir, "rollback.json");
+
+	async function writeRollback(data) {
+		await mkdir(dataDir, { recursive: true });
+		await writeFile(`${rollbackFile}.tmp`, JSON.stringify(data), "utf8");
+		await rename(`${rollbackFile}.tmp`, rollbackFile);
+	}
+
+	async function readRollback() {
+		const text = await readIfExists(rollbackFile);
+		if (text === null) return null;
+		let data = null;
+		try {
+			data = JSON.parse(text.toString("utf8"));
+		} catch {
+			// Reported below.
+		}
+		if (typeof data?.checkpoint !== "string") throw new Error("the rollback marker cannot be read, so no run can tell which checkpoint to go back to");
+		return data;
+	}
+
 	async function runInner({ issue, entries, plan, heartbeat }) {
 		const number = issue.number;
 
@@ -298,6 +371,8 @@ export function createRunner({
 			return { status: "restored", checkpoint: id };
 		}
 
+		// Order matters: the marker first (it is on the disk the restore rolls back), then the ledger, then the
+		// restore as the last call. A restore that fails leaves the marker, and the next run does it again.
 		async function failAttempt({ attempt, checkpoint, phase, lesson, output = "", testCommand }) {
 			const cleanLesson = headBytes(oneLine(safe(lesson)), LESSON_BYTES);
 			const cleanOutput = tailBytes(safe(output), OUTPUT_TAIL_BYTES);
@@ -308,6 +383,7 @@ export function createRunner({
 				`Lesson: ${cleanLesson}`,
 				...(cleanOutput === "" ? [] : ["", "Last output:", "", fenced(cleanOutput)]),
 			].join("\n");
+			await writeRollback({ issue: number, checkpoint });
 			await post(
 				number,
 				"attempt-failed",
@@ -328,6 +404,12 @@ export function createRunner({
 			const how = result.timedOut ? "timed out" : result.exitCode === null ? "could not run" : `failed with exit code ${result.exitCode}`;
 			const tail = oneLine(tailBytes(safe(result.output), 300));
 			return `Attempt ${attempt}: \`${result.command}\` ${how}.${tail ? ` It ended with: ${tail}` : ""}`;
+		}
+
+		// Tests that pass but touch a file of the change would make the reviewed bytes differ from the published ones.
+		function touchedLesson(attempt, paths) {
+			const shown = paths.slice(0, 5).map((p) => `\`${p}\``).join(", ");
+			return `Attempt ${attempt}: the tests passed but changed ${shown}${paths.length > 5 ? " and more" : ""} in the working copy. Tests must leave the files of the change as they are.`;
 		}
 
 		// The coder's own failure, or a change that did nothing, is a failed attempt like red tests.
@@ -366,13 +448,14 @@ export function createRunner({
 				return undefined;
 			};
 			const findings = review.findings.map((f) => ({ ...f, ...(status(f) ? { status: status(f) } : {}) }));
-			const title = oneLine(issue.title).slice(0, TITLE_CHARS) || `Issue ${number}`;
+			const title = safe(oneLine(issue.title)).slice(0, TITLE_CHARS) || `Issue ${number}`;
+			// What the coder wrote (the summary and the file names) is private until it is redacted here.
 			const prBody = renderPullRequestBody({
 				issueNumber: number,
-				summary: snapshot.summary,
-				files: snapshot.files,
+				summary: safe(snapshot.summary),
+				files: snapshot.files.map((f) => ({ path: safe(f.path), status: f.status })),
 				run: {
-					command: snapshot.command,
+					command: safe(snapshot.command),
 					passed: true,
 					durationMs: snapshot.durationMs,
 					attempts: current.attempt,
@@ -380,8 +463,10 @@ export function createRunner({
 				},
 				reader: { findings, notChecked: review.notChecked },
 			});
-			// Every commit an earlier call returned, so the branch is recognised as ours.
-			const ownedCommits = entries.flatMap((e) => (e.step === "pull-request" ? (e.commits ?? []) : []));
+			// Every commit a run put on the branch, so the branch is recognised as ours. A commit is written to the
+			// ledger before the branch points at it: if the pull request call fails after that, the next run can still
+			// take the branch back and finish the pull request.
+			const owned = new Set(ownedFromLedger(entries));
 			await heartbeat.beat();
 			const result = await commitAndOpenPullRequest({
 				gateway,
@@ -392,9 +477,14 @@ export function createRunner({
 				title,
 				body: prBody,
 				base,
-				ownedCommits,
+				ownedCommits: [...owned],
+				onCommit: async (sha) => {
+					if (owned.has(sha)) return;
+					await post(number, "publishing", { attempt: current.attempt, commit: sha }, `Night Shift is about to publish commit ${sha} for attempt ${current.attempt}.`);
+					owned.add(sha);
+				},
 			});
-			const commits = [...new Set([...ownedCommits, result.commitSha])];
+			const commits = [...new Set([...owned, result.commitSha])];
 			await post(
 				number,
 				"pull-request",
@@ -402,10 +492,105 @@ export function createRunner({
 				`Night Shift opened pull request #${result.pullNumber}: ${result.pullUrl}`,
 			);
 			await rm(issueDir(number), { recursive: true, force: true });
-			await heartbeat.stop();
+			// The heartbeat stays until the hook has returned: the caller of the run ends it.
 			const pullRequest = { number: result.pullNumber, url: result.pullUrl, branch: result.branch };
 			await resolvedHooks.afterPullRequest({ issue, pullRequest, headSha: result.commitSha });
 			return { status: "pull-request", pullRequest, headSha: result.commitSha };
+		}
+
+		async function runCoder(workspace, command, task) {
+			await heartbeat.beat();
+			try {
+				return await coder.run({ ...task, lessons: await journal.lessons(), testCommand: command, workdir: workspace.dir });
+			} catch (error) {
+				return { ok: false, error: `the coding agent could not run: ${error.message}` };
+			}
+		}
+
+		// Runs the tests, then looks again at the change: a test that rewrites a file of it is reported in `touched`.
+		// `before` is the verified change. Whatever is saved and reviewed afterwards is that list, not a new read.
+		async function testChange(workspace, command, before) {
+			await heartbeat.beat();
+			const result = await runTests({ dir: workspace.dir, command, timeoutMs: testTimeoutMs });
+			await heartbeat.beat();
+			const touched = result.exitCode === 0 ? changedPaths(before, await workspace.changedFiles()) : [];
+			return { ...result, command, touched };
+		}
+
+		// The one fix round. Its start is its own ledger entry, so a run that stopped before the coder ran can be
+		// told from one that stopped in the middle of it. It never records a test command: the green entry did.
+		async function fixRound({ workspace, current, command, base: snap, firstSummary }) {
+			const { attempt } = current;
+			const greenId = current.green.checkpoint;
+			const fixLesson = (text) => `Fix round of attempt ${attempt}: ${text}`;
+			const blockers = current.review.findings.filter((f) => f.severity === "blocking");
+			await post(number, "fix-started", { attempt }, `Night Shift is starting the fix round of attempt ${attempt}.`);
+			const problems = blockers.map((f) => `- ${f.file}:${f.line} ${f.claim} Suggested fix: ${f.fix}`).join("\n");
+			const fixIssue = {
+				...issue,
+				body: `${issue.body}\n\nA reader found these blocking problems in your change. Fix them:\n${problems}`,
+			};
+			const fix = await runCoder(workspace, command, { issue: fixIssue });
+			if (!fix.ok) {
+				return failAttempt({ attempt, checkpoint: greenId, phase: "fix", lesson: fixLesson(coderLesson(attempt, fix)) });
+			}
+			const fixedFiles = await workspace.changedFiles();
+			const retested = fixedFiles.length === 0 ? null : await testChange(workspace, command, fixedFiles);
+			if (retested === null || retested.exitCode !== 0 || retested.touched.length > 0) {
+				const lesson =
+					retested === null
+						? fixLesson("the coding agent left no change.")
+						: retested.exitCode !== 0
+							? fixLesson(testLesson(attempt, retested))
+							: fixLesson(touchedLesson(attempt, retested.touched));
+				return failAttempt({ attempt, checkpoint: greenId, phase: "fix", lesson, output: retested?.output ?? "" });
+			}
+			await saveSnapshot(snapshotDir(number, 2), {
+				...snap,
+				durationMs: retested.durationMs,
+				files: fixedFiles,
+				summary: fix.summary || firstSummary,
+			});
+			await post(
+				number,
+				"review",
+				{ attempt, round: 2, outcome: "fixed" },
+				"The fix round ran and the tests still pass. The reader did not look at the fixed change.",
+			);
+			return openPullRequest({ current: { ...current, fixed: true }, review: current.review });
+		}
+
+		// The review is saved but the fix round never began. The working copy is opened again from the disk, and
+		// the fix round runs only if it still holds exactly the saved change. Otherwise the green work goes ahead
+		// with its findings marked open.
+		async function resumeFix({ current }) {
+			const snapshot = await loadSnapshot(snapshotDir(number, 1));
+			let workspace = null;
+			let why = "its working copy could not be opened again";
+			if (snapshot?.workspaceBase) {
+				try {
+					const opened = await openWorkspace({ dir: path.join(issueDir(number), "work"), baseSha: snapshot.workspaceBase, commitSha: snapshot.baseSha });
+					if (changedPaths(snapshot.files, await opened.changedFiles()).length === 0) workspace = opened;
+					else why = "its working copy no longer matched the saved change";
+				} catch (error) {
+					log.warn("could not open the working copy again", { issue: number, error });
+				}
+			}
+			if (!workspace) {
+				return failAttempt({
+					attempt: current.attempt,
+					checkpoint: current.green.checkpoint,
+					phase: "fix",
+					lesson: `Attempt ${current.attempt}: the run stopped before the fix round began and ${why}, so the fix round was skipped.`,
+				});
+			}
+			return fixRound({
+				workspace,
+				current,
+				command: snapshot.command,
+				base: { baseSha: snapshot.baseSha, workspaceBase: snapshot.workspaceBase, command: snapshot.command, durationMs: snapshot.durationMs },
+				firstSummary: snapshot.summary ?? "",
+			});
 		}
 
 		// ---- the routes ----
@@ -415,8 +600,8 @@ export function createRunner({
 		if (plan.kind === "unfinished") {
 			const { current } = plan;
 			const review = current.review;
-			const decided = current.fixFailed || current.fixed || (review && !review.findings.some((f) => f.severity === "blocking"));
-			if (review && decided) return openPullRequest({ current, review });
+			if (review && (current.fixFailed || current.fixed || blockingCount(review) === 0)) return openPullRequest({ current, review });
+			if (review && !current.fixStarted) return resumeFix({ current });
 			if (review) {
 				// The run stopped during the fix round. Its changes are not trusted: go back to the green work.
 				return failAttempt({
@@ -452,41 +637,30 @@ export function createRunner({
 			if (error instanceof NoTestCommandError) return closeWithGaveUp(safe(error.message));
 			throw error;
 		}
-		const learned = chosen.source === "journal" ? {} : { testCommand: chosen.command };
+		// A command with a key-shaped value stays off the ledger: it is chosen again from the repository next time.
+		const learned = chosen.source === "journal" || hasKeyShape(chosen.command) ? {} : { testCommand: chosen.command };
 
-		async function runCoder(task) {
-			await heartbeat.beat();
-			try {
-				return await coder.run({ ...task, lessons: await journal.lessons(), testCommand: chosen.command, workdir: workspace.dir });
-			} catch (error) {
-				return { ok: false, error: `the coding agent could not run: ${error.message}` };
-			}
-		}
-
-		async function testChange() {
-			await heartbeat.beat();
-			const result = await runTests({ dir: workspace.dir, command: chosen.command, timeoutMs: testTimeoutMs });
-			await heartbeat.beat();
-			return { ...result, command: chosen.command };
-		}
-
-		const first = await runCoder({ issue });
+		const first = await runCoder(workspace, chosen.command, { issue });
 		if (!first.ok) return failAttempt({ attempt, checkpoint: startId, lesson: coderLesson(attempt, first) });
 		const files = await workspace.changedFiles();
 		if (files.length === 0) {
 			return failAttempt({ attempt, checkpoint: startId, lesson: `Attempt ${attempt}: the coding agent changed no file.` });
 		}
 
-		const tested = await testChange();
-		// The command is learned once: only a run that really started it counts.
-		const record = tested.exitCode === null ? {} : learned;
+		const tested = await testChange(workspace, chosen.command, files);
+		// The command is learned once, on this first run, and only when it really started.
+		const record = startedCommand(tested) ? learned : {};
 		if (tested.exitCode !== 0) {
 			return failAttempt({ attempt, checkpoint: startId, lesson: testLesson(attempt, tested), output: tested.output, ...record });
 		}
+		if (tested.touched.length > 0) {
+			return failAttempt({ attempt, checkpoint: startId, lesson: touchedLesson(attempt, tested.touched), output: tested.output, ...record });
+		}
 
-		// Green. The change is saved first so the green checkpoint holds it.
-		const common = { baseSha: workspace.commitSha, command: chosen.command, durationMs: tested.durationMs };
-		await saveSnapshot(snapshotDir(number, 1), { ...common, files, summary: first.summary ?? "" });
+		// Green. `files` is now the verified change: it is saved first so the green checkpoint holds it, and the
+		// reader and the pull request both come from it.
+		const snap = { baseSha: workspace.commitSha, workspaceBase: workspace.baseSha, command: chosen.command, durationMs: tested.durationMs };
+		await saveSnapshot(snapshotDir(number, 1), { ...snap, files, summary: first.summary ?? "" });
 		const greenId = await spriteEnv.checkpoint(`night-shift issue ${number} attempt ${attempt} green`);
 		const greenEntry = { attempt, checkpoint: greenId, durationMs: tested.durationMs, ...record };
 		const postedGreen = await post(number, "green", greenEntry, `The tests passed. Night Shift took checkpoint ${greenId}.`);
@@ -498,51 +672,34 @@ export function createRunner({
 		await heartbeat.beat();
 		const found = await reader.review({ issue: { title: issue.title, body: issue.body }, diff: await workspace.diff() });
 		await heartbeat.beat();
-		const findings = compactFindings(found.findings);
-		const notChecked = headBytes(found.notChecked ?? "", 600);
-		const blocking = findings.filter((f) => f.severity === "blocking");
+		// Blockers are counted on the whole answer, before the list is cut down for the ledger.
+		const listed = Array.isArray(found?.findings) ? found.findings : [];
+		const blockingTotal = listed.filter((f) => f.severity === "blocking").length;
+		const findings = compactFindings(listed);
+		const notChecked = headBytes(safe(found?.notChecked ?? ""), 600);
 		await post(
 			number,
 			"review",
-			{ attempt, round: 1, findings, notChecked, blocking: blocking.length },
-			`The second reader listed ${findings.length} problem${findings.length === 1 ? "" : "s"}, ${blocking.length} of them blocking. It does not approve anything.`,
+			{ attempt, round: 1, findings, notChecked, blocking: blockingTotal, ...(listed.length > findings.length ? { omitted: listed.length - findings.length } : {}) },
+			`The second reader listed ${listed.length} problem${listed.length === 1 ? "" : "s"}, ${blockingTotal} of them blocking. It does not approve anything.`,
 		);
 		const current = {
 			attempt,
 			checkpoint: startId,
 			green: { ...greenEntry, step: "green" },
-			review: { findings, notChecked },
+			review: { findings, notChecked, blocking: blockingTotal },
+			fixStarted: false,
 			fixFailed: false,
 			fixed: false,
 		};
-		if (blocking.length === 0) return openPullRequest({ current, review: current.review });
+		if (blockingTotal === 0) return openPullRequest({ current, review: current.review });
 
 		// Exactly one fix round.
-		const problems = blocking.map((f) => `- ${f.file}:${f.line} ${f.claim} Suggested fix: ${f.fix}`).join("\n");
-		const fixIssue = {
-			...issue,
-			body: `${issue.body}\n\nA reader found these blocking problems in your change. Fix them:\n${problems}`,
-		};
-		const fix = await runCoder({ issue: fixIssue });
-		const fixLesson = (text) => `Fix round of attempt ${attempt}: ${text}`;
-		if (!fix.ok) {
-			return failAttempt({ attempt, checkpoint: greenId, phase: "fix", lesson: fixLesson(coderLesson(attempt, fix)), ...record });
-		}
-		const fixedFiles = await workspace.changedFiles();
-		const retested = fixedFiles.length === 0 ? null : await testChange();
-		if (retested === null || retested.exitCode !== 0) {
-			const lesson = retested === null ? fixLesson("the coding agent left no change.") : fixLesson(testLesson(attempt, retested));
-			return failAttempt({ attempt, checkpoint: greenId, phase: "fix", lesson, output: retested?.output ?? "", ...record });
-		}
-		await saveSnapshot(snapshotDir(number, 2), { ...common, durationMs: retested.durationMs, files: fixedFiles, summary: fix.summary || first.summary || "" });
-		await post(
-			number,
-			"review",
-			{ attempt, round: 2, outcome: "fixed" },
-			"The fix round ran and the tests still pass. The reader did not look at the fixed change.",
-		);
-		return openPullRequest({ current: { ...current, fixed: true }, review: current.review });
+		return fixRound({ workspace, current, command: chosen.command, base: snap, firstSummary: first.summary ?? "" });
 	}
+
+	// Start-up recovery, if any is running. A job waits for it: the journal it reads must be complete.
+	let recovering = Promise.resolve();
 
 	/**
 	 * Works one issue. The queue calls it after the issue is claimed. A run that restores a
@@ -550,24 +707,25 @@ export function createRunner({
 	 * @param {{ number: number }} input
 	 */
 	async function run({ number }) {
+		await recovering;
+		// A restore that did not finish comes first: new work on a disk that still holds the old attempt would
+		// be checkpointed with it.
+		const pending = await readRollback();
+		if (pending) {
+			log.warn("an earlier restore did not finish, so it is done again first", { issue: pending.issue, checkpoint: pending.checkpoint });
+			await spriteEnv.restore(pending.checkpoint);
+			return { status: "restored", checkpoint: pending.checkpoint };
+		}
+
 		const entries = await readEntries(number);
 		await syncJournal(entries);
 		const plan = planFromLedger(entries, limits);
 		if (plan.kind === "final") return { status: "final" };
+		// The hook has been told already.
+		if (plan.kind === "pull-request" && plan.asked) return { status: "pull-request" };
 
 		const issue = await getIssue(number);
-		if (plan.kind === "pull-request") {
-			// The run ended before its hook did. A hook must tolerate this: it is told once more.
-			if (plan.asked) return { status: "pull-request" };
-			const { pullRequest: pr } = plan;
-			await resolvedHooks.afterPullRequest({
-				issue,
-				pullRequest: { number: pr.number, url: pr.url, branch: pr.branch },
-				headSha: pr.headSha,
-			});
-			return { status: "pull-request" };
-		}
-
+		// The Sprite stays awake for the whole run, the hook included.
 		const heartbeat = createHeartbeat({
 			spriteEnv,
 			name: `night-shift-issue-${number}`,
@@ -577,17 +735,23 @@ export function createRunner({
 		});
 		await heartbeat.start();
 		try {
+			if (plan.kind === "pull-request") {
+				// The run ended before its hook did. A hook must tolerate this: it is told once more.
+				const { pullRequest: pr } = plan;
+				await resolvedHooks.afterPullRequest({
+					issue,
+					pullRequest: { number: pr.number, url: pr.url, branch: pr.branch },
+					headSha: pr.headSha,
+				});
+				return { status: "pull-request" };
+			}
 			return await runInner({ issue, entries, plan, heartbeat });
 		} finally {
 			await heartbeat.stop();
 		}
 	}
 
-	/**
-	 * Start-up: rebuilds the journal from the ledger of every open labelled issue. Safe to repeat.
-	 * A restore rolls the journal back, and an issue that already ended is not queued again.
-	 */
-	async function recover() {
+	async function recoverNow() {
 		const issues = await read("list open issues", () => github.listOpenLabeledIssues(config.label));
 		let failed = 0;
 		for (const issue of issues) {
@@ -599,6 +763,17 @@ export function createRunner({
 			}
 		}
 		log.info("journal rebuilt from the ledger", { issues: issues.length, failed });
+	}
+
+	/**
+	 * Start-up: rebuilds the journal from the ledger of every open labelled issue. Safe to repeat.
+	 * A restore rolls the journal back, and an issue that already ended is not queued again.
+	 * `run` waits for any recovery that has started, so call this before the first job can run.
+	 */
+	function recover() {
+		const job = recoverNow();
+		recovering = Promise.allSettled([recovering, job]);
+		return job;
 	}
 
 	return {

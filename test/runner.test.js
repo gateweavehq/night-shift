@@ -9,7 +9,7 @@ import { commitAndOpenPullRequest } from "../src/commit.js";
 import { createJournal } from "../src/journal.js";
 import { marker, readLedger } from "../src/ledger.js";
 import { createLog } from "../src/log.js";
-import { createRunner, planFromLedger } from "../src/runner.js";
+import { blockingCount, createRunner, planFromLedger } from "../src/runner.js";
 import { createFakeGithub } from "./fakes/fake-github.js";
 import { createFakeSpriteEnv, createFakeSpriteStore, ProcessRestarted } from "./fakes/fake-sprite-env.js";
 import { createFakeWorkspaceFactory } from "./fakes/fake-workspace.js";
@@ -66,6 +66,7 @@ function createWorld({ issues = { 1: { title: "Fix the value", body: "Make the v
 		commitCalls: [],
 		hookCalls: [],
 		atRestore: [],
+		failRestores: 0,
 		cleanup() {
 			rmSync(root, { recursive: true, force: true });
 			store.cleanup();
@@ -88,6 +89,10 @@ function createWorld({ issues = { 1: { title: "Fix the value", body: "Make the v
 			},
 			restore: async (id) => {
 				events.push(`restore ${id}`);
+				if (world.failRestores > 0) {
+					world.failRestores--;
+					throw new Error("restore interrupted");
+				}
 				const last = world.ledger(1).at(-1) ?? null;
 				world.atRestore.push({ id, last });
 				return inner.restore(id);
@@ -130,10 +135,16 @@ function createWorld({ issues = { 1: { title: "Fix the value", body: "Make the v
 				events.push("build");
 				return workspaces(options);
 			},
+			openWorkspace: async (options) => {
+				events.push("reopen");
+				return workspaces.open(options);
+			},
 			runTests: async (options) => {
 				events.push("tests");
 				world.testCalls.push(options);
-				const next = world.script.tests.shift() ?? green;
+				let next = world.script.tests.shift() ?? green;
+				if (next instanceof Error) throw next;
+				if (typeof next === "function") next = await next(options);
 				return { source: "given", timedOut: false, cleanup: null, durationMs: 1200, ...next, command: options.command };
 			},
 			commitAndOpenPullRequest: async (input) => {
@@ -183,11 +194,12 @@ test("a green run goes from checkpoint to pull request in order, and keeps the S
 			"reader",
 			"comment:review",
 			"commit",
+			"comment:publishing",
 			"comment:pull-request",
-			"task-end",
 			"hook",
+			"task-end",
 		]);
-		assert.deepEqual(steps(world), ["claimed", "checkpoint", "green", "review", "pull-request"]);
+		assert.deepEqual(steps(world), ["claimed", "checkpoint", "green", "review", "publishing", "pull-request"]);
 		const entries = world.ledger(1);
 		assert.equal(entries[1].id, "v0");
 		assert.equal(entries[2].checkpoint, "v1");
@@ -348,7 +360,7 @@ test("a blocking finding starts exactly one fix round, and green tests after it 
 		assert.equal(world.readerCalls.length, 1);
 		assert.match(world.coderCalls[1].issue.body, /Make the value 2\./);
 		assert.match(world.coderCalls[1].issue.body, /The value has the wrong sign\./);
-		assert.deepEqual(steps(world), ["claimed", "checkpoint", "green", "review", "review", "pull-request"]);
+		assert.deepEqual(steps(world), ["claimed", "checkpoint", "green", "review", "fix-started", "review", "publishing", "pull-request"]);
 		assert.equal(world.ledger(1)[3].blocking, 1);
 		assert.equal(world.github.state.blobs[0].toString("utf8"), "export const value = 2;\n");
 		assert.match(world.github.state.pulls[0].body, /fix attempted/);
@@ -517,4 +529,354 @@ test("the plan follows the ledger", () => {
 	assert.equal(plan.kind, "unfinished");
 	assert.equal(plan.failedAttempts, 0);
 	assert.equal(planFromLedger([...fix, e("pull-request", { number: 3 })], limits).kind, "pull-request");
+	// The fix round has its own entry, apart from the review.
+	const reviewed = [e("checkpoint", { attempt: 1, id: "v0" }), e("green", { attempt: 1, checkpoint: "v1" }), e("review", { attempt: 1, round: 1, findings: [], blocking: 3 })];
+	assert.equal(planFromLedger(reviewed, limits).current.fixStarted, false);
+	assert.equal(planFromLedger([...reviewed, e("fix-started", { attempt: 1 })], limits).current.fixStarted, true);
+	// Blockers are counted from the number the ledger holds, not from the findings it kept.
+	assert.equal(blockingCount({ findings: [], blocking: 3 }), 3);
+	assert.equal(blockingCount({ findings: [{ severity: "blocking" }, { severity: "nit" }] }), 1);
+});
+
+// ---- the review answers (finding by finding) ----
+
+const rollbackMarker = (world) => path.join(world.disk, "state", "runs", "rollback.json");
+const publicText = (world, number = 1) => world.github.commentsOn(number).map((c) => c.body).join("\n");
+
+// A gateway that fails one kind of call once, and passes everything else on.
+const failing = (world, matches, make = () => new Error("the call was cut off")) => {
+	let armed = true;
+	return {
+		call: async (provider, method, apiPath, body, options) => {
+			if (armed && matches({ method, apiPath, body })) {
+				armed = false;
+				const failure = make();
+				if (failure instanceof Error) throw failure;
+				return failure;
+			}
+			return world.github.call(provider, method, apiPath, body, options);
+		},
+	};
+};
+
+test("a restore that was interrupted is done again before anything new starts", async () => {
+	await withWorld({}, async (world) => {
+		world.script.tests.push(red("first failure"), red("second failure"));
+		world.failRestores = 1;
+		await assert.rejects(() => world.boot().run({ number: 1 }), /restore interrupted/);
+		// The ledger moved on, and the disk still holds the first attempt and the marker for the rollback.
+		assert.equal(world.ledger(1).at(-1).step, "attempt-failed");
+		assert.equal(existsSync(world.issueDir(1)), true);
+		assert.equal(existsSync(rollbackMarker(world)), true);
+
+		// The next run restores first. It starts no attempt, and the restore brings the marker away with it.
+		const coders = world.coderCalls.length;
+		await assert.rejects(() => world.boot().run({ number: 1 }), ProcessRestarted);
+		assert.equal(world.events.at(-1), "restore v0");
+		assert.equal(existsSync(rollbackMarker(world)), false);
+		assert.equal(existsSync(world.issueDir(1)), false);
+		assert.equal(world.coderCalls.length, coders);
+		assert.equal(world.ledger(1).filter((e) => e.step === "checkpoint").length, 1);
+
+		// Attempt 2 starts from the clean disk: its checkpoint holds nothing of attempt 1.
+		await assert.rejects(() => world.boot().run({ number: 1 }), ProcessRestarted);
+		assert.equal(existsSync(path.join(world.store.dir, "v1", "state", "runs", "issue-1")), false);
+		assert.equal(existsSync(path.join(world.store.dir, "v1", "state", "runs", "rollback.json")), false);
+		// Its own restore leaves nothing of attempt 1 behind either.
+		assert.equal(existsSync(world.issueDir(1)), false);
+		assert.deepEqual(world.ledger(1).filter((e) => e.step === "checkpoint").map((e) => e.id), ["v0", "v1"]);
+	});
+});
+
+test("the marker is written before the failure is posted and the restore is still the last call", async () => {
+	await withWorld({}, async (world) => {
+		world.script.tests.push(red());
+		let markerAtPost = null;
+		world.github.state.onComment = (step) => {
+			world.events.push(`comment:${step}`);
+			if (step === "attempt-failed") markerAtPost = existsSync(rollbackMarker(world));
+		};
+		await assert.rejects(() => world.boot().run({ number: 1 }), ProcessRestarted);
+		assert.equal(markerAtPost, true);
+		assert.equal(world.events.at(-1), "restore v0");
+	});
+});
+
+test("a branch the runner made is taken back when the pull request call failed after the ref was created", async () => {
+	await withWorld({}, async (world) => {
+		const flaky = failing(world, ({ method, apiPath }) => method === "POST" && apiPath.endsWith("/pulls"), () => ({ status: 422, data: { message: "Validation Failed" }, headers: {} }));
+		await assert.rejects(() => world.boot({ gateway: flaky }).run({ number: 1 }), /POST \/pulls failed/);
+		// The commit was written to the ledger before the branch pointed at it.
+		const recorded = world.ledger(1).filter((e) => e.step === "publishing");
+		assert.deepEqual(recorded.map((e) => e.commit), ["commit-1"]);
+		const calls = world.github.state.requests;
+		const noted = calls.findIndex((r) => r.method === "POST" && r.path.endsWith("/issues/1/comments") && r.body.body.includes('"step":"publishing"'));
+		const refMade = calls.findIndex((r) => r.method === "POST" && r.path.endsWith("/git/refs"));
+		assert.ok(noted !== -1 && refMade !== -1 && noted < refMade);
+		assert.equal(world.github.state.branches.get("night-shift/issue-1"), "commit-1");
+		assert.equal(world.github.state.pulls.length, 0);
+
+		// The next boot owns the branch, so it finishes the pull request without a second commit.
+		const coders = world.coderCalls.length;
+		const result = await world.boot().run({ number: 1 });
+		assert.equal(result.status, "pull-request");
+		assert.deepEqual(world.commitCalls.at(-1).ownedCommits, ["commit-1"]);
+		assert.equal(world.github.state.commits.length, 1);
+		assert.equal(world.github.state.pulls.length, 1);
+		assert.equal(world.coderCalls.length, coders);
+		assert.deepEqual(world.ledger(1).at(-1).commits, ["commit-1"]);
+		assert.equal(world.hookCalls.length, 1);
+	});
+});
+
+test("tests that rewrite a file of the change fail the attempt, and the reader never sees other bytes", async () => {
+	await withWorld({}, async (world) => {
+		world.script.tests.push(async ({ dir }) => {
+			await writeFile(path.join(dir, "src", "app.js"), "export const value = 3;\n");
+			return green;
+		});
+		await assert.rejects(() => world.boot().run({ number: 1 }), ProcessRestarted);
+		const failed = world.ledger(1).at(-1);
+		assert.equal(failed.step, "attempt-failed");
+		assert.match(failed.lesson, /changed `src\/app\.js`/);
+		assert.equal(world.readerCalls.length, 0);
+		assert.equal(world.github.state.pulls.length, 0);
+
+		// A new file counts as much as a changed one.
+		world.script.tests.push(async ({ dir }) => {
+			await writeFile(path.join(dir, "report.txt"), "left behind");
+			return green;
+		});
+		await assert.rejects(() => world.boot().run({ number: 1 }), ProcessRestarted);
+		assert.match(world.ledger(1).at(-1).lesson, /changed `report\.txt`/);
+		assert.equal(world.readerCalls.length, 0);
+	});
+});
+
+test("what the reader reads and what is published are the same bytes, in both rounds", async () => {
+	await withWorld({}, async (world) => {
+		world.script.reviews.push(blocking);
+		world.script.coder.push(writes("export const value = 1.5;\n"), writes("export const value = 2;\n"));
+		await world.boot().run({ number: 1 });
+		assert.match(world.readerCalls[0].diff, /value = 1\.5/);
+		assert.equal(world.github.state.blobs.length, 1);
+		assert.equal(world.github.state.blobs[0].toString("utf8"), "export const value = 2;\n");
+	});
+	await withWorld({}, async (world) => {
+		world.script.reviews.push(blocking);
+		world.script.coder.push(writes("export const value = 1.5;\n"), writes("export const value = 2;\n"));
+		// The second run of the tests rewrites the fixed file: the fix round fails and the green work goes ahead.
+		world.script.tests.push(green, async ({ dir }) => {
+			await writeFile(path.join(dir, "src", "app.js"), "export const value = 99;\n");
+			return green;
+		});
+		await assert.rejects(() => world.boot().run({ number: 1 }), ProcessRestarted);
+		const failed = world.ledger(1).at(-1);
+		assert.equal(failed.phase, "fix");
+		assert.match(failed.lesson, /changed `src\/app\.js`/);
+		await world.boot().run({ number: 1 });
+		assert.equal(world.github.state.blobs[0].toString("utf8"), "export const value = 1.5;\n");
+	});
+});
+
+test("a blocker after the first twenty findings still starts the fix round, and the cap never drops it", async () => {
+	await withWorld({}, async (world) => {
+		const many = Array.from({ length: 25 }, (_, i) => ({
+			rank: i + 1,
+			severity: i === 22 ? "blocking" : "nit",
+			file: "src/app.js",
+			line: i + 1,
+			claim: `claim ${i}`,
+			evidence: "evidence",
+			fix: "fix",
+		}));
+		world.script.reviews.push({ findings: many, notChecked: "runtime behaviour" });
+		world.script.coder.push(writes("export const value = 1.5;\n"), writes("export const value = 2;\n"));
+		await world.boot().run({ number: 1 });
+		assert.equal(world.coderCalls.length, 2);
+		assert.match(world.coderCalls[1].issue.body, /claim 22/);
+		const review = world.ledger(1).find((e) => e.step === "review");
+		assert.equal(review.findings.length, 20);
+		assert.equal(review.blocking, 1);
+		assert.equal(review.omitted, 5);
+		assert.ok(review.findings.some((f) => f.claim === "claim 22"));
+		assert.deepEqual(review.findings.map((f) => f.rank), [...review.findings.map((f) => f.rank)].sort((a, b) => a - b));
+		assert.match(world.github.state.pulls[0].body, /fix attempted/);
+	});
+});
+
+test("a run that stopped after the review but before the fix coder still runs the fix round", async () => {
+	await withWorld({}, async (world) => {
+		world.script.reviews.push(blocking);
+		world.script.coder.push(writes("export const value = 1.5;\n"), writes("export const value = 2;\n"));
+		const cut = failing(world, ({ method, body }) => method === "POST" && String(body?.body).includes('"step":"fix-started"'));
+		await assert.rejects(() => world.boot({ gateway: cut }).run({ number: 1 }), /cut off/);
+		assert.deepEqual(steps(world), ["claimed", "checkpoint", "green", "review"]);
+		assert.equal(world.coderCalls.length, 1);
+
+		const result = await world.boot().run({ number: 1 });
+		assert.equal(result.status, "pull-request");
+		assert.ok(world.events.includes("reopen"));
+		assert.equal(world.coderCalls.length, 2);
+		assert.match(world.coderCalls[1].issue.body, /The value has the wrong sign\./);
+		assert.equal(world.readerCalls.length, 1);
+		assert.deepEqual(steps(world), ["claimed", "checkpoint", "green", "review", "fix-started", "review", "publishing", "pull-request"]);
+		assert.equal(world.github.state.blobs[0].toString("utf8"), "export const value = 2;\n");
+		assert.match(world.github.state.pulls[0].body, /fix attempted/);
+	});
+});
+
+test("a run that stopped inside the fix round goes back to the green work and does not start a second fix", async () => {
+	await withWorld({}, async (world) => {
+		world.script.reviews.push(blocking);
+		world.script.coder.push(writes("export const value = 1.5;\n"), writes("export const value = 2;\n"));
+		world.script.tests.push(green, new Error("power cut"));
+		await assert.rejects(() => world.boot().run({ number: 1 }), /power cut/);
+		assert.equal(steps(world).at(-1), "fix-started");
+
+		await assert.rejects(() => world.boot().run({ number: 1 }), ProcessRestarted);
+		assert.equal(world.ledger(1).at(-1).phase, "fix");
+		assert.equal(world.events.at(-1), "restore v1");
+
+		await world.boot().run({ number: 1 });
+		assert.equal(world.coderCalls.length, 2);
+		assert.equal(world.github.state.blobs[0].toString("utf8"), "export const value = 1.5;\n");
+		assert.match(world.github.state.pulls[0].body, /\(open\)/);
+	});
+});
+
+test("a fix round that cannot reopen the working copy is skipped, and the findings stay open", async () => {
+	await withWorld({}, async (world) => {
+		world.script.reviews.push(blocking);
+		world.script.coder.push(writes("export const value = 1.5;\n"));
+		const cut = failing(world, ({ method, body }) => method === "POST" && String(body?.body).includes('"step":"fix-started"'));
+		await assert.rejects(() => world.boot({ gateway: cut }).run({ number: 1 }), /cut off/);
+		// Someone changed the working copy while the runner was down.
+		await writeFile(path.join(world.issueDir(1), "work", "src", "app.js"), "export const value = -1;\n");
+		await assert.rejects(() => world.boot().run({ number: 1 }), ProcessRestarted);
+		assert.equal(world.ledger(1).at(-1).phase, "fix");
+		assert.match(world.ledger(1).at(-1).lesson, /no longer matched/);
+		await world.boot().run({ number: 1 });
+		assert.equal(world.coderCalls.length, 1);
+		assert.equal(world.github.state.blobs[0].toString("utf8"), "export const value = 1.5;\n");
+		assert.match(world.github.state.pulls[0].body, /\(open\)/);
+	});
+});
+
+test("the Sprite stays awake through the hook, and a resumed hook is covered too", async () => {
+	await withWorld({ runnerOptions: { heartbeatMs: 10 } }, async (world) => {
+		const slow = (fail) => ({
+			afterPullRequest: async (info) => {
+				world.events.push("hook-start");
+				await sleep(120);
+				world.events.push("hook-end");
+				world.hookCalls.push(info);
+				if (fail) throw new Error("hook failed");
+			},
+		});
+		await assert.rejects(() => world.boot({ hooks: slow(true) }).run({ number: 1 }), /hook failed/);
+		const during = (from) => {
+			const start = world.events.indexOf("hook-start", from);
+			const end = world.events.indexOf("hook-end", start);
+			return { start, end, refreshed: world.events.slice(start, end).includes("task-refresh"), after: world.events.slice(end + 1) };
+		};
+		const first = during(0);
+		assert.ok(first.refreshed, "refreshed while the hook ran");
+		assert.deepEqual(first.after.filter((e) => e !== "task-refresh"), ["task-end"]);
+		assert.equal(world.store.tasks.size, 0);
+
+		// The next start finds the pull request in the ledger and calls the hook again, under a heartbeat of its own.
+		const mark = world.events.length;
+		await world.boot({ hooks: slow(false) }).run({ number: 1 });
+		const second = during(mark);
+		assert.ok(world.events.indexOf("task-start", mark) < second.start);
+		assert.ok(second.refreshed, "refreshed while the resumed hook ran");
+		assert.deepEqual(second.after.filter((e) => e !== "task-refresh"), ["task-end"]);
+		assert.equal(world.store.tasks.size, 0);
+	});
+});
+
+test("a job waits for start-up recovery, so it reads a complete journal", async () => {
+	const issues = { 1: { title: "One", body: "a" }, 2: { title: "Two", body: "b" } };
+	await withWorld({ issues }, async (world) => {
+		world.github.addComment(1, `x\n\n${marker("attempt-failed", { attempt: 1, lesson: "lesson one", testCommand: "make check" })}`, BOT);
+		// The list of open issues is slow, as when GitHub is.
+		const slow = {
+			call: async (provider, method, apiPath, body, options) => {
+				if (method === "GET" && apiPath.includes("/issues?")) await sleep(80);
+				return world.github.call(provider, method, apiPath, body, options);
+			},
+		};
+		const runner = world.boot({ gateway: slow });
+		const recovery = runner.recover();
+		const result = await runner.run({ number: 2 });
+		await recovery;
+		assert.equal(result.status, "pull-request");
+		// Issue 2 is a repository that would be detected as "npm test": the journal of issue 1 had to be read first.
+		assert.equal(world.testCalls[0].command, "make check");
+		assert.equal(world.ledger(2).find((e) => e.step === "green").testCommand, undefined);
+	});
+});
+
+test("a test run that timed out has started its command, and one that never started has not", async () => {
+	await withWorld({}, async (world) => {
+		world.script.tests.push({ exitCode: null, timedOut: true, output: "timed out after 60000 ms" });
+		await assert.rejects(() => world.boot().run({ number: 1 }), ProcessRestarted);
+		assert.equal(world.ledger(1).at(-1).testCommand, "npm test");
+		assert.match(world.ledger(1).at(-1).lesson, /timed out/);
+	});
+	await withWorld({}, async (world) => {
+		world.script.tests.push({ exitCode: null, timedOut: false, output: "could not start the tests: spawn failed" });
+		await assert.rejects(() => world.boot().run({ number: 1 }), ProcessRestarted);
+		assert.equal(world.ledger(1).at(-1).testCommand, undefined);
+	});
+});
+
+test("a failed fix round does not record the command a second time", async () => {
+	await withWorld({}, async (world) => {
+		world.script.reviews.push(blocking);
+		world.script.coder.push(writes("export const value = 1.5;\n"), writes("export const value = 99;\n"));
+		world.script.tests.push(green, red("the fix broke it"));
+		await assert.rejects(() => world.boot().run({ number: 1 }), ProcessRestarted);
+		await world.boot().run({ number: 1 });
+		const withCommand = world.ledger(1).filter((e) => e.testCommand !== undefined);
+		assert.deepEqual(withCommand.map((e) => e.step), ["green"]);
+		await world.boot().recover();
+		assert.equal((await world.journal().entries()).filter((e) => e.testCommand !== undefined).length, 1);
+	});
+});
+
+test("a key-shaped value from the reader or the coder reaches neither the ledger nor the pull request", async () => {
+	await withWorld({}, async (world) => {
+		const key = "sk-test-not-a-key-12345";
+		// A key that straddles the cut: redacting after the cut would leave "sk-te" behind.
+		const padded = `${"x".repeat(395)}${key}`;
+		world.script.reviews.push({
+			findings: [
+				{ rank: 1, severity: "blocking", file: `src/${key}.js`, line: 1, claim: padded, evidence: `saw ${key}`, fix: `use ${key}` },
+				{ rank: 2, severity: "nit", file: "src/app.js", line: 2, claim: "small", evidence: "e", fix: "f" },
+			],
+			notChecked: `${"y".repeat(595)}${key}`,
+		});
+		world.script.coder.push(writes("export const value = 1.5;\n", `Used ${key} to call out.`), writes("export const value = 2;\n", `Then ${key} again.`));
+		await world.boot().run({ number: 1 });
+		assert.doesNotMatch(publicText(world), /sk-/);
+		assert.doesNotMatch(world.github.state.pulls[0].body, /sk-/);
+		assert.doesNotMatch(world.github.state.commits.map((c) => c.message).join("\n"), /sk-/);
+		// The fix prompt is private, but it too is built from the redacted record, as a restart would build it.
+		assert.doesNotMatch(world.coderCalls[1].issue.body, /sk-/);
+		assert.match(world.github.state.pulls[0].body, /\[redacted\]/);
+	});
+});
+
+test("a test command with a key-shaped value stays off the ledger and out of the pull request, and still runs", async () => {
+	const key = "sk-test-not-a-key-9";
+	const repos = { default: { "src/app.js": "export const value = 1;\n", ".night-shift.json": JSON.stringify({ test: `make check TOKEN=${key}` }) } };
+	await withWorld({ repos }, async (world) => {
+		await world.boot().run({ number: 1 });
+		assert.equal(world.testCalls[0].command, `make check TOKEN=${key}`);
+		assert.equal(world.ledger(1).some((e) => e.testCommand !== undefined), false);
+		assert.doesNotMatch(publicText(world), /sk-/);
+		assert.doesNotMatch(world.github.state.pulls[0].body, /sk-/);
+	});
 });

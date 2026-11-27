@@ -4,7 +4,7 @@ import { lstat, mkdir, mkdtemp, readdir, readFile, readlink, rm, stat, symlink, 
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
-import { createWorkspace, defaultRunGit } from "../src/workspace.js";
+import { createWorkspace, defaultRunGit, openWorkspace } from "../src/workspace.js";
 
 const REPO = "example-org/example-repo";
 
@@ -366,5 +366,19 @@ test("a nested repository the coder adds is refused instead of reported as a fil
 		await defaultRunGit(["add", "."], { cwd: nested });
 		await defaultRunGit(["-c", "user.name=x", "-c", "user.email=", "commit", "-qm", "inner"], { cwd: nested });
 		await assert.rejects(ws.changedFiles(), /nested has mode 160000/);
+	});
+});
+
+test("a later process opens the same working copy again with the two saved commits", async () => {
+	const { gateway } = fakeGitHub(sample);
+	await withDir(async (dir) => {
+		const ws = await createWorkspace({ gateway, repo: REPO, dir });
+		await writeFile(path.join(dir, "README.md"), "# Changed\n");
+		const before = await ws.changedFiles();
+		const again = openWorkspace({ dir, baseSha: ws.baseSha, commitSha: ws.commitSha });
+		assert.equal(again.commitSha, "c0mmit");
+		assert.deepEqual(await again.changedFiles(), before);
+		assert.equal(await again.diff(), await ws.diff());
+		assert.throws(() => openWorkspace({ dir }), /needs its directory and its baseline commit/);
 	});
 });

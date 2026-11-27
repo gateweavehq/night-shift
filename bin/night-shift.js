@@ -67,6 +67,10 @@ async function serve({ env, stdout, hooks }) {
 		log,
 		hooks,
 	});
+	// The journal is rebuilt from the ledger first, because a restore rolled it back. It starts before the
+	// server listens, so no job can start without it: `runner.run` waits for a recovery that has begun, and
+	// a job that read the journal half-built could pick another test command. Both steps can be repeated.
+	const recovery = runner.recover().catch((error) => log.error("journal rebuild failed", { error }));
 	// The queue runs one job at a time, so one issue is worked at once.
 	const app = createApp({
 		config,
@@ -82,13 +86,8 @@ async function serve({ env, stdout, hooks }) {
 	log.info("listening", { port, repo: config.repo, label: config.label });
 	stdout.write(`night-shift is listening on port ${port}\n`);
 
-	// After listen, so a delivery that arrives while we catch up is not lost. The journal is rebuilt
-	// first, because a restore rolled it back; both steps can be repeated safely.
-	runner
-		.recover()
-		.catch((error) => log.error("journal rebuild failed", { error }))
-		.then(() => app.reconcile())
-		.catch((error) => log.error("reconcile failed", { error }));
+	// After listen, so a delivery that arrives while we catch up is not lost, and after the journal is rebuilt.
+	recovery.then(() => app.reconcile()).catch((error) => log.error("reconcile failed", { error }));
 
 	const stop = () => {
 		app.server.closeAllConnections?.();
