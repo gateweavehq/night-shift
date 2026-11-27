@@ -13,7 +13,7 @@ flowchart TD
     C --> D["Checkpoint"]
     D --> E["Coder makes the change"]
     E --> F{"Tests pass?"}
-    F -->|no| G["Restore the checkpoint, record the lesson"]
+    F -->|no| G["Record the lesson, then restore the checkpoint"]
     G -->|try again| D
     F -->|yes| H["Second reader lists problems"]
     H --> I["Pull request"]
@@ -56,21 +56,27 @@ the Sprite stays awake; it ends the task before a restore.
 
 ### Gateway connectors
 
-- **No key on the Sprite.** Every call goes to `https://api.sprites.dev/v1/gateway/<provider>/<connection_id>/...`
-  with no `Authorization` header. The gateway knows which Sprite is calling and adds the stored key.
-- **OpenRouter, bring your own key.** The dashboard offered no managed OpenRouter. Claude Code talks to the
-  connector's base URL with the placeholder token `sprites-gateway`, and the gateway puts the real key in.
+- **No key on the Sprite.** Night Shift finds each connector's base URL with `GET /v1/gateway/list` and
+  calls `https://api.sprites.dev/v1/gateway/<provider>/<connection_id>/...`. Its own calls, the list
+  included, send no `Authorization` header: the gateway knows which Sprite is calling and adds the stored key.
+- **Claude Code** needs some token, so it gets the placeholder `sprites-gateway` with the connector's base
+  URL. The gateway replaces the placeholder with the real key.
+- **OpenRouter.** On our account the dashboard offered only a bring-your-own-key OpenRouter connector. A
+  managed OpenRouter connector works too: Night Shift finds the connector by its provider name.
 - **GitHub, OAuth.** The connector acts as your own GitHub account.
 - **Label-scoped access policy.** Each connector serves only Sprites with the label `night-shift`.
-- **Endpoint allow and block lists.** The GitHub connector allows one repository and blocks its hooks, keys
-  and collaborators. From our Sprite, another repository, `/user`, `hooks` and `keys` answered `403`.
+- **Endpoint allow and block lists.** The GitHub connector allows only the issues, pull requests and Git
+  data of one repository, and blocks writes to `main`. From our Sprite, the repository root, its hooks,
+  environments, Actions secrets, invitations and `contents`, `/user` and another repository all answered
+  `403`, and so did a PATCH to `git/refs/heads/main`.
 
 ### Public URL with signed webhooks
 
 The Sprite's URL is public, because GitHub cannot send a Sprites token. The signature is the gate: a
 delivery needs a valid `X-Hub-Signature-256`, an HMAC-SHA256 of the raw body with the webhook secret,
-compared in constant time. Anything else gets `401`. Delivery ids are remembered, so a redelivery does no
-work twice. On our Sprite, requests were answered in 0.3 to 0.4 s, also after nine idle minutes.
+compared in constant time. Anything else gets `401`. Delivery ids are kept on the Sprite's disk, so a
+restore forgets the ids recorded after its checkpoint. A repeated delivery is still harmless, because
+Night Shift reads GitHub again before it acts. On our Sprite, requests were answered in 0.3 to 0.4 s, also after nine idle minutes.
 
 ## Run your own
 
@@ -85,9 +91,9 @@ header, because the gateway knows which Sprite is calling.
 | Connector | What it holds |
 |---|---|
 | GitHub | OAuth for your own GitHub account. |
-| OpenRouter | Your own OpenRouter key. The model connectors are bring-your-own-key: there is no managed OpenRouter. |
+| OpenRouter | Your own OpenRouter key, or a managed OpenRouter connector if your account offers one. Night Shift finds it by the provider name `openrouter`. |
 
-Give the OpenRouter connector a normal inference key with a spend limit. A management key cannot run
+With your own key, give the connector a normal inference key with a spend limit. A management key cannot run
 models, and through the gateway it would let any process on the Sprite manage your keys.
 
 The GitHub connector acts as you. Night Shift's pull request and comments are posted under your login,
@@ -96,38 +102,49 @@ and so are your own. The GitHub OAuth grant covers your whole account, so narrow
 ### 2. The policy JSON
 
 Each connector's access policy names the sprite label `night-shift`, and Night Shift's Sprite carries
-that label. For the GitHub connector, also set an endpoint allow-list through the Sprites API, so the
-agent can touch this one repository and not its hooks, keys, collaborators or Actions settings. Night
-Shift calls no Actions endpoint, so the whole Actions API is blocked:
+that label. For the GitHub connector, also set an endpoint allow-list through the Sprites API. A block
+list always misses something, so the allow-list names only what Night Shift's code calls: issues and their
+comments, pull requests and their merge, and the Git data API for refs, commits, trees and blobs. Nothing
+else is reachable:
 
 ```json
 {
   "access_policy": {
     "sprite_labels": ["night-shift"],
-    "allowed_endpoints": ["/repos/OWNER/REPO", "/repos/OWNER/REPO/*"],
-    "blocked_endpoints": [
-      "/repos/OWNER/REPO/hooks", "/repos/OWNER/REPO/hooks/*",
-      "/repos/OWNER/REPO/keys", "/repos/OWNER/REPO/keys/*",
-      "/repos/OWNER/REPO/collaborators", "/repos/OWNER/REPO/collaborators/*",
-      "/repos/OWNER/REPO/actions", "/repos/OWNER/REPO/actions/*"
-    ]
+    "allowed_endpoints": [
+      "/repos/OWNER/REPO/issues", "/repos/OWNER/REPO/issues/*",
+      "/repos/OWNER/REPO/pulls", "/repos/OWNER/REPO/pulls/*",
+      "/repos/OWNER/REPO/git/*"
+    ],
+    "blocked_endpoints": ["/repos/OWNER/REPO/git/refs/heads/main"]
   }
 }
 ```
 
+The block keeps the agent from moving or deleting `main`; use your repository's default branch name.
 Send it with `PUT /v1/oauth/connections/<connection_id>`, for example with `sprite api`. Block rules
 are checked before allow rules. For the model connector, the policy is the label and a block on key
 management:
-`{ "access_policy": { "sprite_labels": ["night-shift"], "blocked_endpoints": ["/v1/keys", "/v1/keys/*"] } }`.
 
-Then check from the Sprite that another repository and `/repos/OWNER/REPO/hooks` answer `403`.
+```json
+{ "access_policy": { "sprite_labels": ["night-shift"], "blocked_endpoints": ["/v1/keys", "/v1/keys/*", "/v1/byok", "/v1/byok/*"] } }
+```
+
+Then check from the Sprite, through the gateway:
+
+- `200`: the issue list with a query string, one issue and its comments, the pull list and one pull,
+  `git/ref/heads/main`, and the model list.
+- `403`: the repository root, `hooks`, `environments`, `actions/secrets`, `invitations` and `contents`,
+  `/user`, another repository, and the model connector's `/v1/keys` and `/v1/byok`.
+- `403` for a PATCH to `git/refs/heads/main`.
 
 ### 3. `setup`
 
 On the Sprite, in a checkout of this repository:
 
 ```
-node bin/night-shift.js setup --repo OWNER/REPO --owner-login YOUR_LOGIN --url https://YOUR_SPRITE_URL
+node bin/night-shift.js setup --repo OWNER/REPO --owner-login YOUR_LOGIN --url https://YOUR_SPRITE_URL \
+  --coder-model anthropic/claude-sonnet-5.5 --reader-model openai/gpt-5.6-luna
 ```
 
 `node bin/night-shift.js setup --help` lists every option, and `node src/setup.js ...` runs the same code. `setup`:
@@ -144,8 +161,9 @@ node bin/night-shift.js setup --repo OWNER/REPO --owner-login YOUR_LOGIN --url h
   Make the Sprite's URL public: GitHub cannot send a Sprites token, so the signature check is the
   gate. The command subscribes the webhook to the `issues` and `issue_comment` events.
 
-Give the coder and the reader their models with `--coder-model` and `--reader-model`. Pick two
-different families.
+`--coder-model` and `--reader-model` are required: without them the config has no model families, and
+`serve` refuses to start. The two must be of different families. The families default to `anthropic` for
+the coder and `openai` for the reader; set `--coder-family` and `--reader-family` for other models.
 
 ### 4. `doctor`
 
@@ -160,8 +178,10 @@ Then label an issue.
 
 GitHub is the truth, and a webhook is only a hint to look. Before Night Shift claims an issue, it reads
 the issue again: it must be open, carry the label and not be a pull request. A webhook about a comment
-makes Night Shift read the pull request's comments on GitHub. The command is taken from there, never from
-the webhook body. If GitHub cannot be read, nothing is claimed and nothing is merged.
+makes Night Shift read the pull request's comments on GitHub, but only when the signed payload passes
+the first filters: a new comment on a pull request in the configured repository, written and sent by
+you, that holds a command. The command is then taken from GitHub, never from the webhook body. If GitHub
+cannot be read, nothing is claimed and nothing is merged.
 
 Night Shift asks once for each pull request, whatever its head is by then. The ledger comes first: an
 `asked` marker on the issue is checked before anything is posted, so a restart or a second wake posts
@@ -181,23 +201,27 @@ Answer in one of these ways:
 - Comment `/merge` on the pull request. Night Shift squash-merges it, pinned to the head it asked
   about.
 - Comment `/close`. Night Shift closes the pull request and deletes its branch. It records the decline
-  and a lesson only after it has checked that the branch is gone. If GitHub refuses and the branch
-  stays, Night Shift says so and tries again when you answer again. A reason after `/close` goes
-  into the lesson; it is a public comment already.
+  and a lesson only after it has checked that the branch is gone. If GitHub answers `422` and a read
+  shows the branch is still there, Night Shift says so in a note, and tries again when you answer again.
+  Any other failure, such as a `403`, gets no note: the command stays unanswered and is tried again on
+  the next check. A reason after `/close` goes into the lesson; it is a public comment already.
 
 If the head moved after the ask, nothing is merged, and Night Shift comments that a new ask is needed.
 This version has no command that asks again, so merge such a pull request yourself or answer `/close`.
 
 Which answer counts:
 
-- It comes from your login, and its first line is `/merge` or `/close`. Night Shift's own comments come
-  from the same login, but none of them starts with a command, and each ends with a hidden marker line.
+- It comes from your login, and its first non-empty line is `/merge` or `/close`, in any letter case.
+  Night Shift's own comments come from the same login, but none of them starts with a command, and each
+  ends with a hidden marker line.
 - It is newer than the ask, and newer than every command Night Shift has already answered. When a
-  command cannot be carried out (the head moved, GitHub refused), Night Shift says so in a comment that
-  names that command, so it is never used again. If there are several new commands, the newest one counts.
-- It survives a restart. The same check runs when a comment webhook arrives, at start-up, and right
-  after the ask is recorded. An answer posted while the service was down, or before the ask was
-  recorded, is still found.
+  command cannot be carried out (the head moved, GitHub refused the merge), Night Shift says so in a
+  note that names that command, so it is never used again. If there are several new commands, the
+  newest one counts.
+- It survives a restart. The same check runs after a comment webhook that passed the first filters, at
+  start-up, and right after the ask is recorded. The start-up scan looks at every asked pull request
+  whose issue is still open and still carries the label. So an answer posted while the service was
+  down, or before the ask was recorded, is still found.
 - After a restore, the service takes no new work and writes nothing until it restarts. A webhook that
   arrives then gets `503` and is not recorded as handled. The start-up check finds the answer anyway.
 
@@ -212,7 +236,7 @@ answer. Today the comment is the only way to ask, and `/merge` and `/close` are 
 - The webhook secret is the only secret on the Sprite. Every key stays in a Sprites connector.
 - The coder runs as the same user as Night Shift, so a hostile issue could make it read that secret.
 - So GitHub, not the webhook, decides what is claimed and what is merged.
-- Redacting the secret and key-shaped values from everything posted only guards against accidental leaks.
+- Comments, titles, bodies and commit messages are cleaned of the secret and key-shaped values. File content and paths are never rewritten; one that holds the exact secret is refused. This only guards against accidental leaks.
 - The full threat model is in [`AGENTS.md`](AGENTS.md#threat-model).
 
 ## Development
