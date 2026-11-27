@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { join } from "node:path";
 import { test } from "node:test";
-import { configPaths, loadConfig, parseConfig } from "../src/config.js";
+import { configPaths, isValidWebhookSecret, loadConfig, parseConfig, WEBHOOK_SECRET_PROBLEM } from "../src/config.js";
 
 const valid = { repo: "acme/widgets", label: "night-shift", agentLogin: "night-shift-bot" };
 
@@ -21,7 +21,7 @@ test("parseConfig rejects a missing or malformed field", () => {
 test("loadConfig reads the config and the secret from the overridable paths", async () => {
 	const files = new Map([
 		[join("cfg", "config.json"), JSON.stringify(valid)],
-		[join("cfg", "webhook-secret"), "whsec-test\n"],
+		[join("cfg", "webhook-secret"), "a1b2c3d4e5f6a7b8c9d0a1b2c3d4e5f6\n"],
 	]);
 	const readFile = async (path) => {
 		if (!files.has(path)) throw new Error(`missing ${path}`);
@@ -29,7 +29,7 @@ test("loadConfig reads the config and the secret from the overridable paths", as
 	};
 	const env = { NIGHT_SHIFT_CONFIG: join("cfg", "config.json") };
 	const loaded = await loadConfig({ env, readFile });
-	assert.equal(loaded.webhookSecret, "whsec-test");
+	assert.equal(loaded.webhookSecret, "a1b2c3d4e5f6a7b8c9d0a1b2c3d4e5f6");
 	assert.equal(loaded.config.repo, "acme/widgets");
 
 	files.set(join("cfg", "webhook-secret"), "  \n");
@@ -46,3 +46,24 @@ test("configPaths keeps the handled delivery ids beside the config, and the path
 	assert.equal(configPaths({ env: {}, homedir: () => "home" }).deliveriesPath, join("home", ".night-shift", "deliveries.jsonl"));
 	assert.equal(configPaths({ env: { NIGHT_SHIFT_DELIVERIES_FILE: "x.jsonl" } }).deliveriesPath, "x.jsonl");
 });
+
+// ---- the webhook secret must be a value the redactor can always find ----
+
+const HEX64 = "0123456789abcdef".repeat(4);
+const badSecrets = { "one with spaces": "abc def ghi jkl mno pqr stu vwx yz0123456789", "one with a multibyte character": `${"a".repeat(40)}\u00e9`, "one of 400 characters": "a".repeat(400), "one of 20 characters": "a".repeat(20) };
+
+test("a webhook secret of 64 hex characters is accepted", async () => {
+	assert.equal(isValidWebhookSecret(HEX64), true);
+	const readFile = async (path) => (path.endsWith("config.json") ? JSON.stringify(valid) : `${HEX64}\n`);
+	assert.equal((await loadConfig({ env: { NIGHT_SHIFT_CONFIG: join("cfg", "config.json") }, readFile })).webhookSecret, HEX64);
+});
+
+for (const [name, secret] of Object.entries(badSecrets)) {
+	test(`loadConfig refuses ${name}, and the message does not hold it`, async () => {
+		assert.equal(isValidWebhookSecret(secret), false);
+		const readFile = async (path) => (path.endsWith("config.json") ? JSON.stringify(valid) : `${secret}\n`);
+		const error = await loadConfig({ env: { NIGHT_SHIFT_CONFIG: join("cfg", "config.json") }, readFile }).catch((e) => e);
+		assert.equal(error.message, WEBHOOK_SECRET_PROBLEM);
+		assert.equal(error.message.includes(secret), false);
+	});
+}

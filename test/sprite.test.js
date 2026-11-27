@@ -287,3 +287,25 @@ test("the fake sprite env keeps tasks in the store", async () => {
 		await rm(root, { recursive: true, force: true });
 	}
 });
+
+// ---- raw text is redacted before it is joined or serialized ----
+
+test("the checkpoint's create output is redacted with its two streams apart, so a key is not glued to a word before it", async () => {
+	const key = "sk-test-not-a-key-0123456789abcdef";
+	const run = async () => ({ code: 0, stdout: "created checkpoint abc", stderr: key });
+	const socket = async () => ({ status: 200, data: [] });
+	const env = createSpriteEnv({ run, socket });
+	const error = await env.checkpoint("night-shift test").catch((e) => e);
+	assert.ok(error instanceof SpriteEnvError);
+	assert.equal(error.message.includes("0123456789abcdef"), false);
+});
+
+test("an error answer from the API is redacted before it is serialized and cut", async () => {
+	const secret = "0123456789abcdef".repeat(4);
+	const redact = (text) => text.split(secret).join("[redacted]");
+	const socket = async () => ({ status: 500, data: { message: `${"z".repeat(280)}${secret}` } });
+	const env = createSpriteEnv({ run: async () => ({ code: 0, stdout: "", stderr: "" }), socket, redact });
+	const error = await env.listCheckpoints().catch((e) => e);
+	assert.ok(error instanceof SpriteEnvError);
+	assert.equal(error.message.includes("01234567"), false);
+});

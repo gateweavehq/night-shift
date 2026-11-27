@@ -4,6 +4,7 @@ import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { chmod, mkdir, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import { boundedRedacted, redactKeyShapes } from "./log.js";
 
 export const MAX_FILES = 2000;
@@ -21,15 +22,19 @@ export class WorkspaceError extends Error {
 }
 
 /** Runs git and resolves with its stdout. `input` goes to stdin, `env` is added to the environment. */
-export function defaultRunGit(args, { cwd, input, env, redact = redactKeyShapes } = {}) {
+export function defaultRunGit(args, { cwd, input, env, redact = redactKeyShapes, maxBuffer = 256 * 1024 * 1024 } = {}) {
 	return new Promise((resolve, reject) => {
 		const child = execFile(
 			"git",
 			args,
-			{ cwd, encoding: "buffer", maxBuffer: 256 * 1024 * 1024, windowsHide: true, ...(env ? { env: { ...process.env, ...env } } : {}) },
+			{ cwd, encoding: "buffer", maxBuffer, windowsHide: true, ...(env ? { env: { ...process.env, ...env } } : {}) },
 			(error, stdout, stderr) => {
 				if (error) {
-					const detail = boundedRedacted(Buffer.from(stderr ?? "").toString("utf8").trim(), { limit: 500, redact, side: "tail", partial: false });
+					// When git's output passed maxBuffer, Node kept only the start of stderr: its end is a cut edge, so the
+					// last `overlap` characters go (after redaction) before the 500-character tail is taken.
+					const cutAtEnd = error.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER";
+					const kept = boundedRedacted(new StringDecoder("utf8").end(Buffer.from(stderr ?? "")).trim(), { redact, side: "head", partial: cutAtEnd });
+					const detail = boundedRedacted(kept, { limit: 500, redact, side: "tail", partial: false });
 					reject(new WorkspaceError(`git ${args.find((a) => !a.startsWith("-") && !a.includes("=")) ?? ""} failed: ${detail || error.message}`));
 					return;
 				}

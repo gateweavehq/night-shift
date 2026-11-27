@@ -3,7 +3,7 @@
 import { execFile } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import http from "node:http";
-import { boundedRedacted, redactKeyShapes } from "./log.js";
+import { boundedRedacted, redactDeep, redactKeyShapes } from "./log.js";
 
 export class SpriteEnvError extends Error {
 	constructor(message) {
@@ -96,7 +96,7 @@ export function createSpriteEnv({ run = defaultRun, socket = defaultSocket, comm
 	async function listCheckpoints() {
 		const { status, data } = await socket({ method: "GET", path: "/v1/checkpoints" });
 		if (status < 200 || status >= 300) {
-			const detail = typeof data === "string" ? data : JSON.stringify(data ?? "");
+			const detail = typeof data === "string" ? redact(data) : JSON.stringify(redactDeep(data ?? "", redact));
 			throw new SpriteEnvError(`checkpoints API GET /v1/checkpoints answered ${status}: ${cut(detail, 300)}`);
 		}
 		if (!Array.isArray(data) || data.some((row) => row === null || typeof row !== "object" || typeof row.id !== "string")) {
@@ -126,7 +126,7 @@ export function createSpriteEnv({ run = defaultRun, socket = defaultSocket, comm
 		// the newest, whatever order the list came in.
 		const matches = rows.filter((row) => row.comment === tagged);
 		if (matches.length === 0) {
-			const output = cut(`${created.stdout}${created.stderr}`.trim(), 500);
+			const output = cut(`${created.stdout}\n${created.stderr}`.trim(), 500);
 			throw new SpriteEnvError(`the checkpoint was created but its id could not be found in the list. Create output: ${output}`);
 		}
 		return matches.reduce((best, row) => (compareIds(row.id, best.id) > 0 ? row : best)).id;
@@ -142,7 +142,7 @@ export function createSpriteEnv({ run = defaultRun, socket = defaultSocket, comm
 		const { status, data } = await socket({ method, path, ...(body === undefined ? {} : { body }) });
 		if (status === 404 && allowMissing) return;
 		if (status < 200 || status >= 300) {
-			const detail = typeof data === "string" ? data : JSON.stringify(data ?? "");
+			const detail = typeof data === "string" ? redact(data) : JSON.stringify(redactDeep(data ?? "", redact));
 			throw new SpriteEnvError(`tasks API ${method} ${path} answered ${status}: ${cut(detail, 300)}`);
 		}
 	}

@@ -1,11 +1,11 @@
 #!/usr/bin/env node
 // The night-shift command: `serve` and `doctor`.
 
-import { existsSync, realpathSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { configPaths, loadConfig } from "../src/config.js";
+import { configPaths, isValidWebhookSecret, loadConfig, WEBHOOK_SECRET_PROBLEM } from "../src/config.js";
 import { createCoder } from "../src/coder/index.js";
 import { createGateway } from "../src/gateway.js";
 import { createJournal } from "../src/journal.js";
@@ -23,7 +23,7 @@ const CREDENTIAL_FILES = {
 
 // Keys stay in Sprites connectors. A key on the Sprite, or a signed-in coding agent, defeats that.
 // Problems name the variable or the file, never the value.
-export function doctor({ env = process.env, claudeDir, codexDir, home = homedir() } = {}) {
+export function doctor({ env = process.env, claudeDir, codexDir, home = homedir(), secretPath } = {}) {
 	const dirs = {
 		".claude": claudeDir ?? env.NIGHT_SHIFT_CLAUDE_DIR ?? join(home, ".claude"),
 		".codex": codexDir ?? env.NIGHT_SHIFT_CODEX_DIR ?? join(home, ".codex"),
@@ -34,6 +34,17 @@ export function doctor({ env = process.env, claudeDir, codexDir, home = homedir(
 		if (typeof value === "string" && hasKeyShape(value)) {
 			problems.push(`environment variable ${name} holds a key-shaped value; use the placeholder "sprites-gateway"`);
 		}
+	}
+	// The webhook secret file, when there is one, must hold a value the redactor can always find.
+	const secretFile = secretPath ?? configPaths({ env, homedir: () => home }).secretPath;
+	if (existsSync(secretFile)) {
+		let value = null;
+		try {
+			value = readFileSync(secretFile, "utf8").trim();
+		} catch {
+			// An unreadable file is reported the same way as a bad one.
+		}
+		if (!isValidWebhookSecret(value)) problems.push(WEBHOOK_SECRET_PROBLEM);
 	}
 	for (const [label, dir] of Object.entries(dirs)) {
 		for (const file of CREDENTIAL_FILES[label]) {

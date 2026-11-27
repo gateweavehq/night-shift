@@ -430,3 +430,21 @@ test("diffOf keeps modes and binary content", async () => {
 		assert.doesNotMatch(diff, /old mode|new mode/);
 	});
 });
+
+// ---- git's stderr, when its buffer ran out ----
+
+const WS_SECRET = "0123456789abcdef".repeat(4);
+const wsPieces = (text) => Array.from({ length: WS_SECRET.length - 7 }, (_, i) => WS_SECRET.slice(i, i + 8)).filter((piece) => text.includes(piece));
+
+for (const offset of [1, 32, 63]) {
+	test(`git stderr that stopped inside the secret at offset ${offset} (maxBuffer) leaves no piece of it`, async () => {
+		const redact = (text) => text.split(WS_SECRET).join("[redacted]");
+		// An unknown command makes git print its name, so the secret is in stderr after "git: '" and the blanks.
+		const name = `${"z".repeat(30)}${WS_SECRET}`;
+		const maxBuffer = "git: '".length + 30 + offset;
+		const error = await defaultRunGit([name], { redact, maxBuffer }).catch((e) => e);
+		assert.ok(error instanceof Error);
+		// The message names the command, which holds the secret here only because that is how git is made to print it.
+		assert.deepEqual(wsPieces(error.message.split(" failed: ")[1]), []);
+	});
+}

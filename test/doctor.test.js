@@ -27,11 +27,11 @@ test("doctor passes on a clean machine and accepts the gateway placeholder", () 
 test("doctor fails on a key-shaped environment value and names the variable, not the value", () => {
 	const h = home();
 	try {
-		const result = doctor({ env: { ANTHROPIC_API_KEY: "sk-test-not-a-key" }, claudeDir: h.claudeDir, codexDir: h.codexDir });
+		const result = doctor({ env: { ANTHROPIC_API_KEY: "sk-test-not-a-key-0123456789abcdef" }, claudeDir: h.claudeDir, codexDir: h.codexDir });
 		assert.equal(result.ok, false);
 		assert.match(result.problems[0], /ANTHROPIC_API_KEY/);
-		assert.equal(result.problems.join("\n").includes("sk-test-not-a-key"), false);
-		for (const value of ["ghp_abcdefghijkl", "gho_abcdefghijkl", "github_pat_11ABC", "xoxb-1-2-abc"]) {
+		assert.equal(result.problems.join("\n").includes("sk-test-not-a-key-0123456789abcdef"), false);
+		for (const value of ["ghp_abcdefghijklmnopqrstuvwxyz0123456789", "gho_abcdefghijklmnopqrstuvwxyz0123456789", "github_pat_11ABCdefghijklmnopqrstuv", "xoxb-1-2-abc"]) {
 			assert.equal(doctor({ env: { TOKEN: value }, claudeDir: h.claudeDir, codexDir: h.codexDir }).ok, false, value);
 		}
 	} finally {
@@ -72,15 +72,44 @@ test("the doctor command exits 0 when clean and non-zero in either failing case"
 		assert.equal(clean.status, 0, clean.stderr);
 		assert.match(clean.stdout, /ok/);
 
-		const keyed = run({ OPENAI_API_KEY: "sk-test-not-a-key" });
+		const keyed = run({ OPENAI_API_KEY: "sk-test-not-a-key-0123456789abcdef" });
 		assert.notEqual(keyed.status, 0);
-		assert.equal(keyed.stderr.includes("sk-test-not-a-key"), false);
+		assert.equal(keyed.stderr.includes("sk-test-not-a-key-0123456789abcdef"), false);
 
 		mkdirSync(h.codexDir);
 		writeFileSync(join(h.codexDir, "auth.json"), "{}");
 		assert.notEqual(run().status, 0);
 
 		assert.equal(spawnSync(process.execPath, [bin, "nonsense"], { env: base }).status, 2);
+	} finally {
+		h.done();
+	}
+});
+
+// ---- the webhook secret file ----
+
+for (const [name, secret] of Object.entries({ "spaces": "abc def ghi jkl mno pqr stu vwx yz0123456789", "a multibyte character": `${"a".repeat(40)}\u00e9`, "400 characters": "a".repeat(400), "20 characters": "a".repeat(20) })) {
+	test(`doctor fails on a webhook secret with ${name}, without printing it`, () => {
+		const h = home();
+		try {
+			const secretPath = join(h.dir, "webhook-secret");
+			writeFileSync(secretPath, `${secret}\n`);
+			const result = doctor({ env: {}, claudeDir: h.claudeDir, codexDir: h.codexDir, secretPath });
+			assert.equal(result.ok, false);
+			assert.deepEqual(result.problems, ["The webhook secret must be 32 to 128 letters or digits. Delete ~/.night-shift/webhook-secret, run setup again and update the GitHub webhook."]);
+			assert.equal(result.problems.join("\n").includes(secret), false);
+		} finally {
+			h.done();
+		}
+	});
+}
+
+test("doctor accepts a webhook secret of 64 hex characters", () => {
+	const h = home();
+	try {
+		const secretPath = join(h.dir, "webhook-secret");
+		writeFileSync(secretPath, `${"0123456789abcdef".repeat(4)}\n`);
+		assert.deepEqual(doctor({ env: {}, claudeDir: h.claudeDir, codexDir: h.codexDir, secretPath }), { ok: true, problems: [] });
 	} finally {
 		h.done();
 	}

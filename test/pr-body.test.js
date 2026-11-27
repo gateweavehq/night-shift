@@ -162,3 +162,17 @@ test("a fix round that a restart cut short is said so in the body", () => {
 	assert.match(renderPullRequestBody({ ...input, fixInterrupted: true }), /Fix round interrupted by a restart; findings left open\./);
 	assert.doesNotMatch(renderPullRequestBody(input), /interrupted/);
 });
+
+test("a language file name such as sk-SK.json is not taken for a key", () => {
+	const body = renderPullRequestBody({
+		issueNumber: 3,
+		summary: "Added locales/sk-SK.json and locales/sk-Latn-SK.json.",
+		files: [{ path: "locales/sk-SK.json", status: "added" }, { path: "locales/sk-Latn-SK.json", status: "added" }],
+		run,
+		reader: { findings: [], notChecked: "" },
+	});
+	assert.ok(body.includes("locales/sk-SK.json and locales/sk-Latn-SK.json."));
+	assert.ok(body.includes("`locales/sk-SK.json`"));
+	assert.ok(body.includes("`locales/sk-Latn-SK.json`"));
+	assert.equal(body.includes("[redacted]"), false);
+});

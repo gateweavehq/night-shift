@@ -473,7 +473,7 @@ export function createRunner({
 				return undefined;
 			};
 			const findings = shown.findings.map((f) => ({ ...f, ...(status(f) ? { status: status(f) } : {}) }));
-			const title = safe(oneLine(issue.title)).slice(0, TITLE_CHARS) || `Issue ${number}`;
+			const title = oneLine(safe(issue.title)).slice(0, TITLE_CHARS) || `Issue ${number}`;
 			// What the coder wrote (the summary and the file names) is private until it is redacted here.
 			const prBody = renderPullRequestBody({
 				issueNumber: number,
@@ -540,7 +540,7 @@ export function createRunner({
 		// `before` is the verified change. Whatever is saved and reviewed afterwards is that list, not a new read.
 		async function testChange(workspace, command, before) {
 			await heartbeat.beat();
-			const result = await runTests({ dir: workspace.dir, command, timeoutMs: testTimeoutMs, redact: safe });
+			const result = await runTests({ dir: workspace.dir, command, timeoutMs: testTimeoutMs, redact });
 			await heartbeat.beat();
 			const touched = result.exitCode === 0 ? changedPaths(before, await workspace.changedFiles()) : [];
 			return { ...result, command, touched };

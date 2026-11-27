@@ -2,8 +2,10 @@
 // before JSON escaping turns a newline into "\n" and hides where a key starts. The finished line
 // is checked once more for the secrets, whose escaped forms can differ from the raw ones.
 
-// A key-shaped value: sk-, ghp_, gho_, github_pat_ or xox, not in the middle of a word.
-export const KEY_SOURCE = "(?<![A-Za-z0-9])(?:sk-|ghp_|gho_|github_pat_|xox)[A-Za-z0-9_-]+";
+// A key-shaped value, not in the middle of a word. The lengths are those of real keys, so a file name such as
+// sk-SK.json is not taken for one: sk- with 20 or more characters (this covers sk-or-v1- and sk-ant- keys), ghp_, gho_,
+// ghu_, ghs_ and ghr_ with 36 or more, github_pat_ with 22 or more, and xox tokens.
+export const KEY_SOURCE = "(?<![A-Za-z0-9])(?:sk-[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9_-]{36,}|github_pat_[A-Za-z0-9_-]{22,}|xox[A-Za-z0-9_-]+)";
 
 export function hasKeyShape(text) {
 	return new RegExp(KEY_SOURCE).test(String(text));
@@ -11,6 +13,16 @@ export function hasKeyShape(text) {
 
 export function redactKeyShapes(text) {
 	return String(text).replace(new RegExp(KEY_SOURCE, "g"), "[redacted]");
+}
+
+/** A copy of a value with every string, and every object key, redacted as raw text. Use it before JSON.stringify. */
+export function redactDeep(value, redact) {
+	if (typeof value === "string") return redact(value);
+	if (Array.isArray(value)) return value.map((item) => redactDeep(item, redact));
+	if (value !== null && typeof value === "object") {
+		return Object.fromEntries(Object.entries(value).map(([key, item]) => [redact(key), redactDeep(item, redact)]));
+	}
+	return value;
 }
 
 /**

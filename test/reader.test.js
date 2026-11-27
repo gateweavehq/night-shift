@@ -187,3 +187,26 @@ for (const [name, token, redact] of [
 		});
 	}
 }
+
+// ---- the model's answer is redacted before the words guard rewrites it ----
+
+test("a secret that holds a banned word is redacted whole before the guard can rewrite it", async () => {
+	const secret = `0123456789abcdef${"approve"}0123456789abcdef0123456789`;
+	const redact = createRedactor({ secrets: [secret] });
+	const answer = chatReply({ findings: [{ rank: 1, severity: "nit", file: "a.js", line: 1, claim: `uses ${secret}`, evidence: "e", fix: "f" }], not_checked: "" });
+	const gateway = createScriptedGateway([answer, answer]);
+	const models = createModelClient({ gateway, retryDelayMs: 0, sleep: async () => {} });
+	const reader = createReader({ models, model: "test/reader", redact });
+	const result = await reader.review({ issue, diff: "+x" });
+	assert.equal(result.findings[0].claim, "uses [redacted]");
+});
+
+test("file names such as sk-SK.json reach the model in the diff unchanged", async () => {
+	const gateway = createScriptedGateway([chatReply({ findings: [], not_checked: "" })]);
+	const models = createModelClient({ gateway, retryDelayMs: 0, sleep: async () => {} });
+	const reader = createReader({ models, model: "test/reader" });
+	await reader.review({ issue, diff: "+++ b/locales/sk-SK.json\n+++ b/locales/sk-Latn-SK.json\n" });
+	const sent = JSON.parse(gateway.calls[0].body.messages[1].content).diff;
+	assert.ok(sent.includes("locales/sk-SK.json"));
+	assert.ok(sent.includes("locales/sk-Latn-SK.json"));
+});

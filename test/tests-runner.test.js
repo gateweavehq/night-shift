@@ -438,3 +438,71 @@ test("an appended diagnostic is redacted before the final cut", async () => {
 	// The cut would have landed inside the key, leaving its end.
 	assert.doesNotMatch(result.output, /Zk9Xw2Lp|Xw2Lp4Rt8Vb|Lp4Rt8Vb/);
 });
+
+// ---- raw text first, then flatten; one decoder per stream; the taskkill capture keeps its head ----
+
+// A taskkill that prints the chunks and exits with 1. Chunks may be Buffers.
+function printingTaskkill(stdoutChunks, stderrChunks = []) {
+	return () => {
+		const killer = new EventEmitter();
+		killer.stdout = new EventEmitter();
+		killer.stderr = new EventEmitter();
+		setImmediate(() => {
+			for (const chunk of stdoutChunks) killer.stdout.emit("data", chunk);
+			for (const chunk of stderrChunks) killer.stderr.emit("data", chunk);
+			killer.emit("close", 1, null);
+		});
+		return killer;
+	};
+}
+
+for (const offset of [1, 32, 63]) {
+	test(`the taskkill capture, stopped inside the secret at offset ${offset}, leaves no piece of it`, async () => {
+		const redact = createRedactor({ secrets: [HEX_SECRET] });
+		// Blanks collapse to one, so the end of the capture comes into the 200 characters that are shown.
+		const first = " ".repeat(2000 + 256 - offset) + HEX_SECRET.slice(0, offset);
+		const second = HEX_SECRET.slice(offset) + " more";
+		const result = await defaultKillTree({ pid: 7, kill() {} }, { platform: "win32", spawn: printingTaskkill([first, second]), redact });
+		assert.equal(result.confirmed, false);
+		assert.deepEqual(secretPieces(result.detail), []);
+	});
+}
+
+test("the taskkill capture decodes a character split across two chunks", async () => {
+	const bytes = Buffer.from("ERROR: 日本語 failed", "utf8");
+	const result = await defaultKillTree({ pid: 7, kill() {} }, { platform: "win32", spawn: printingTaskkill([bytes.subarray(0, 9), bytes.subarray(9)]) });
+	assert.match(result.detail, /ERROR: 日本語 failed/);
+});
+
+test("test output decodes a character split across two chunks", async () => {
+	const bytes = Buffer.from("fail: 日本語 ok", "utf8");
+	const result = await runTests({ dir: ".", command: "x", spawn: printing([bytes.subarray(0, 9), bytes.subarray(9)]) });
+	assert.match(result.output, /fail: 日本語 ok/);
+});
+
+test("the two streams are not joined: a key at the start of one stream is not glued to a word at the end of the other", async () => {
+	const key = "sk-test-not-a-key-0123456789abcdef";
+	const redact = createRedactor({ secrets: [HEX_SECRET] });
+	const spawn = () =>
+		startedChild((child) => {
+			child.stdout.emit("data", Buffer.from("token=abc"));
+			child.stderr.emit("data", Buffer.from(`${key} and more`));
+			child.emit("close", 1, null);
+		});
+	const result = await runTests({ dir: ".", command: "x", spawn, redact });
+	assert.equal(result.output.includes("0123456789abcdef"), false);
+});
+
+test("a secret split by a chunk of the other stream is still found in its own stream", async () => {
+	const redact = createRedactor({ secrets: [HEX_SECRET] });
+	const spawn = () =>
+		startedChild((child) => {
+			child.stdout.emit("data", Buffer.from(`a ${HEX_SECRET.slice(0, 32)}`));
+			child.stderr.emit("data", Buffer.from("warning: slow"));
+			child.stdout.emit("data", Buffer.from(`${HEX_SECRET.slice(32)} b`));
+			child.emit("close", 1, null);
+		});
+	const result = await runTests({ dir: ".", command: "x", spawn, redact });
+	assert.deepEqual(secretPieces(result.output), []);
+	assert.match(result.output, /a \[redacted\] b/);
+});

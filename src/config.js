@@ -34,10 +34,20 @@ export function configPaths({ env = process.env, homedir = nodeHomedir } = {}) {
 	return { configPath, secretPath, deliveriesPath };
 }
 
+/** What a bad secret file says. It never holds the value. */
+export const WEBHOOK_SECRET_PROBLEM =
+	"The webhook secret must be 32 to 128 letters or digits. Delete ~/.night-shift/webhook-secret, run setup again and update the GitHub webhook.";
+
+/** True for 32 to 128 ASCII letters or digits: a value no JSON escape, cut or flattening can change. */
+export function isValidWebhookSecret(value) {
+	return typeof value === "string" && /^[A-Za-z0-9]{32,128}$/.test(value);
+}
+
 export async function loadConfig({ env = process.env, homedir = nodeHomedir, readFile = nodeReadFile } = {}) {
 	const { configPath, secretPath } = configPaths({ env, homedir });
 	const config = parseConfig(JSON.parse(await readFile(configPath, "utf8")));
 	const webhookSecret = (await readFile(secretPath, "utf8")).trim();
 	if (webhookSecret === "") throw new Error("the webhook secret file is empty");
+	if (!isValidWebhookSecret(webhookSecret)) throw new Error(WEBHOOK_SECRET_PROBLEM);
 	return { config, webhookSecret };
 }

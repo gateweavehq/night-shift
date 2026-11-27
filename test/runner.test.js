@@ -12,7 +12,7 @@ import { createJournal } from "../src/journal.js";
 import { createModelClient } from "../src/models.js";
 import { createReader, MAX_DIFF_BYTES } from "../src/reader.js";
 import { marker, readLedger } from "../src/ledger.js";
-import { createLog, createRedactor } from "../src/log.js";
+import { createLog, createRedactor, overlapFor } from "../src/log.js";
 import { runTests as realRunTests, OUTPUT_TAIL_BYTES } from "../src/tests-runner.js";
 import { blockingCount, createRunner, planFromLedger } from "../src/runner.js";
 import { createFakeGithub } from "./fakes/fake-github.js";
@@ -510,7 +510,7 @@ test("serve refuses a config whose reader and coder are the same family, before 
 		const configPath = path.join(dir, "config.json");
 		const secretPath = path.join(dir, "secret");
 		writeFileSync(configPath, JSON.stringify({ ...config, reader: { model: "m", family: "alpha" } }));
-		writeFileSync(secretPath, "whsec-test-not-real");
+		writeFileSync(secretPath, "a1b2c3d4e5f6a7b8c9d0a1b2c3d4e5f6");
 		const env = { NIGHT_SHIFT_CONFIG: configPath, NIGHT_SHIFT_WEBHOOK_SECRET_FILE: secretPath, PORT: "0" };
 		await assert.rejects(() => main(["serve"], { env, stdout: { write() {} } }), /different model family/);
 	} finally {
@@ -902,7 +902,7 @@ test("a key-shaped value from the reader or the coder reaches neither the ledger
 });
 
 test("a test command with a key-shaped value stays off the ledger and out of the pull request, and still runs", async () => {
-	const key = "sk-test-not-a-key-9";
+	const key = "sk-test-not-a-key-9876543210";
 	const repos = { default: { "src/app.js": "export const value = 1;\n", ".night-shift.json": JSON.stringify({ test: `make check TOKEN=${key}` }) } };
 	await withWorld({ repos }, async (world) => {
 		await world.boot().run({ number: 1 });
@@ -1234,3 +1234,30 @@ for (const offset of [1, 32, 63]) {
 		assert.ok(lines.length > 0);
 	});
 }
+
+test("serve refuses a webhook secret the redactor could not always find, before it listens", async () => {
+	for (const secret of ["a".repeat(20), "a".repeat(400), "has spaces in it, and is long enough to pass a length check", `${"a".repeat(40)}\u00e9`]) {
+		const dir = mkdtempSync(path.join(tmpdir(), "ns-serve-secret-"));
+		try {
+			const configPath = path.join(dir, "config.json");
+			const secretPath = path.join(dir, "secret");
+			writeFileSync(configPath, JSON.stringify(config));
+			writeFileSync(secretPath, secret);
+			const env = { NIGHT_SHIFT_CONFIG: configPath, NIGHT_SHIFT_WEBHOOK_SECRET_FILE: secretPath, PORT: "0" };
+			const error = await main(["serve"], { env, stdout: { write() {} } }).catch((e) => e);
+			assert.match(error.message, /must be 32 to 128 letters or digits/);
+			assert.equal(error.message.includes(secret), false);
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	}
+});
+
+test("the test run gets the redactor itself, so its overlap follows the redactor's longest secret", async () => {
+	const redact = Object.assign((text) => String(text), { maxSecretLength: 600 });
+	await withWorld({}, async (world) => {
+		await world.boot({ redact }).run({ number: 1 });
+		assert.equal(world.testCalls[0].redact, redact);
+		assert.equal(overlapFor(world.testCalls[0].redact), 600);
+	});
+});

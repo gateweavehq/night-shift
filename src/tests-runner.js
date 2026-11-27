@@ -2,6 +2,7 @@
 import { spawn as nodeSpawn } from "node:child_process";
 import { readFile, readdir } from "node:fs/promises";
 import path from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import { boundedRedacted, overlapFor } from "./log.js";
 
 export const DEFAULT_TIMEOUT_MS = 10 * 60 * 1000;
@@ -137,18 +138,29 @@ export function defaultKillTree(child, { platform = process.platform, spawn = no
 				settle({ confirmed: false, detail: `taskkill could not start: ${error.message}` });
 				return;
 			}
-			const collect = (chunk) => {
-				if (output.length < 2000) output += String(chunk);
+			// The head is kept, so the capture keeps `overlap` more characters than it shows. When it stopped early, the
+			// last `overlap` characters of the redacted text are dropped, because a secret the stop went through leaves a
+			// fragment there.
+			const overlap = overlapFor(redact);
+			const keepChars = 2000 + overlap;
+			let cut = false;
+			const decoders = { stdout: new StringDecoder("utf8"), stderr: new StringDecoder("utf8") };
+			const collect = (name) => (chunk) => {
+				const text = decoders[name].write(chunk);
+				if (output.length < keepChars) output += text;
+				else cut = true;
 			};
-			killer.stdout?.on("data", collect);
-			killer.stderr?.on("data", collect);
+			killer.stdout?.on("data", collect("stdout"));
+			killer.stderr?.on("data", collect("stderr"));
 			killer.on("error", (error) => settle({ confirmed: false, detail: `taskkill could not start: ${error.message}` }));
 			killer.on("close", (code) => {
 				if (code === 0) {
 					settle({ confirmed: true });
 					return;
 				}
-				const text = output.replace(/\s+/g, " ").trim();
+				// Redact the raw text first and flatten it after: collapsing whitespace first could join or split a secret.
+				const clean = boundedRedacted(output, { redact, overlap, side: "head", partial: cut });
+				const text = clean.replace(/\s+/g, " ").trim();
 				const shown = boundedRedacted(text, { limit: 200, redact, side: "head", partial: false });
 				settle({ confirmed: false, detail: `taskkill exited with code ${code}${shown ? `: ${shown}` : ""}` });
 			});
@@ -215,12 +227,16 @@ export async function runTests({
 	const startedAt = now();
 
 	return await new Promise((resolve) => {
-		let tail = Buffer.alloc(0);
-		// The tail keeps `overlap` more bytes than the 2 KB limit. Its first `overlap` characters are dropped
+		// Each stream has its own tail, its own decoder and its own redaction: chunks of two streams that arrive
+		// side by side must not be joined into one text, and a character split across two chunks stays whole.
+		// A tail keeps `overlap` more characters than the 2 KB limit. Its first `overlap` characters are dropped
 		// after redaction once the front was cut, because a secret the cut went through leaves a fragment there.
 		const overlap = overlapFor(redact);
-		const keepBytes = OUTPUT_TAIL_BYTES + overlap;
-		let trimmed = false;
+		const keepChars = OUTPUT_TAIL_BYTES + overlap;
+		const streams = {
+			stdout: { text: "", trimmed: false, decoder: new StringDecoder("utf8") },
+			stderr: { text: "", trimmed: false, decoder: new StringDecoder("utf8") },
+		};
 		let timedOut = false;
 		let settled = false;
 		let closed = false;
@@ -240,8 +256,12 @@ export async function runTests({
 			}
 			// Everything is redacted before any cut: the captured tail first (without its cut edge), then the
 			// whole text with the diagnostics appended, and only then the 2 KB limit.
-			let output = redact(tail.toString("utf8").replace(/^�+/, ""));
-			if (trimmed) output = output.slice(overlap);
+			const shown = Object.values(streams).map((stream) => {
+				const text = redact(stream.text + stream.decoder.end());
+				return stream.trimmed ? text.slice(overlap) : text;
+			});
+			// The two streams are joined with a line break, after each one is redacted.
+			let output = shown.filter((text) => text !== "").join("\n");
 			if (extra) output = `${output}${output.endsWith("\n") || output === "" ? "" : "\n"}${extra}`;
 			output = redact(output);
 			resolve({
@@ -256,11 +276,12 @@ export async function runTests({
 			});
 		};
 
-		const collect = (chunk) => {
-			tail = Buffer.concat([tail, Buffer.from(chunk)]);
-			if (tail.length > keepBytes * 2) {
-				tail = tail.subarray(-keepBytes);
-				trimmed = true;
+		const collect = (name) => (chunk) => {
+			const stream = streams[name];
+			stream.text += stream.decoder.write(chunk);
+			if (stream.text.length > keepChars * 2) {
+				stream.text = stream.text.slice(-keepChars);
+				stream.trimmed = true;
 			}
 		};
 
@@ -271,8 +292,8 @@ export async function runTests({
 			finish(null, `could not start the tests: ${error.message}`);
 			return;
 		}
-		child.stdout?.on("data", collect);
-		child.stderr?.on("data", collect);
+		child.stdout?.on("data", collect("stdout"));
+		child.stderr?.on("data", collect("stderr"));
 		child.on("spawn", () => {
 			started = true;
 		});

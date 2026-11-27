@@ -1,6 +1,6 @@
 // The second reader. A model of another family reads the issue and the diff and lists problems.
 // It sees nothing else: no repository, no tools, no journal. It never approves.
-import { redactKeyShapes } from "./log.js";
+import { redactDeep, redactKeyShapes } from "./log.js";
 import { hasBannedWords, stripBannedWords } from "./words-guard.js";
 
 export const MAX_DIFF_BYTES = 60 * 1024;
@@ -119,9 +119,12 @@ export function createReader({ models, model, redact = redactKeyShapes }) {
 
 		// Check the raw reply: projecting it onto the findings shape first would drop an extra field
 		// that holds an approval phrase, and the phrase would never be asked for again.
-		let raw = (await ask(messages)).json;
+		// The model's answer is redacted as raw text first: the words guard rewrites text, and a rewrite could change a
+		// secret so that it is no longer found.
+		const answer = async (turns) => redactDeep((await ask(turns)).json, redact);
+		let raw = await answer(messages);
 		if (hasBannedWords(raw)) {
-			raw = (await ask([...messages, { role: "user", content: REASK }])).json;
+			raw = await answer([...messages, { role: "user", content: REASK }]);
 		}
 		// A second hit is stripped, so nothing that sounds like an approval leaves this function.
 		return normalize(stripBannedWords(raw));

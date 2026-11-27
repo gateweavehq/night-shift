@@ -722,3 +722,45 @@ test("a reply cut off in the middle of its JSON is a failure even with exit 0", 
 	// A complete one still succeeds.
 	assert.equal((await claudeCoder(stdoutSpawn([reply])).run(aTask)).ok, true);
 });
+
+// ---- one decoder per stream, and the test command is redacted before it is put in a prompt ----
+
+test("the process capture decodes a character split across two chunks", async () => {
+	const bytes = Buffer.from("fehler: 日本語 fertig", "utf8");
+	const spawn = () => {
+		const child = new EventEmitter();
+		child.stdout = new EventEmitter();
+		child.stderr = new EventEmitter();
+		setImmediate(() => {
+			child.stdout.emit("data", bytes.subarray(0, 10));
+			child.stdout.emit("data", bytes.subarray(10));
+			child.stderr.emit("data", bytes.subarray(0, 10));
+			child.stderr.emit("data", bytes.subarray(10));
+			child.emit("close", 0, null);
+		});
+		return child;
+	};
+	const run = await runProcess({ command: "x", args: [], spawn });
+	assert.equal(run.stdout, "fehler: 日本語 fertig");
+	assert.equal(run.stderr, "fehler: 日本語 fertig");
+});
+
+for (const kind of ["claude-code", "codex"]) {
+	test(`the ${kind} prompt carries a test command only after it is redacted`, async () => {
+		const key = "sk-test-not-a-key-0123456789abcdef";
+		const prompts = [];
+		const spawn = (command, args) => {
+			prompts.push(args.find((arg) => arg.includes("You are a coding agent")));
+			const child = new EventEmitter();
+			child.stdout = new EventEmitter();
+			child.stderr = new EventEmitter();
+			setImmediate(() => child.emit("close", 1, null));
+			return child;
+		};
+		const redact = createRedactor({ secrets: [HEX_SECRET] });
+		const coder = createCoder({ coder: { kind, model: "m", family: "alpha" } }, { baseUrl, parentEnv: {}, redact, spawn });
+		await coder.run({ issue: { title: "t", body: "b" }, workdir: ".", testCommand: `npm test -- --token=${key} --secret=${HEX_SECRET}` });
+		assert.equal(prompts[0].includes("0123456789abcdef"), false);
+		assert.match(prompts[0], /Check your work with `npm test -- --token=\[redacted\]/);
+	});
+}

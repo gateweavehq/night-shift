@@ -2,6 +2,7 @@
 // process. createCoder picks the adapter named in config.coder.kind.
 import { spawn as nodeSpawn } from "node:child_process";
 import { homedir } from "node:os";
+import { StringDecoder } from "node:string_decoder";
 import { boundedRedacted, overlapFor, redactKeyShapes } from "../log.js";
 import { createClaudeCodeCoder } from "./claude-code.js";
 import { createCodexCoder } from "./codex.js";
@@ -90,17 +91,19 @@ async function allGone(pids, waitMs) {
 export function taskkill(pid, command = "taskkill") {
 	return new Promise((resolve) => {
 		let out = "";
+		// One decoder per stream, so a character split across two chunks stays whole.
+		const decoders = { stdout: new StringDecoder("utf8"), stderr: new StringDecoder("utf8") };
 		let done = false;
 		const end = (code) => {
 			if (!done) {
 				done = true;
-				resolve({ code, out });
+				resolve({ code, out: out + decoders.stdout.end() + decoders.stderr.end() });
 			}
 		};
 		try {
 			const killer = nodeSpawn(command, ["/PID", String(pid), "/T", "/F"], { windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
-			killer.stdout.on("data", (chunk) => (out += chunk));
-			killer.stderr.on("data", (chunk) => (out += chunk));
+			killer.stdout.on("data", (chunk) => (out += decoders.stdout.write(chunk)));
+			killer.stderr.on("data", (chunk) => (out += decoders.stderr.write(chunk)));
 			killer.on("error", () => end(null));
 			killer.on("close", (code) => end(code));
 		} catch {
@@ -182,6 +185,8 @@ export function runProcess({ command, args, cwd, env, spawn = nodeSpawn, wallClo
 		const overlap = overlapFor(redact);
 		const limits = { stdout: Math.max(maxOutputBytes, MIN_STDOUT_BYTES), stderr: maxOutputBytes };
 		const cut = { stdout: false, stderr: false };
+		// One decoder per stream: Buffer#toString on each chunk would break a character split across two chunks.
+		const decoders = { stdout: new StringDecoder("utf8"), stderr: new StringDecoder("utf8") };
 		let settled = false;
 		let timedOut = false;
 		let exit = {};
@@ -192,6 +197,8 @@ export function runProcess({ command, args, cwd, env, spawn = nodeSpawn, wallClo
 			if (settled) return;
 			settled = true;
 			clearTimeout(timer);
+			stdout += decoders.stdout.end();
+			stderr += decoders.stderr.end();
 			const clean = (text, limit, partial) => boundedRedacted(text, { limit, redact, overlap, side: "head", partial });
 			resolve({ exitCode: null, signal: null, timedOut, durationMs: Date.now() - started, stdout: clean(stdout, limits.stdout, cut.stdout), stderr: clean(stderr, limits.stderr, cut.stderr), ...extra });
 		};
@@ -208,8 +215,8 @@ export function runProcess({ command, args, cwd, env, spawn = nodeSpawn, wallClo
 			finish({ error: error.message });
 			return;
 		}
-		child.stdout.on("data", (chunk) => (stdout = keep("stdout", stdout, chunk)));
-		child.stderr.on("data", (chunk) => (stderr = keep("stderr", stderr, chunk)));
+		child.stdout.on("data", (chunk) => (stdout = keep("stdout", stdout, decoders.stdout.write(chunk))));
+		child.stderr.on("data", (chunk) => (stderr = keep("stderr", stderr, decoders.stderr.write(chunk))));
 		child.on("error", (error) => !timedOut && finish({ error: error.message }));
 		child.on("close", (exitCode, signal) => {
 			exit = { exitCode, signal };
@@ -256,6 +263,7 @@ export function createCoder(config, deps = {}) {
 		kind,
 		family,
 		/** @param {{ issue: object, lessons?: string, testCommand?: string, workdir: string }} task */
-		run: (task) => adapter.run({ ...task, prompt: buildPrompt(task) }),
+		// The test command can come from the repository's own configuration, so it is redacted before it goes into any prompt.
+		run: (task) => adapter.run({ ...task, prompt: buildPrompt({ ...task, testCommand: task.testCommand ? options.redact(task.testCommand) : task.testCommand }) }),
 	};
 }
