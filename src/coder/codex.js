@@ -1,9 +1,35 @@
 // Codex in non-interactive mode. Stdin is closed, or codex waits for more input forever.
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { constants } from "node:fs";
+import { lstat, mkdtemp, open, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { redactKeyShapes } from "../log.js";
 import { buildEnv, DEFAULT_WALL_CLOCK_MS, runProcess, tail } from "./index.js";
+
+/** Reads Codex's last message through one opened handle, never following a link to it. */
+async function readCodexOutput(path) {
+	const flags = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0);
+	let handle;
+	try {
+		handle = await open(path, flags);
+	} catch (error) {
+		if (error?.code === "ENOENT") {
+			// A dangling link also answers ENOENT here, and it is still not a missing file.
+			const existing = await lstat(path).catch(() => null);
+			return { missing: existing === null, regular: false, text: "" };
+		}
+		return { missing: false, regular: false, text: "" };
+	}
+	try {
+		const stat = await handle.stat();
+		if (!stat.isFile()) return { missing: false, regular: false, text: "" };
+		return { missing: false, regular: true, text: await handle.readFile("utf8") };
+	} catch {
+		return { missing: false, regular: false, text: "" };
+	} finally {
+		await handle.close().catch(() => {});
+	}
+}
 
 /**
  * @param {object} options
@@ -41,16 +67,21 @@ export function createCodexCoder({ model, env: extraEnv = {}, wallClockMs, comma
 					wallClockMs: wallClockMs ?? DEFAULT_WALL_CLOCK_MS,
 				});
 				if (sandbox) await sandbox.leave(dir);
-				const summary = await readFile(outFile, "utf8").catch(() => "");
-				const failed = run.timedOut || run.error !== undefined || run.exitCode !== 0;
+				// Open the output once without following a link, then judge and read that same handle. A
+				// missing last message is only an empty summary; anything else that is not a file is refused.
+				const output = await readCodexOutput(outFile);
+				const outputProblem = output.missing || output.regular ? null : "Codex did not leave its last message in a regular file.";
+				const failed = run.timedOut || run.error !== undefined || run.exitCode !== 0 || outputProblem !== null;
+				const stderr = tail(redact(run.error ?? run.stderr), outputProblem ? 2000 - outputProblem.length - 1 : 2000);
+				const detail = [outputProblem, stderr].filter((part) => part).join("\n");
 				return {
 					ok: !failed,
-					summary: tail(redact(summary)),
+					summary: tail(redact(output.text)),
 					timedOut: run.timedOut,
 					...(run.cleanupFailed ? { cleanupFailed: true } : {}),
 					exitCode: run.exitCode,
 					durationMs: run.durationMs,
-					...(failed ? { detail: tail(redact(run.error ?? run.stderr)) } : {}),
+					...(failed ? { detail } : {}),
 				};
 			} finally {
 				await rm(dir, { recursive: true, force: true });
