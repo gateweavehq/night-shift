@@ -178,3 +178,43 @@ test("the hook arguments are checked", async () => {
 	assert.throws(() => build().afterPullRequest({ issue: 5 }), /pullRequest/);
 	assert.throws(() => createAskAndMerge({ gateway: {}, config: { repo: "a/b" }, log: {} }), /ownerLogin/);
 });
+
+test("the ask logs the asked step once, with the issue and the pull request", async () => {
+	const lines = [];
+	const log = { info: (message, fields) => lines.push({ message, ...fields }), warn() {}, error() {} };
+	const { build } = world();
+	await build({ log }).afterPullRequest({ issue: 5, pullRequest: 7, headSha: SHA, run, reader });
+	assert.deepEqual(lines.filter((l) => l.message.startsWith("ledger: ")), [{ message: "ledger: asked", issue: 5, step: "asked", pullRequest: 7 }]);
+});
+
+test("a test run under a second reads in milliseconds in the ask", () => {
+	const text = renderAsk({ issue: 5, pullRequest: 7, url: "u", stats: null, run: { ...run, durationMs: 345 }, entries: [], reader });
+	assert.match(`${text.subject}\n${text.body}`, /green in 345 ms/);
+});
+
+test("a log writer that throws never makes the ask post its record twice", async () => {
+	const { gateway, build } = world();
+	const log = { info() { throw new Error("log is broken"); }, warn() {}, error() {} };
+	assert.deepEqual(await build({ log }).afterPullRequest({ issue: 5, pullRequest: 7, headSha: SHA, run, reader }), { asked: true });
+	assert.deepEqual(readLedger(gateway.commentsOn(5), { login: "owner" }).map((e) => e.step), ["asked"]);
+	assert.equal(gateway.commentsOn(7).length, 1);
+});
+
+test("a lost response to the record of the ask is found on the retry with the default delays (as in production) and logged once", async () => {
+	const { gateway, build } = world();
+	const lines = [];
+	const log = { info: (message, fields) => lines.push({ message, ...fields }), warn() {}, error() {} };
+	const call = gateway.call;
+	let lost = true;
+	gateway.call = async (provider, method, path, ...rest) => {
+		const res = await call(provider, method, path, ...rest);
+		if (lost && method === "POST" && path.endsWith("/issues/5/comments")) {
+			lost = false;
+			return { status: 503, data: "lost" };
+		}
+		return res;
+	};
+	await build({ log }).afterPullRequest({ issue: 5, pullRequest: 7, headSha: SHA, run, reader });
+	assert.deepEqual(readLedger(gateway.commentsOn(5), { login: "owner" }).map((e) => e.step), ["asked"]);
+	assert.equal(lines.filter((l) => l.message === "ledger: asked").length, 1);
+});

@@ -1261,3 +1261,57 @@ test("the test run gets the redactor itself, so its overlap follows the redactor
 		assert.equal(overlapFor(world.testCalls[0].redact), 600);
 	});
 });
+
+test("a failed attempt and a gave-up are logged once each, with the attempt and checkpoint and without the lesson or the output", async () => {
+	await withWorld({}, async (world) => {
+		const lines = [];
+		const log = createLog({ write: (line) => lines.push(JSON.parse(line)) });
+		const boot = () => world.boot({ log });
+		world.script.tests.push(red("first failure"), red("second failure"));
+		await assert.rejects(() => boot().run({ number: 1 }), ProcessRestarted);
+		await assert.rejects(() => boot().run({ number: 1 }), ProcessRestarted);
+		assert.equal((await boot().run({ number: 1 })).status, "gave-up");
+
+		const logged = lines.filter((l) => l.message.startsWith("ledger: "));
+		// The claim was posted before the runner started, so it is not in this log.
+		const posted = world.ledger(1).filter((e) => e.step !== "claimed");
+		assert.deepEqual(logged.map((l) => l.step), posted.map((e) => e.step));
+		assert.deepEqual(logged.map((l) => l.step), ["checkpoint", "attempt-failed", "checkpoint", "attempt-failed", "gave-up"]);
+		assert.deepEqual([logged[1].issue, logged[1].attempt, logged[1].checkpoint], [1, 1, "v0"]);
+		assert.deepEqual([logged[3].attempt, logged[3].checkpoint], [2, "v1"]);
+		assert.equal(logged[4].step, "gave-up");
+		const text = JSON.stringify(logged);
+		for (const long of ["first failure", "second failure", "Attempt 1", "lesson", "output"]) assert.equal(text.includes(long), false, long);
+	});
+});
+
+test("the green comment says how long the tests took, in milliseconds under a second", async () => {
+	await withWorld({}, async (world) => {
+		world.script.tests.push({ ...green, durationMs: 345 });
+		await world.boot().run({ number: 1 });
+		const comment = world.github.commentsOn(1).find((c) => world.ledger(1).some((e) => e.step === "green" && e.commentId === c.id));
+		assert.match(comment.body, /The tests passed in 345 ms\./);
+	});
+});
+
+// Production gives the runner no retry option, so the default delays apply: this waits for the first one (a second).
+test("a 503 after GitHub saved the green comment is retried with the default delays, and logged once", async () => {
+	await withWorld({}, async (world) => {
+		const lines = [];
+		const log = createLog({ write: (line) => lines.push(JSON.parse(line)) });
+		const call = world.github.call;
+		let lost = true;
+		world.github.call = async (provider, method, route, body, ...rest) => {
+			const res = await call(provider, method, route, body, ...rest);
+			if (lost && method === "POST" && route.endsWith("/issues/1/comments") && String(body?.body).includes('"step":"green"')) {
+				lost = false;
+				return { status: 503, data: "lost" };
+			}
+			return res;
+		};
+		const result = await world.boot({ log, retry: undefined }).run({ number: 1 });
+		assert.equal(result.status, "pull-request");
+		assert.equal(world.ledger(1).filter((e) => e.step === "green").length, 1);
+		assert.equal(lines.filter((l) => l.message === "ledger: green").length, 1);
+	});
+});

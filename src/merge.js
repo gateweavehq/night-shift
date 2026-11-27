@@ -1,7 +1,7 @@
 // Merge and close. A merge happens only on the owner's /merge, and only for the head the owner was
 // shown.
 
-import { isFinal, marker, readLedger } from "./ledger.js";
+import { isFinal, postStep, readLedger } from "./ledger.js";
 import { withRetry } from "./github.js";
 import { redactKeyShapes } from "./log.js";
 
@@ -149,13 +149,17 @@ export function createMerger({ github, pulls, config, log, journal, retry, redac
 		return withRetry(() => github.createComment(number, body), { log, what: `comment on ${number}`, ...retry });
 	}
 
+	async function postLedger(number, step, data, text) {
+		return postStep({ github, log, login: config.agentLogin, number, step, data, text, retry });
+	}
+
 	async function noteMoved(ask, current, commentId) {
 		const now = current ? ` to ${short(current)}` : "";
 		await post(ask.pr, noted(`Not merged: the head of this pull request moved from ${short(ask.sha)}${now} after Night Shift asked. A new ask is needed.`, commentId));
 	}
 
 	async function recordMerged(issue, ask) {
-		await post(issue, `Merged on the owner's yes (${VIA}).\n\n${marker("merged", { pr: ask.pr, sha: ask.sha, via: VIA })}`);
+		await postLedger(issue, "merged", { pr: ask.pr, sha: ask.sha, via: VIA }, `Merged on the owner's yes (${VIA}).`);
 	}
 
 	async function merge({ issue, ask, commentId }) {
@@ -218,7 +222,7 @@ export function createMerger({ github, pulls, config, log, journal, retry, redac
 		const why = clip(reason, 200);
 		const lesson = `The owner declined the pull request for issue #${issue}${why ? `: ${why}` : " and gave no reason"}.`;
 		const entry = { pr: ask.pr, sha: ask.sha, via: VIA, lesson };
-		const created = await post(issue, `Closed on the owner's no (${VIA}). Lesson recorded: ${lesson}\n\n${marker("declined", entry)}`);
+		const created = await postLedger(issue, "declined", entry, `Closed on the owner's no (${VIA}). Lesson recorded: ${lesson}`);
 		if (journal && created?.id !== undefined) {
 			await journal
 				.append({ ...entry, step: "declined", commentId: created.id })

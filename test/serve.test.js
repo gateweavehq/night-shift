@@ -556,3 +556,52 @@ test("an owner /merge whose pull request read is still pending when a restore ha
 		assert.match(t.seen.logs.join(""), /refused to write/);
 	});
 });
+
+// ---- the log shows the work ----
+
+const ledgerLines = (logs) =>
+	logs
+		.join("")
+		.split("\n")
+		.filter((line) => line.startsWith("{"))
+		.map((line) => JSON.parse(line))
+		.filter((entry) => entry.message.startsWith("ledger: "));
+
+test("every ledger step is one log line with its short fields, and no long text", async () => {
+	await withService({}, async (t) => {
+		t.issue(1);
+		t.script.reviews.push({
+			findings: [{ rank: 1, severity: "blocking", file: "src/app.js", line: 1, claim: "The value has the wrong sign.", evidence: "line 1", fix: "negate it" }],
+			notChecked: "runtime behaviour",
+		});
+		t.script.coder.push(writeApp("export const value = 1.5;\n"), writeApp("export const value = 2;\n"));
+		assert.equal(await t.label(1), 202);
+		await until(() => t.steps(1).includes("asked"), "the ask");
+		assert.equal(await t.comment("/merge"), 202);
+		await until(() => t.steps(1).includes("merged"), "the merge");
+
+		const lines = ledgerLines(t.seen.logs);
+		const ledger = t.ledger(1);
+		// One line for each ledger comment, in the order of the ledger.
+		assert.deepEqual(lines.map((l) => l.step), ledger.map((e) => e.step));
+		assert.deepEqual(lines.map((l) => l.step), ["claimed", "checkpoint", "green", "review", "fix-started", "review", "publishing", "pull-request", "asked", "merged"]);
+		assert.ok(lines.every((l) => l.issue === 1 && l.level === "info" && l.message === `ledger: ${l.step}`));
+
+		const [claimed, checkpoint, green, review1, fixStarted, review2, publishing, pullRequest, asked, merged] = lines;
+		assert.equal(claimed.attempt, 1);
+		assert.deepEqual([checkpoint.attempt, checkpoint.checkpoint], [1, "v0"]);
+		assert.deepEqual([green.attempt, green.checkpoint, green.durationMs], [1, "v1", 1200]);
+		assert.deepEqual([review1.round, review1.findings, review1.blocking], [1, 1, 1]);
+		assert.equal(fixStarted.attempt, 1);
+		assert.equal(review2.round, 2);
+		assert.equal(publishing.attempt, 1);
+		assert.equal(pullRequest.pullRequest, 101);
+		assert.equal(asked.pullRequest, 101);
+		assert.equal(merged.pullRequest, 101);
+
+		// Long text lives in the ledger only.
+		const text = t.seen.logs.join("");
+		for (const long of ["The value has the wrong sign.", "negate it", "runtime behaviour", "all good"]) assert.equal(text.includes(long), false, long);
+		assert.equal(ledgerLines(t.seen.logs).some((l) => "lesson" in l || "output" in l || "notChecked" in l || "summary" in l), false);
+	});
+});

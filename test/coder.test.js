@@ -764,3 +764,39 @@ for (const kind of ["claude-code", "codex"]) {
 		assert.match(prompts[0], /Check your work with `npm test -- --token=\[redacted\]/);
 	});
 }
+
+// ---- the coder leaves the commit to Night Shift, and says nothing about it ----
+
+const NO_COMMIT = /do not commit[^.]*do not mention committing in your summary/i;
+
+test("the shared prompt tells the coder not to commit and not to mention committing", () => {
+	assert.match(buildPrompt({ issue }), NO_COMMIT);
+});
+
+for (const kind of ["claude-code", "codex"]) {
+	test(`the ${kind} adapter sends the no-commit instruction`, async () => {
+		const prompts = [];
+		const spawn = (command, args) => {
+			prompts.push(args.find((arg) => arg.includes("You are a coding agent")));
+			const child = new EventEmitter();
+			child.stdout = new EventEmitter();
+			child.stderr = new EventEmitter();
+			setImmediate(() => child.emit("close", 1, null));
+			return child;
+		};
+		const coder = createCoder({ coder: { kind, model: "m", family: "alpha" } }, { baseUrl, parentEnv: {}, redact: createRedactor(), spawn });
+		await coder.run({ issue, workdir: "." });
+		assert.match(prompts[0], NO_COMMIT);
+	});
+}
+
+test("the edit loop sends the no-commit instruction", async () => {
+	const dir = await workdir();
+	try {
+		const { gateway, coder } = editLoopSetup([chatReply({ files: [] }), chatReply({ files: [] })]);
+		await coder.run({ issue, workdir: dir });
+		assert.match(gateway.calls[0].body.messages[1].content, NO_COMMIT);
+	} finally {
+		await rm(dir, { recursive: true, force: true });
+	}
+});
