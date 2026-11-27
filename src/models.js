@@ -38,7 +38,8 @@ export function createModelClient({ gateway, timeoutMs = 60_000, retryDelayMs = 
 			timer = setTimeout(() => reject(new ModelError(`model call timed out after ${timeoutMs} ms`)), timeoutMs);
 		});
 		try {
-			return await Promise.race([gateway.call("openrouter", "POST", "/chat/completions", body, { timeoutMs }), timeout]);
+			// The gateway maps <base>/X to openrouter.ai/api/X, so the path keeps OpenRouter's /v1.
+			return await Promise.race([gateway.call("openrouter", "POST", "/v1/chat/completions", body, { timeoutMs }), timeout]);
 		} finally {
 			clearTimeout(timer);
 		}

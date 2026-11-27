@@ -16,7 +16,7 @@ test("it sends chat/completions through the openrouter connector with temperatur
 	const [call] = gateway.calls;
 	assert.equal(call.provider, "openrouter");
 	assert.equal(call.method, "POST");
-	assert.equal(call.path, "/chat/completions");
+	assert.equal(call.path, "/v1/chat/completions");
 	assert.equal(call.options.timeoutMs, 5000);
 	assert.equal(call.body.model, "test/model");
 	assert.equal(call.body.temperature, 0);
