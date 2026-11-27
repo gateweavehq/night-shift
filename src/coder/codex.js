@@ -1,5 +1,5 @@
 // Codex in non-interactive mode. Stdin is closed, or codex waits for more input forever.
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { lstat, mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { redactKeyShapes } from "../log.js";
@@ -41,8 +41,13 @@ export function createCodexCoder({ model, env: extraEnv = {}, wallClockMs, comma
 					wallClockMs: wallClockMs ?? DEFAULT_WALL_CLOCK_MS,
 				});
 				if (sandbox) await sandbox.leave(dir);
-				const summary = await readFile(outFile, "utf8").catch(() => "");
-				const failed = run.timedOut || run.error !== undefined || run.exitCode !== 0;
+				// A link, pipe or device here is the coder's, so it is never opened.
+				const output = await lstat(outFile).catch(() => null);
+				const regular = output?.isFile() === true;
+				const summary = regular ? await readFile(outFile, "utf8").catch(() => "") : "";
+				const outputProblem = regular ? null : "Codex did not leave its last message in a regular file.";
+				const failed = run.timedOut || run.error !== undefined || run.exitCode !== 0 || !regular;
+				const detail = [outputProblem, run.error ?? run.stderr].filter((part) => part).join("\n");
 				return {
 					ok: !failed,
 					summary: tail(redact(summary)),
@@ -50,7 +55,7 @@ export function createCodexCoder({ model, env: extraEnv = {}, wallClockMs, comma
 					...(run.cleanupFailed ? { cleanupFailed: true } : {}),
 					exitCode: run.exitCode,
 					durationMs: run.durationMs,
-					...(failed ? { detail: tail(redact(run.error ?? run.stderr)) } : {}),
+					...(failed ? { detail: tail(redact(detail)) } : {}),
 				};
 			} finally {
 				await rm(dir, { recursive: true, force: true });
