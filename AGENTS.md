@@ -101,7 +101,9 @@ Every state change is posted to the issue first, as a comment whose last line is
 - `claimIssue` retries its whole read-then-post itself, so its post is `retry: false`. A claim body is the same for everyone, so
   the claim's marker carries the same `post` token: a retry looks for a `claimed` comment with our token in the same window
   before it reads the whole ledger, so a page shift in the full read cannot make a second claim. A claim with our token was saved
-  by a try of ours whose response was lost (logged once, `posted: true`); any other claim, including one from before the
+  by a try of ours whose response was lost (logged once, `posted: true`, and `entries` is the whole ledger, read in full as on a
+  first try, with the window used only to find the token; if the whole ledger shows a final entry by then, it is `posted: false` and
+  not logged); any other claim, including one from before the
   token, is somebody else's (no log, `posted: false`).
 - Limit: if every try fails, the step may be on GitHub without a log line. The next start-up reconcile reads the ledger. A save
   stamped more than the margin before the first try (a badly skewed clock) is also out of the window.

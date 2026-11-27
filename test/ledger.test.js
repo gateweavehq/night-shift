@@ -78,7 +78,7 @@ function claimWorld() {
 	};
 	const retry = { delays: [0], sleep: async () => {} };
 	const claim = (token) => claimIssue({ github, login: bot.login, number: 5, retry, log, token });
-	return { comments, lines, next, claim };
+	return { comments, lines, next, claim, github, log };
 }
 
 const claimedLines = (lines) => lines.filter((l) => l.message === "ledger: claimed");
@@ -92,6 +92,35 @@ test("a claim whose response was lost is found by its token: one comment, one lo
 	assert.equal(w.comments.length, 1);
 	assert.equal(claimedLines(w.lines).length, 1);
 	assert.match(w.comments[0].body, /"post":"aaaaaaaaaaaaaaaa"/);
+});
+
+test("a recovered claim returns the whole ledger, not only the window: an older entry stays in entries", async () => {
+	const w = claimWorld();
+	w.comments.push({ id: 1, user: { login: bot.login }, body: `Old.
+
+${marker("green", { attempt: 1 })}` });
+	w.next.mode = "lost";
+	// A window read serves only the recent comments (here: all but the old one), as GitHub's `since` does.
+	const github = { ...w.github, listComments: async (number, options) => (await w.github.listComments(number)).filter((c) => !options?.since || c.id > 1) };
+	const result = await claimIssue({ github, login: bot.login, number: 5, retry: { delays: [0], sleep: async () => {} }, log: w.log, token: TOKEN_A });
+	assert.equal(result.posted, true);
+	assert.deepEqual(result.entries.map((entry) => entry.step), ["green", "claimed"]);
+	assert.equal(claimedLines(w.lines).length, 1);
+});
+
+test("a recovered claim on an issue that is final by then is not logged and not posted", async () => {
+	const w = claimWorld();
+	w.next.mode = "lost";
+	// While the claim post is retried, the issue is finished.
+	const retry = { delays: [0], sleep: async () => w.comments.push({ id: 9, user: { login: bot.login }, body: `Done.
+
+${marker("merged", { pr: 1 })}` }) };
+	const github = { listComments: async () => w.comments.map((c) => ({ ...c })), createComment: async (...args) => (await w.claim.github.createComment(...args)) };
+	void github;
+	const result = await claimIssue({ github: w.github, login: bot.login, number: 5, retry, log: w.log, token: TOKEN_A });
+	assert.equal(result.posted, false);
+	assert.ok(result.entries.some((entry) => entry.step === "merged"));
+	assert.equal(claimedLines(w.lines).length, 0);
 });
 
 test("a claim saved by another claimant while ours failed is not adopted: one comment, one log line, not posted", async () => {

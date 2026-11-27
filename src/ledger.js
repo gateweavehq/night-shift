@@ -158,9 +158,17 @@ export async function claimIssue({ github, login, number, retry, log, token = ne
 			if (attempt > 1) {
 				const window = await github.listComments(number, { since });
 				if (findOwnPost(window, { login, step: "claimed", token })) {
-					// Saved by an earlier try of this call, whose failure kept the log line from being written.
+					// Saved by an earlier try of this call. The window only deduplicates: the entries returned are the
+					// whole ledger, as on a first try, and a finished issue is still not ours to log a claim on. Our claim
+					// is added from the window if a page shift hid it from the full read.
+					const entries = readLedger(await github.listComments(number), { login });
+					for (const entry of readLedger(window, { login })) {
+						if (!entries.some((known) => known.commentId === entry.commentId)) entries.push(entry);
+					}
+					if (isFinal(entries)) return { posted: false, entries };
+					// Its failure kept the log line from being written.
 					logStep(log, number, "claimed", { attempt: 1 });
-					return { posted: true, entries: readLedger(window, { login }) };
+					return { posted: true, entries };
 				}
 			}
 			const entries = readLedger(await github.listComments(number), { login });
