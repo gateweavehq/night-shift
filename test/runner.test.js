@@ -1,0 +1,520 @@
+import assert from "node:assert/strict";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { test } from "node:test";
+import { main } from "../bin/night-shift.js";
+import { commitAndOpenPullRequest } from "../src/commit.js";
+import { createJournal } from "../src/journal.js";
+import { marker, readLedger } from "../src/ledger.js";
+import { createLog } from "../src/log.js";
+import { createRunner, planFromLedger } from "../src/runner.js";
+import { createFakeGithub } from "./fakes/fake-github.js";
+import { createFakeSpriteEnv, createFakeSpriteStore, ProcessRestarted } from "./fakes/fake-sprite-env.js";
+import { createFakeWorkspaceFactory } from "./fakes/fake-workspace.js";
+
+const BOT = "night-shift-bot";
+const quiet = createLog({ write: () => {} });
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+const config = {
+	repo: "acme/widgets",
+	label: "night-shift",
+	agentLogin: BOT,
+	coder: { kind: "edit-loop", model: "coder-model", family: "alpha" },
+	reader: { model: "reader-model", family: "beta" },
+	limits: { maxAttempts: 2, coderMinutes: 1, testMinutes: 1 },
+};
+
+const REPO = { "package.json": '{"scripts":{"test":"node --test"}}', "src/app.js": "export const value = 1;\n" };
+const green = { exitCode: 0, output: "all good" };
+const red = (output = "1 test failed") => ({ exitCode: 1, output });
+const noFindings = { findings: [], notChecked: "runtime behaviour" };
+const blocking = {
+	findings: [{ rank: 1, severity: "blocking", file: "src/app.js", line: 1, claim: "The value has the wrong sign.", evidence: "line 1", fix: "negate it" }],
+	notChecked: "runtime behaviour",
+};
+
+// Writes a file in the working copy, like a coder would, and says what it did.
+const writes = (content, summary = "Changed the value.") => async ({ workdir }) => {
+	await writeFile(path.join(workdir, "src", "app.js"), content);
+	return { ok: true, summary };
+};
+
+/**
+ * One world: a Sprite disk, a GitHub and the scripts the fakes follow. `boot()` makes a new runner over
+ * the same disk, the same checkpoints and the same GitHub, which is what a restart looks like.
+ */
+function createWorld({ issues = { 1: { title: "Fix the value", body: "Make the value 2." } }, repos = { default: REPO }, runnerOptions = {} } = {}) {
+	const root = mkdtempSync(path.join(tmpdir(), "ns-runner-"));
+	const disk = path.join(root, "disk");
+	mkdirSync(disk, { recursive: true });
+	const store = createFakeSpriteStore();
+	const github = createFakeGithub({ issues });
+	const events = [];
+	const world = {
+		root,
+		disk,
+		store,
+		github,
+		events,
+		script: { coder: [], tests: [], reviews: [] },
+		coderCalls: [],
+		testCalls: [],
+		readerCalls: [],
+		commitCalls: [],
+		hookCalls: [],
+		atRestore: [],
+		cleanup() {
+			rmSync(root, { recursive: true, force: true });
+			store.cleanup();
+		},
+		ledger: (number) => readLedger(github.commentsOn(number), { login: BOT }),
+		issueDir: (number) => path.join(disk, "state", "runs", `issue-${number}`),
+		journal: () => createJournal({ dir: path.join(disk, "state", "journal") }),
+	};
+	for (const number of Object.keys(issues)) github.addComment(Number(number), `Night Shift picked this up.\n\n${marker("claimed", { attempt: 1 })}`);
+	github.state.onComment = (step) => events.push(`comment:${step}`);
+	const workspaces = createFakeWorkspaceFactory(repos);
+
+	world.boot = (overrides = {}) => {
+		const inner = createFakeSpriteEnv({ root: disk, store });
+		const spriteEnv = {
+			checkpoint: async (comment) => {
+				const id = await inner.checkpoint(comment);
+				events.push(`checkpoint ${id}`);
+				return id;
+			},
+			restore: async (id) => {
+				events.push(`restore ${id}`);
+				const last = world.ledger(1).at(-1) ?? null;
+				world.atRestore.push({ id, last });
+				return inner.restore(id);
+			},
+			listCheckpoints: () => inner.listCheckpoints(),
+			task: {
+				start: (name, expire) => (events.push("task-start"), inner.task.start(name, expire)),
+				refresh: (name) => (events.push("task-refresh"), inner.task.refresh(name)),
+				end: (name) => (events.push("task-end"), inner.task.end(name)),
+			},
+		};
+		const coder = {
+			run: async (task) => {
+				events.push("coder");
+				world.coderCalls.push(task);
+				const step = world.script.coder.shift() ?? writes("export const value = 2;\n");
+				return step(task);
+			},
+		};
+		const reader = {
+			review: async (input) => {
+				events.push("reader");
+				world.readerCalls.push(input);
+				const next = world.script.reviews.shift() ?? noFindings;
+				if (next instanceof Error) throw next;
+				return next;
+			},
+		};
+		const runner = createRunner({
+			config,
+			gateway: github,
+			spriteEnv,
+			coder,
+			reader,
+			journal: world.journal(),
+			log: quiet,
+			dataDir: path.join(disk, "state", "runs"),
+			retry: { delays: [], sleep: async () => {} },
+			createWorkspace: async (options) => {
+				events.push("build");
+				return workspaces(options);
+			},
+			runTests: async (options) => {
+				events.push("tests");
+				world.testCalls.push(options);
+				const next = world.script.tests.shift() ?? green;
+				return { source: "given", timedOut: false, cleanup: null, durationMs: 1200, ...next, command: options.command };
+			},
+			commitAndOpenPullRequest: async (input) => {
+				events.push("commit");
+				world.commitCalls.push(input);
+				return commitAndOpenPullRequest(input);
+			},
+			hooks: {
+				afterPullRequest: async (info) => {
+					events.push("hook");
+					world.hookCalls.push(info);
+				},
+			},
+			...runnerOptions,
+			...overrides,
+		});
+		return runner;
+	};
+	return world;
+}
+
+async function withWorld(options, fn) {
+	const world = createWorld(options);
+	try {
+		await fn(world);
+	} finally {
+		world.cleanup();
+	}
+}
+
+const steps = (world, number = 1) => world.ledger(number).map((e) => e.step);
+const quietEvents = (world) => world.events.filter((e) => e !== "task-refresh");
+
+test("a green run goes from checkpoint to pull request in order, and keeps the Sprite awake", async () => {
+	await withWorld({}, async (world) => {
+		const result = await world.boot().run({ number: 1 });
+		assert.equal(result.status, "pull-request");
+		assert.deepEqual(quietEvents(world), [
+			"task-start",
+			"checkpoint v0",
+			"comment:checkpoint",
+			"build",
+			"coder",
+			"tests",
+			"checkpoint v1",
+			"comment:green",
+			"reader",
+			"comment:review",
+			"commit",
+			"comment:pull-request",
+			"task-end",
+			"hook",
+		]);
+		assert.deepEqual(steps(world), ["claimed", "checkpoint", "green", "review", "pull-request"]);
+		const entries = world.ledger(1);
+		assert.equal(entries[1].id, "v0");
+		assert.equal(entries[2].checkpoint, "v1");
+		const pr = entries.at(-1);
+		assert.equal(pr.number, 101);
+		assert.equal(pr.headSha, "commit-1");
+		assert.deepEqual(pr.commits, ["commit-1"]);
+		assert.equal(world.commitCalls[0].baseSha, "base-sha");
+		assert.deepEqual(world.commitCalls[0].ownedCommits, []);
+		assert.equal(world.github.state.blobs[0].toString("utf8"), "export const value = 2;\n");
+		assert.match(world.github.state.pulls[0].body, /Closes #1\./);
+		assert.match(world.github.state.pulls[0].body, /not an approval/);
+		// The hook gets the issue, the pull request and the head commit.
+		assert.equal(world.hookCalls.length, 1);
+		assert.deepEqual(world.hookCalls[0].pullRequest, { number: 101, url: "https://github.com/acme/widgets/pull/101", branch: "night-shift/issue-1" });
+		assert.equal(world.hookCalls[0].headSha, "commit-1");
+		assert.equal(world.hookCalls[0].issue.title, "Fix the value");
+		// The reader got the issue and the diff, and the heartbeat started, ran and ended.
+		assert.equal(world.readerCalls[0].issue.body, "Make the value 2.");
+		assert.match(world.readerCalls[0].diff, /src\/app\.js/);
+		assert.equal(world.events.filter((e) => e === "task-start").length, 1);
+		assert.ok(world.events.includes("task-refresh"));
+		assert.equal(world.store.tasks.size, 0);
+		assert.equal(existsSync(world.issueDir(1)), false);
+	});
+});
+
+test("the coder gets the issue text and the lessons digest, and the test command is chosen before it runs", async () => {
+	await withWorld({}, async (world) => {
+		await world.boot().run({ number: 1 });
+		const task = world.coderCalls[0];
+		assert.equal(task.issue.title, "Fix the value");
+		assert.equal(task.issue.body, "Make the value 2.");
+		assert.match(task.lessons, /^# Lessons/);
+		assert.equal(task.testCommand, "npm test");
+		assert.equal(world.testCalls[0].command, "npm test");
+	});
+});
+
+test("the heartbeat is refreshed while a slow coder runs, and ended after a failure too", async () => {
+	await withWorld({ runnerOptions: { heartbeatMs: 10 } }, async (world) => {
+		world.script.coder.push(async ({ workdir }) => {
+			world.events.push("coder-start");
+			await sleep(120);
+			world.events.push("coder-end");
+			await writeFile(path.join(workdir, "src", "app.js"), "export const value = 2;\n");
+			return { ok: true, summary: "slow" };
+		});
+		world.script.reviews.push(new Error("the reader is down"));
+		await assert.rejects(() => world.boot().run({ number: 1 }), /reader is down/);
+		const from = world.events.indexOf("coder-start");
+		const to = world.events.indexOf("coder-end");
+		assert.ok(world.events.slice(from, to).includes("task-refresh"), "refreshed during the coder run");
+		assert.equal(world.events.at(-1), "task-end");
+		assert.equal(world.store.tasks.size, 0);
+	});
+});
+
+test("red tests: attempt-failed with a lesson and 2 KB of output comes first, then restore is the last call", async () => {
+	await withWorld({}, async (world) => {
+		world.script.tests.push(red(`${"x".repeat(5000)}THE END`));
+		await assert.rejects(() => world.boot().run({ number: 1 }), ProcessRestarted);
+		const failed = world.ledger(1).at(-1);
+		assert.equal(failed.step, "attempt-failed");
+		assert.equal(failed.attempt, 1);
+		assert.match(failed.lesson, /failed with exit code 1/);
+		assert.ok(Buffer.byteLength(failed.output) <= 2048);
+		assert.ok(failed.output.endsWith("THE END"));
+		assert.match(world.github.commentsOn(1).at(-1).body, /THE END/);
+		// The ledger had the failure when restore was called, restore went to the first checkpoint, and nothing came after it.
+		assert.deepEqual(world.atRestore.map((r) => [r.id, r.last.step]), [["v0", "attempt-failed"]]);
+		assert.equal(world.events.at(-1), "restore v0");
+		assert.ok(world.events.indexOf("task-end") < world.events.indexOf("restore v0"));
+		assert.equal(world.hookCalls.length, 0);
+		// The disk is back to the checkpoint: no working copy is left.
+		assert.equal(existsSync(world.issueDir(1)), false);
+	});
+});
+
+test("after a restart the lesson reaches the journal once and attempt 2 starts from a fresh checkpoint", async () => {
+	await withWorld({}, async (world) => {
+		world.script.tests.push(red("expected 2 but got 1"));
+		await assert.rejects(() => world.boot().run({ number: 1 }), ProcessRestarted);
+		assert.equal((await world.journal().entries()).length, 0, "the restore rolled the journal back");
+
+		const second = world.boot();
+		await second.run({ number: 1 });
+		const lessons = (await world.journal().entries()).filter((e) => typeof e.lesson === "string");
+		assert.equal(lessons.length, 1);
+		assert.match(lessons[0].lesson, /expected 2 but got 1/);
+		assert.deepEqual(steps(world).slice(0, 5), ["claimed", "checkpoint", "attempt-failed", "checkpoint", "green"]);
+		const checkpoints = world.ledger(1).filter((e) => e.step === "checkpoint");
+		assert.deepEqual(checkpoints.map((e) => [e.attempt, e.id]), [[1, "v0"], [2, "v1"]]);
+		// Attempt 2 saw the lesson in its prompt.
+		assert.match(world.coderCalls[1].lessons, /expected 2 but got 1/);
+		// Replaying again, at start-up for instance, adds nothing.
+		await world.boot().recover();
+		await world.boot().recover();
+		assert.equal((await world.journal().entries()).filter((e) => typeof e.lesson === "string").length, 1);
+	});
+});
+
+test("two red attempts end in gave-up with both lessons on the issue and in the journal, and no leftovers", async () => {
+	await withWorld({}, async (world) => {
+		world.script.tests.push(red("first failure"), red("second failure"));
+		await assert.rejects(() => world.boot().run({ number: 1 }), ProcessRestarted);
+		await assert.rejects(() => world.boot().run({ number: 1 }), ProcessRestarted);
+		assert.deepEqual(world.atRestore.map((r) => r.id), ["v0", "v1"]);
+
+		const result = await world.boot().run({ number: 1 });
+		assert.equal(result.status, "gave-up");
+		const last = world.github.commentsOn(1).at(-1);
+		assert.equal(world.ledger(1).at(-1).step, "gave-up");
+		assert.match(last.body, /first failure/);
+		assert.match(last.body, /second failure/);
+		const lessons = (await world.journal().entries()).filter((e) => typeof e.lesson === "string");
+		assert.equal(lessons.length, 2);
+		assert.equal(existsSync(world.issueDir(1)), false);
+
+		// The final marker stops any repeat.
+		const before = world.events.length;
+		assert.equal((await world.boot().run({ number: 1 })).status, "final");
+		assert.equal(world.events.length, before);
+		assert.equal(world.coderCalls.length, 2);
+	});
+});
+
+test("a coder that fails or changes nothing is a failed attempt, and the tests do not run", async () => {
+	await withWorld({}, async (world) => {
+		world.script.coder.push(async () => ({ ok: false, timedOut: true }));
+		await assert.rejects(() => world.boot().run({ number: 1 }), ProcessRestarted);
+		assert.match(world.ledger(1).at(-1).lesson, /ran out of time/);
+		world.script.coder.push(async () => ({ ok: true, summary: "nothing to do" }));
+		await assert.rejects(() => world.boot().run({ number: 1 }), ProcessRestarted);
+		assert.match(world.ledger(1).at(-1).lesson, /changed no file/);
+		assert.equal(world.testCalls.length, 0);
+	});
+});
+
+test("a lesson never carries a key-shaped value", async () => {
+	await withWorld({}, async (world) => {
+		world.script.tests.push(red("token sk-test-not-a-key-12345 was rejected"));
+		await assert.rejects(() => world.boot().run({ number: 1 }), ProcessRestarted);
+		const failed = world.ledger(1).at(-1);
+		assert.doesNotMatch(JSON.stringify(failed), /sk-test-not-a-key/);
+		assert.doesNotMatch(world.github.commentsOn(1).at(-1).body, /sk-test-not-a-key/);
+	});
+});
+
+test("a blocking finding starts exactly one fix round, and green tests after it let the pull request go ahead", async () => {
+	await withWorld({}, async (world) => {
+		world.script.reviews.push(blocking);
+		world.script.coder.push(writes("export const value = 1.5;\n"), writes("export const value = 2;\n"));
+		const result = await world.boot().run({ number: 1 });
+		assert.equal(result.status, "pull-request");
+		assert.equal(world.coderCalls.length, 2);
+		assert.equal(world.testCalls.length, 2);
+		assert.equal(world.readerCalls.length, 1);
+		assert.match(world.coderCalls[1].issue.body, /Make the value 2\./);
+		assert.match(world.coderCalls[1].issue.body, /The value has the wrong sign\./);
+		assert.deepEqual(steps(world), ["claimed", "checkpoint", "green", "review", "review", "pull-request"]);
+		assert.equal(world.ledger(1)[3].blocking, 1);
+		assert.equal(world.github.state.blobs[0].toString("utf8"), "export const value = 2;\n");
+		assert.match(world.github.state.pulls[0].body, /fix attempted/);
+	});
+});
+
+test("red tests after the fix round restore the green checkpoint, and the pull request carries the findings as open", async () => {
+	await withWorld({}, async (world) => {
+		world.script.reviews.push(blocking);
+		world.script.coder.push(writes("export const value = 1.5;\n"), writes("export const value = 99;\n"));
+		world.script.tests.push(green, red("the fix broke it"));
+		await assert.rejects(() => world.boot().run({ number: 1 }), ProcessRestarted);
+		const failed = world.ledger(1).at(-1);
+		assert.equal(failed.step, "attempt-failed");
+		assert.equal(failed.phase, "fix");
+		assert.equal(failed.checkpoint, "v1");
+		assert.equal(world.events.at(-1), "restore v1");
+		assert.equal(world.github.state.pulls.length, 0);
+
+		const result = await world.boot().run({ number: 1 });
+		assert.equal(result.status, "pull-request");
+		// The pull request holds the green work, not the fix that broke the tests.
+		assert.equal(world.github.state.blobs[0].toString("utf8"), "export const value = 1.5;\n");
+		assert.match(world.github.state.pulls[0].body, /\(open\)/);
+		assert.match(world.github.state.pulls[0].body, /The value has the wrong sign\./);
+		// No second fix round, no new attempt.
+		assert.equal(world.coderCalls.length, 2);
+		assert.equal(world.readerCalls.length, 1);
+		assert.equal(world.ledger(1).filter((e) => e.step === "checkpoint").length, 1);
+		assert.equal(world.hookCalls.length, 1);
+	});
+});
+
+test("a run that stopped before the review is undone and does not loop", async () => {
+	await withWorld({}, async (world) => {
+		world.script.reviews.push(new Error("the reader is down"));
+		await assert.rejects(() => world.boot().run({ number: 1 }), /reader is down/);
+		assert.deepEqual(steps(world), ["claimed", "checkpoint", "green"]);
+
+		// A new process finds the attempt unfinished: it records that and goes back to the first checkpoint.
+		await assert.rejects(() => world.boot().run({ number: 1 }), ProcessRestarted);
+		assert.equal(world.ledger(1).at(-1).step, "attempt-failed");
+		assert.equal(world.events.at(-1), "restore v0");
+
+		// After that restore, attempt 2 starts and finishes.
+		const result = await world.boot().run({ number: 1 });
+		assert.equal(result.status, "pull-request");
+		assert.deepEqual(world.ledger(1).filter((e) => e.step === "checkpoint").map((e) => e.attempt), [1, 2]);
+	});
+});
+
+test("a run whose hook failed is not repeated, and the hook is told again", async () => {
+	await withWorld({}, async (world) => {
+		let fail = true;
+		const runner = world.boot({
+			hooks: {
+				afterPullRequest: async (info) => {
+					world.hookCalls.push(info);
+					if (fail) throw new Error("hook failed");
+				},
+			},
+		});
+		await assert.rejects(() => runner.run({ number: 1 }), /hook failed/);
+		fail = false;
+		const coderCalls = world.coderCalls.length;
+		await world.boot({ hooks: { afterPullRequest: async (info) => world.hookCalls.push(info) } }).run({ number: 1 });
+		assert.equal(world.coderCalls.length, coderCalls);
+		assert.equal(world.github.state.pulls.length, 1);
+		assert.equal(world.hookCalls.length, 2);
+		assert.equal(world.hookCalls[1].pullRequest.number, 101);
+	});
+});
+
+test("an `asked` marker stops the hook from being told again", async () => {
+	await withWorld({}, async (world) => {
+		await world.boot().run({ number: 1 });
+		world.github.addComment(1, `Asked.\n\n${marker("asked", {})}`, BOT);
+		await world.boot().run({ number: 1 });
+		assert.equal(world.hookCalls.length, 1);
+	});
+});
+
+test("the test command is learned once and reused from the journal on the next run", async () => {
+	const repos = {
+		1: REPO,
+		2: { "src/app.js": "export const value = 1;\n", ".night-shift.json": '{"test": "make check"}' },
+	};
+	const issues = { 1: { title: "One", body: "a" }, 2: { title: "Two", body: "b" } };
+	await withWorld({ repos, issues }, async (world) => {
+		await world.boot().run({ number: 1 });
+		assert.equal(world.testCalls[0].command, "npm test");
+		assert.equal(world.ledger(1).find((e) => e.step === "green").testCommand, "npm test");
+
+		await world.boot().run({ number: 2 });
+		// The repository of issue 2 says "make check", but the journal already knows the command.
+		assert.equal(world.testCalls[1].command, "npm test");
+		assert.equal(world.ledger(2).find((e) => e.step === "green").testCommand, undefined);
+	});
+});
+
+test("start-up rebuilds the journal from every open issue, and doing it twice changes nothing", async () => {
+	const issues = { 1: { title: "One", body: "a" }, 2: { title: "Two", body: "b" } };
+	await withWorld({ issues }, async (world) => {
+		world.github.addComment(1, `x\n\n${marker("attempt-failed", { attempt: 1, lesson: "lesson one" })}`, BOT);
+		world.github.addComment(2, `x\n\n${marker("attempt-failed", { attempt: 1, lesson: "lesson two", testCommand: "make check" })}`, BOT);
+		// Someone else's marker is not trusted.
+		world.github.addComment(2, `x\n\n${marker("attempt-failed", { attempt: 1, lesson: "forged" })}`, "intruder");
+		const runner = world.boot();
+		await runner.recover();
+		await runner.recover();
+		const entries = await world.journal().entries();
+		assert.deepEqual(entries.map((e) => e.lesson).sort(), ["lesson one", "lesson two"]);
+		assert.equal(await world.journal().testCommand(), "make check");
+	});
+});
+
+test("the hooks default to doing nothing, and onIssueComment is handed the event", async () => {
+	await withWorld({}, async (world) => {
+		const bare = world.boot({ hooks: undefined });
+		assert.equal(await bare.onIssueComment({ action: "created" }), undefined);
+		assert.equal((await bare.run({ number: 1 })).status, "pull-request");
+
+		const seen = [];
+		const wired = world.boot({ hooks: { onIssueComment: async (event) => void seen.push(event) } });
+		const event = { action: "created", comment: { id: 5 } };
+		await wired.onIssueComment(event);
+		assert.deepEqual(seen, [event]);
+	});
+});
+
+test("a reader of the same model family as the coder is refused", () => {
+	const same = { ...config, reader: { model: "m", family: "Alpha" } };
+	assert.throws(
+		() => createRunner({ config: same, gateway: {}, spriteEnv: {}, coder: {}, reader: {}, journal: {}, log: quiet, dataDir: "x" }),
+		/different model family/,
+	);
+});
+
+test("serve refuses a config whose reader and coder are the same family, before it listens", async () => {
+	const dir = mkdtempSync(path.join(tmpdir(), "ns-serve-"));
+	try {
+		const configPath = path.join(dir, "config.json");
+		const secretPath = path.join(dir, "secret");
+		writeFileSync(configPath, JSON.stringify({ ...config, reader: { model: "m", family: "alpha" } }));
+		writeFileSync(secretPath, "whsec-test-not-real");
+		const env = { NIGHT_SHIFT_CONFIG: configPath, NIGHT_SHIFT_WEBHOOK_SECRET_FILE: secretPath, PORT: "0" };
+		await assert.rejects(() => main(["serve"], { env, stdout: { write() {} } }), /different model family/);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("the plan follows the ledger", () => {
+	const limits = { maxAttempts: 2 };
+	const e = (step, data = {}) => ({ step, commentId: Math.random(), ...data });
+	assert.equal(planFromLedger([e("claimed")], limits).kind, "fresh");
+	assert.equal(planFromLedger([e("claimed"), e("gave-up")], limits).kind, "final");
+	assert.equal(planFromLedger([e("claimed"), e("checkpoint", { attempt: 1, id: "v0" })], limits).kind, "unfinished");
+	const failed = [e("claimed"), e("checkpoint", { attempt: 1, id: "v0" }), e("attempt-failed", { attempt: 1 })];
+	assert.equal(planFromLedger(failed, limits).attempt, 2);
+	const twice = [...failed, e("checkpoint", { attempt: 2, id: "v1" }), e("attempt-failed", { attempt: 2 })];
+	assert.equal(planFromLedger(twice, limits).kind, "give-up");
+	// A failed fix round does not use up an attempt.
+	const fix = [e("checkpoint", { attempt: 1, id: "v0" }), e("green", { attempt: 1, checkpoint: "v1" }), e("attempt-failed", { phase: "fix" })];
+	const plan = planFromLedger(fix, limits);
+	assert.equal(plan.kind, "unfinished");
+	assert.equal(plan.failedAttempts, 0);
+	assert.equal(planFromLedger([...fix, e("pull-request", { number: 3 })], limits).kind, "pull-request");
+});
