@@ -72,6 +72,21 @@ function ownedFromLedger(entries) {
 	});
 }
 
+/**
+ * Why a run gave up, told from the attempts the ledger holds. Pure.
+ * A lesson tells the two common kinds apart: no change at all, and tests that did not pass.
+ */
+export function giveUpReason(entries, failedAttempts) {
+	const lessons = entries.filter((e) => e.step === "attempt-failed" && e.phase !== "fix").map((e) => String(e.lesson ?? ""));
+	const noChange = (lesson) => /^Attempt \d+: the coding agent changed no file\b/.test(lesson);
+	const redTests = (lesson) => /^Attempt \d+: `.*` (failed with exit code|timed out|could not run)\b/.test(lesson);
+	const n = failedAttempts;
+	const attempts = `${n} attempt${n === 1 ? "" : "s"}`;
+	if (lessons.length > 0 && lessons.every(noChange)) return `the coding agent changed no file in ${attempts}.`;
+	if (lessons.length > 0 && lessons.every(redTests)) return `${attempts} ended with red tests.`;
+	return `${attempts} failed.`;
+}
+
 /** What a run needs from the ledger to decide where to go on. Pure. */
 export function planFromLedger(entries, { maxAttempts }) {
 	if (isFinal(entries)) return { kind: "final" };
@@ -655,7 +670,7 @@ export function createRunner({
 
 		// ---- the routes ----
 
-		if (plan.kind === "give-up") return closeWithGaveUp(`${plan.failedAttempts} attempts ended with red tests.`);
+		if (plan.kind === "give-up") return closeWithGaveUp(giveUpReason(entries, plan.failedAttempts));
 
 		if (plan.kind === "unfinished") {
 			const { current } = plan;
@@ -705,7 +720,10 @@ export function createRunner({
 		if (!first.ok) return failAttempt({ attempt, checkpoint: startId, lesson: coderLesson(attempt, first) });
 		const files = await workspace.changedFiles();
 		if (files.length === 0) {
-			return failAttempt({ attempt, checkpoint: startId, lesson: `Attempt ${attempt}: the coding agent changed no file.` });
+			// The coder's own words say why it changed nothing, and the next attempt can use them. They are untrusted
+			// text: redacted before the cut, and they reach the next attempt only through the lessons digest.
+			const said = headBytes(oneLine(safe(first.summary)), 300);
+			return failAttempt({ attempt, checkpoint: startId, lesson: `Attempt ${attempt}: the coding agent changed no file.${said ? ` It said: ${said}` : ""}` });
 		}
 
 		const tested = await testChange(workspace, chosen.command, files);

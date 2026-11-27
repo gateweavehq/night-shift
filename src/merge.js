@@ -220,7 +220,7 @@ export function createMerger({ github, pulls, config, log, journal, retry, redac
 		}
 		// A reason typed in a /close comment is already public, so the lesson may carry it.
 		const why = clip(reason, 200);
-		const lesson = `The owner declined the pull request for issue #${issue}${why ? `: ${why}` : " and gave no reason"}.`;
+		const lesson = `The owner declined the pull request for issue #${issue}${why ? `: ${why}` : " and gave no reason"}${/[.!?]$/.test(why) ? "" : "."}`;
 		const entry = { pr: ask.pr, sha: ask.sha, via: VIA, lesson };
 		const created = await postLedger(issue, "declined", entry, `Closed on the owner's no (${VIA}). Lesson recorded: ${lesson}`);
 		if (journal && created?.id !== undefined) {

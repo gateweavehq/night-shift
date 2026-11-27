@@ -14,7 +14,7 @@ import { createReader, MAX_DIFF_BYTES } from "../src/reader.js";
 import { marker, readLedger } from "../src/ledger.js";
 import { createLog, createRedactor, overlapFor } from "../src/log.js";
 import { runTests as realRunTests, OUTPUT_TAIL_BYTES } from "../src/tests-runner.js";
-import { blockingCount, createRunner, planFromLedger } from "../src/runner.js";
+import { blockingCount, createRunner, giveUpReason, planFromLedger } from "../src/runner.js";
 import { createFakeGithub } from "./fakes/fake-github.js";
 import { createFakeSpriteEnv, createFakeSpriteStore, ProcessRestarted } from "./fakes/fake-sprite-env.js";
 import { createFakeWorkspaceFactory } from "./fakes/fake-workspace.js";
@@ -1314,4 +1314,61 @@ test("a 503 after GitHub saved the green comment is retried with the default del
 		assert.equal(world.ledger(1).filter((e) => e.step === "green").length, 1);
 		assert.equal(lines.filter((l) => l.message === "ledger: green").length, 1);
 	});
+});
+
+test("a no-change attempt carries the coder's own words, redacted, on one line and cut to 300 characters", async () => {
+	await withWorld({}, async (world) => {
+		const said = `The issue contradicts the tests.\n\tIt asks for token sk-test-not-a-key-12345 cuts. ${"long ".repeat(100)}END`;
+		world.script.coder.push(async () => ({ ok: true, summary: said }));
+		await assert.rejects(() => world.boot().run({ number: 1 }), ProcessRestarted);
+		const lesson = world.ledger(1).at(-1).lesson;
+		assert.match(lesson, /^Attempt 1: the coding agent changed no file\. It said: The issue contradicts the tests\. It asks for token /);
+		assert.doesNotMatch(lesson, /\n|\t/);
+		assert.doesNotMatch(lesson, /sk-test-not-a-key/);
+		assert.doesNotMatch(lesson, /END/);
+		const spoken = lesson.slice(lesson.indexOf("It said: ") + "It said: ".length);
+		assert.ok(spoken.length > 0 && spoken.length <= 300);
+		assert.doesNotMatch(world.github.commentsOn(1).at(-1).body, /sk-test-not-a-key/);
+	});
+});
+
+test("a no-change attempt without a summary keeps the plain lesson", async () => {
+	await withWorld({}, async (world) => {
+		world.script.coder.push(async () => ({ ok: true, summary: "  \n " }));
+		await assert.rejects(() => world.boot().run({ number: 1 }), ProcessRestarted);
+		assert.equal(world.ledger(1).at(-1).lesson, "Attempt 1: the coding agent changed no file.");
+	});
+});
+
+test("the give-up reason is told from the failed attempts: no change, red tests, or a mix", async () => {
+	const gaveUpWith = async (steps) => {
+		let reason;
+		await withWorld({}, async (world) => {
+			for (const step of steps) {
+				if (step === "none") world.script.coder.push(async () => ({ ok: true, summary: "nothing to do" }));
+				else world.script.tests.push(red("failure"));
+			}
+			for (let i = 0; i < steps.length; i++) await assert.rejects(() => world.boot().run({ number: 1 }), ProcessRestarted);
+			assert.equal((await world.boot().run({ number: 1 })).status, "gave-up");
+			reason = world.ledger(1).at(-1).reason;
+			assert.match(world.github.commentsOn(1).at(-1).body, new RegExp(`^Night Shift gave up: ${reason.replace(/[.]/g, "\.")}`));
+			assert.match(world.github.commentsOn(1).at(-1).body, /What it learned:/);
+		});
+		return reason;
+	};
+	assert.equal(await gaveUpWith(["none", "none"]), "the coding agent changed no file in 2 attempts.");
+	assert.equal(await gaveUpWith(["red", "red"]), "2 attempts ended with red tests.");
+	assert.equal(await gaveUpWith(["red", "none"]), "2 attempts failed.");
+	assert.equal(await gaveUpWith(["none", "red"]), "2 attempts failed.");
+});
+
+test("giveUpReason counts only attempts, not failed fix rounds, and calls an unknown lesson a failure", () => {
+	const fail = (lesson, extra = {}) => ({ step: "attempt-failed", lesson, ...extra });
+	assert.equal(
+		giveUpReason([fail("Attempt 1: the coding agent changed no file. It said: x."), fail("Attempt 2: the fix", { phase: "fix" }), fail("Attempt 2: the coding agent changed no file.")], 2),
+		"the coding agent changed no file in 2 attempts.",
+	);
+	assert.equal(giveUpReason([fail("Attempt 1: `npm test` failed with exit code 1."), fail("Attempt 2: `npm test` timed out.")], 2), "2 attempts ended with red tests.");
+	assert.equal(giveUpReason([fail("Attempt 1: the coding agent ran out of time."), fail("Attempt 2: `npm test` timed out.")], 2), "2 attempts failed.");
+	assert.equal(giveUpReason([], 2), "2 attempts failed.");
 });
