@@ -47,8 +47,11 @@ function code(value) {
 	return `\`${text === "" ? "(empty)" : text}\``;
 }
 
-/** 12000 -> "12 s", 65000 -> "1 min 5 s". */
+/** 12000 -> "12 s", 345 -> "0.3 s", 65000 -> "1 min 5 s". The one place a duration becomes text. */
 export function formatDuration(ms) {
+	// Under a second one decimal shows the time was not zero. One that rounds up to a whole second reads as one.
+	const tenths = Math.round(Math.max(0, ms) / 100);
+	if (tenths > 0 && tenths < 10) return `0.${tenths} s`;
 	const seconds = Math.max(0, Math.round(ms / 1000));
 	if (seconds < 60) return `${seconds} s`;
 	const minutes = Math.floor(seconds / 60);

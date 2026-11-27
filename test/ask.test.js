@@ -178,3 +178,16 @@ test("the hook arguments are checked", async () => {
 	assert.throws(() => build().afterPullRequest({ issue: 5 }), /pullRequest/);
 	assert.throws(() => createAskAndMerge({ gateway: {}, config: { repo: "a/b" }, log: {} }), /ownerLogin/);
 });
+
+test("the ask logs the asked step once, with the issue and the pull request", async () => {
+	const lines = [];
+	const log = { info: (message, fields) => lines.push({ message, ...fields }), warn() {}, error() {} };
+	const { build } = world();
+	await build({ log }).afterPullRequest({ issue: 5, pullRequest: 7, headSha: SHA, run, reader });
+	assert.deepEqual(lines.filter((l) => l.message.startsWith("ledger: ")), [{ message: "ledger: asked", issue: 5, step: "asked", pullRequest: 7 }]);
+});
+
+test("a test run under a second reads as tenths in the ask", () => {
+	const text = renderAsk({ issue: 5, pullRequest: 7, url: "u", stats: null, run: { ...run, durationMs: 345 }, entries: [], reader });
+	assert.match(`${text.subject}\n${text.body}`, /green in 0\.3 s/);
+});

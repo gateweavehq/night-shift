@@ -519,3 +519,15 @@ test("a marker line that is indented is a code example, not a note", async () =>
 	gateway.comment(7, "owner", `An example of a note:\n\n    <!-- night-shift:note ${JSON.stringify({ answers: command.id })} -->`);
 	assert.deepEqual(await build().scan(), [{ pullRequest: 7, result: "merged" }]);
 });
+
+test("the owner's yes and no each leave one log line with the issue, the step and the pull request", async () => {
+	for (const [command, step] of [["/merge", "merged"], ["/close too thin", "declined"]]) {
+		const lines = [];
+		const { build } = await asked();
+		const log = { info: (message, fields) => lines.push({ message, ...fields }), warn() {}, error() {} };
+		await build({ log }).onIssueComment(commentEvent(command));
+		const ledgerLog = lines.filter((l) => l.message.startsWith("ledger: "));
+		assert.deepEqual(ledgerLog, [{ message: `ledger: ${step}`, issue: 5, step, pullRequest: 7 }]);
+		assert.equal(JSON.stringify(ledgerLog).includes("too thin"), false);
+	}
+});

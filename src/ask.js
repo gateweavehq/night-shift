@@ -2,8 +2,9 @@
 // the pull request. The answer comes back as a /merge or /close comment, and src/merge.js carries it out.
 
 import { createGithub, withRetry } from "./github.js";
-import { isFinal, marker, readLedger } from "./ledger.js";
+import { isFinal, postStep, readLedger } from "./ledger.js";
 import { redactKeyShapes } from "./log.js";
+import { formatDuration } from "./pr-body.js";
 import { createAskStore, createMerger, createPulls, parseCommentCommand } from "./merge.js";
 
 const MAX_FINDINGS_SHOWN = 10;
@@ -20,11 +21,6 @@ function clip(text, max = 300) {
 	return flat.length > max ? `${flat.slice(0, max - 3)}...` : flat;
 }
 
-function duration(ms) {
-	const seconds = Math.max(0, Math.round(ms / 1000));
-	return seconds < 60 ? `${seconds} s` : `${Math.floor(seconds / 60)} min ${seconds % 60} s`;
-}
-
 function plural(count, word) {
 	return `${count} ${word}${count === 1 ? "" : "s"}`;
 }
@@ -34,7 +30,7 @@ function ranLine(run, entries) {
 	const source = run ?? entries.findLast((entry) => entry.step === "green") ?? null;
 	if (!source) return "Ran: the repository's tests. The pull request description has the result.";
 	const command = clip(source.command, 100);
-	const took = Number.isFinite(source.durationMs) ? ` in ${duration(source.durationMs)}` : "";
+	const took = Number.isFinite(source.durationMs) ? ` in ${formatDuration(source.durationMs)}` : "";
 	const attempt = source.attempts ?? source.attempt ?? failed + 1;
 	const rolledBack = failed > 0 ? `; ${plural(failed, "earlier attempt")} failed and ${failed === 1 ? "was" : "were"} rolled back` : "";
 	return `Ran: ${command ? `\`${command}\`` : "the repository's tests"}, ${source.passed === false ? "red" : "green"}${took} (attempt ${attempt}${rolledBack}).`;
@@ -192,9 +188,12 @@ export function createAskAndMerge({ gateway, config, log, journal, github, pulls
 			await withRetry(() => github.createComment(prNumber, comment), { log, what: `ask on pull request ${prNumber}`, ...retry });
 		}
 		const record = { pr: prNumber, issue: issueNumber, sha: askedSha };
-		const note = `Asked the owner on pull request #${prNumber} whether to merge it. Waiting for the answer.\n\n${marker("asked", record)}`;
-		await withRetry(() => github.createComment(issueNumber, note), { log, what: `record the ask for issue ${issueNumber}`, ...retry });
-		log?.info("asked the owner", { issue: issueNumber, pullRequest: prNumber });
+		const note = `Asked the owner on pull request #${prNumber} whether to merge it. Waiting for the answer.`;
+		await withRetry(() => postStep({ github, log, number: issueNumber, step: "asked", data: record, text: note }), {
+			log,
+			what: `record the ask for issue ${issueNumber}`,
+			...retry,
+		});
 		return { asked: true };
 	}
 

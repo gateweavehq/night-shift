@@ -176,3 +176,16 @@ test("a language file name such as sk-SK.json is not taken for a key", () => {
 	assert.ok(body.includes("`locales/sk-Latn-SK.json`"));
 	assert.equal(body.includes("[redacted]"), false);
 });
+
+test("a duration under a second shows one decimal, and the others stay as they were", () => {
+	assert.equal(formatDuration(345), "0.3 s");
+	assert.equal(formatDuration(0), "0 s");
+	assert.equal(formatDuration(61_000), "1 min 1 s");
+	assert.equal(formatDuration(999), "1 s");
+	assert.equal(formatDuration(1_400), "1 s");
+});
+
+test("the pull request body shows a 345 ms run as 0.3 s", () => {
+	const body = renderPullRequestBody({ summary: "s", files, run: { ...run, durationMs: 345 }, reader });
+	assert.match(body, /- Duration: 0\.3 s/);
+});

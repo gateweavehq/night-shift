@@ -17,7 +17,7 @@ import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { commitAndOpenPullRequest as defaultCommit } from "./commit.js";
 import { createGithub, withRetry } from "./github.js";
-import { isFinal, marker, readLedger } from "./ledger.js";
+import { isFinal, marker, postStep, readLedger } from "./ledger.js";
 import { redactKeyShapes } from "./log.js";
 import { renderPullRequestBody } from "./pr-body.js";
 import { assertFamilies } from "./reader.js";
@@ -321,13 +321,13 @@ export function createRunner({
 		const body = `${text}\n\n${marker(step, data)}`;
 		return withRetry(
 			async (attempt) => {
-				if (attempt > 1) {
-					const found = (await github.listComments(number)).find(
-						(c) => String(c?.user?.login ?? "").toLowerCase() === login.toLowerCase() && c.body === body,
-					);
-					if (found) return found;
-				}
-				return github.createComment(number, body);
+				const existing =
+					attempt > 1
+						? (await github.listComments(number)).find(
+								(c) => String(c?.user?.login ?? "").toLowerCase() === login.toLowerCase() && c.body === body,
+							)
+						: undefined;
+				return postStep({ github, log, number, step, data, text, existing });
 			},
 			{ what: `post ${step}`, log, ...retry },
 		);
