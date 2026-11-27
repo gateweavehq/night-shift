@@ -17,10 +17,12 @@ const short = (sha) => String(sha).slice(0, 7);
 // Every line terminator counts, U+2028 and U+2029 too: whitespace matching treats them as whitespace, so splitting
 // only on \n would read "/merge now" and "/merge<U+2028>now" differently.
 const LINE_BREAK = /\r\n|[\n\r\u2028\u2029]/;
+export function splitLines(text) {
+	return String(text ?? "").split(LINE_BREAK);
+}
 function firstLine(text) {
 	return (
-		String(text ?? "")
-			.split(LINE_BREAK)
+		splitLines(text)
 			.map((line) => line.trim())
 			.find((line) => line !== "") ?? ""
 	);
@@ -28,7 +30,7 @@ function firstLine(text) {
 
 // What follows the first line, or the rest of it after the keyword, as the owner's reason.
 function reasonOf(text, restOfFirstLine) {
-	const lines = String(text ?? "").split(LINE_BREAK);
+	const lines = splitLines(text);
 	const at = lines.findIndex((line) => line.trim() !== "");
 	const tail = lines.slice(at + 1).filter((line) => !line.trimStart().startsWith(">"));
 	return [restOfFirstLine, ...tail].join(" ").replace(/\s+/g, " ").trim();

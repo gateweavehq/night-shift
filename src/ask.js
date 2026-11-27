@@ -5,7 +5,7 @@ import { createGithub, withRetry } from "./github.js";
 import { isFinal, postStep, readLedger } from "./ledger.js";
 import { redactKeyShapes } from "./log.js";
 import { formatDuration } from "./pr-body.js";
-import { createAskStore, createMerger, createPulls, parseCommentCommand } from "./merge.js";
+import { createAskStore, createMerger, createPulls, parseCommentCommand, splitLines } from "./merge.js";
 
 const MAX_FINDINGS_SHOWN = 10;
 
@@ -91,8 +91,7 @@ function askLine(pullRequest, headSha) {
 // ignored: an indented line is a code example, not a marker, and a marker quoted higher up in a comment is not one.
 function markerLine(body) {
 	return (
-		String(body ?? "")
-			.split(/\r?\n/)
+		splitLines(body)
 			.map((line) => line.trimEnd())
 			.filter((line) => line !== "")
 			.at(-1) ?? ""

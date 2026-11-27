@@ -118,6 +118,17 @@ test("recovery records the head that was asked about, and a later /merge asks ag
 	assert.deepEqual(readLedger(gateway.commentsOn(5), { login: "owner" }).map((e) => e.step), ["asked"]);
 });
 
+
+test("an ask marker is found across every line terminator", async () => {
+	for (const terminator of ["\r\n", "\n", "\r", "\u2028", "\u2029"]) {
+		const { gateway, build } = world();
+		const marker = `<!-- night-shift:ask {"pr":7,"sha":"${SHA}"} -->`;
+		gateway.comment(7, "owner", `already asked${terminator}${marker}${terminator}   `);
+		assert.equal((await build().afterPullRequest({ issue: 5, pullRequest: 7, headSha: SHA })).asked, true, JSON.stringify(terminator));
+		assert.equal(gateway.commentsOn(7).length, 1, JSON.stringify(terminator));
+	}
+});
+
 test("a comment that looks like an ask but is from another login does not stand in for the ask", async () => {
 	const { gateway, build } = world();
 	gateway.comment(7, "someone-else", `fake\n\n<!-- night-shift:ask {"pr":7,"sha":"${SHA}"} -->`);
