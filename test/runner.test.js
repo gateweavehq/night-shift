@@ -1643,7 +1643,7 @@ const fieldsOf = (line) => Object.fromEntries(Object.entries(line).filter(([key]
 const named = (lines, message) => lines.filter((l) => l.message === message);
 
 // Throws when the lines are not right: once per coder run, exactly the named fields, in order.
-// `rounds` lists each coder run as { attempt, phase?, ok, files, end } where `end` is the event that must follow it.
+// `rounds` lists each coder run as { attempt, phase?, ok, files (null: the count failed), end } where `end` is the event that must follow it.
 function checkCoderLines({ lines, events }, rounds) {
 	const started = named(lines, "coding agent started");
 	const finished = named(lines, "coding agent finished");
@@ -1653,7 +1653,7 @@ function checkCoderLines({ lines, events }, rounds) {
 		const where = { issue: 1, attempt: round.attempt, ...(round.phase ? { phase: round.phase } : {}) };
 		assert.deepEqual(fieldsOf(started[i]), { ...where, kind: "edit-loop" });
 		const { durationMs, ...rest } = fieldsOf(finished[i]);
-		assert.deepEqual(rest, { ...where, files: round.files, ok: round.ok });
+		assert.deepEqual(rest, { ...where, files: round.files, ...(round.files === null ? { countFailed: true } : {}), ok: round.ok });
 		assert.ok(Number.isInteger(durationMs) && durationMs >= 0);
 	});
 	// Order: started, then the coder, then finished, then the ledger line that follows.
@@ -1782,6 +1782,121 @@ test("a log that throws never fails the run", async () => {
 		};
 		const result = await world.boot({ log }).run({ number: 1 });
 		assert.equal(result.status, "pull-request");
+	});
+});
+
+// A runner whose working copy is wrapped: `patch(workspace)` may change its methods. The wrapped copy is the one the
+// runner builds, so everything the runner reads goes through it.
+const withPatchedWorkspace = (world, patch) => ({
+	createWorkspace: async (options) => {
+		world.events.push("build");
+		return patch(await world.workspaces(options));
+	},
+});
+
+test("a setup failure before the coder runs writes neither lifecycle line", async () => {
+	await withWorld({}, async (world) => {
+		const seen = watchLog(world);
+		const journal = { ...world.journal(), lessons: async () => { throw new Error("the lessons are unreadable"); } };
+		await assert.rejects(() => world.boot({ log: seen.log, journal }).run({ number: 1 }), ProcessRestarted);
+		assert.equal(world.coderCalls.length, 0, "the coder never ran");
+		assert.equal(named(seen.lines, "coding agent started").length, 0);
+		assert.equal(named(seen.lines, "coding agent finished").length, 0);
+	});
+});
+
+test("a failure when the sandbox is entered writes neither lifecycle line either", async () => {
+	await withWorld({}, async (world) => {
+		const seen = watchLog(world);
+		const sandbox = {
+			enter: async () => { throw new Error("no sandbox"); },
+			leave: async () => {},
+			spawnFor: () => undefined,
+			killTree: () => {},
+		};
+		await assert.rejects(() => world.boot({ log: seen.log, sandbox }).run({ number: 1 }), ProcessRestarted);
+		assert.equal(world.coderCalls.length, 0);
+		assert.equal(named(seen.lines, "coding agent started").length, 0);
+		assert.equal(named(seen.lines, "coding agent finished").length, 0);
+	});
+});
+
+test("durationMs is the coder call alone: a slow scan of the changed files is not in it", async () => {
+	await withWorld({}, async (world) => {
+		const seen = watchLog(world);
+		const slow = withPatchedWorkspace(world, (ws) => ({
+			...ws,
+			changedFiles: async () => {
+				await sleep(400);
+				return ws.changedFiles();
+			},
+		}));
+		world.script.coder.push(async (task) => {
+			await sleep(30);
+			return writes("export const value = 2;\n")(task);
+		});
+		await world.boot({ log: seen.log, ...slow }).run({ number: 1 });
+		const [finished] = named(seen.lines, "coding agent finished");
+		assert.ok(finished.durationMs >= 25, `the coder's own time is in it: ${finished.durationMs}`);
+		assert.ok(finished.durationMs < 300, `the scan is not in it: ${finished.durationMs}`);
+	});
+});
+
+test("the change is read once between the coder and the tests, as before the log lines existed", async () => {
+	await withWorld({}, async (world) => {
+		const seen = watchLog(world);
+		let reads = 0;
+		const counting = withPatchedWorkspace(world, (ws) => ({
+			...ws,
+			changedFiles: async () => {
+				reads++;
+				world.events.push("scan");
+				return ws.changedFiles();
+			},
+		}));
+		await world.boot({ log: seen.log, ...counting }).run({ number: 1 });
+		const from = world.events.indexOf("coder");
+		const to = world.events.indexOf("tests");
+		assert.equal(world.events.slice(from, to).filter((e) => e === "scan").length, 1, "one read of the change before the tests");
+		assert.equal(reads, 2, "that read, and the one after the tests that looks for touched files");
+	});
+});
+
+test("a change the full read refuses is still counted, and the run meets the same error as before", async () => {
+	await withWorld({}, async (world) => {
+		const seen = watchLog(world);
+		const refusing = withPatchedWorkspace(world, (ws) => ({
+			...ws,
+			changedFiles: async () => {
+				throw new Error("nested has mode 160000");
+			},
+			changedPathCount: async () => 1,
+		}));
+		await assert.rejects(() => world.boot({ log: seen.log, ...refusing }).run({ number: 1 }), /nested has mode 160000/);
+		const [finished] = named(seen.lines, "coding agent finished");
+		assert.equal(finished.files, 1);
+		assert.equal(finished.countFailed, undefined);
+		assert.equal(finished.ok, true);
+	});
+});
+
+test("a count that cannot be made is null with countFailed, never 0", async () => {
+	await withWorld({}, async (world) => {
+		const seen = watchLog(world);
+		const broken = withPatchedWorkspace(world, (ws) => ({
+			...ws,
+			changedFiles: async () => {
+				throw new Error("git is gone");
+			},
+			changedPathCount: async () => {
+				throw new Error("git is gone");
+			},
+		}));
+		await assert.rejects(() => world.boot({ log: seen.log, ...broken }).run({ number: 1 }), /git is gone/);
+		const [finished] = named(seen.lines, "coding agent finished");
+		assert.equal(finished.files, null);
+		assert.equal(finished.countFailed, true);
+		assert.equal(finished.ok, true);
 	});
 });
 

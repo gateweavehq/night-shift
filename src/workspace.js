@@ -84,7 +84,7 @@ async function mapLimit(items, limit, fn) {
 }
 
 /**
- * The handle on a working copy that already exists: `{ dir, baseSha, commitSha, changedFiles, diff, diffOf }`.
+ * The handle on a working copy that already exists: `{ dir, baseSha, commitSha, changedFiles, changedPathCount, diff, diffOf }`.
  * `createWorkspace` returns one. A later process opens the same directory again with the two SHAs it
  * saved: `baseSha` is the local baseline commit, `commitSha` the GitHub commit the copy was built from.
  *
@@ -138,6 +138,14 @@ export function openWorkspace({ dir, baseSha, commitSha, redact = redactKeyShape
 		return files;
 	}
 
+	// How many paths differ from the baseline. Only the names are read: no blob is fetched and no mode is checked, so
+	// a change `changedFiles` refuses (a nested repository, say) is still counted.
+	async function changedPathCount() {
+		await stage();
+		const raw = (await git(["diff", "--cached", "--name-only", "-z", "--no-renames", "--no-ext-diff", baseSha])).toString("utf8");
+		return raw.split("\0").filter(Boolean).length;
+	}
+
 	async function diff() {
 		await stage();
 		return (await git(["diff", "--cached", "--no-renames", "--no-ext-diff", "--no-color", baseSha])).toString("utf8");
@@ -168,7 +176,7 @@ export function openWorkspace({ dir, baseSha, commitSha, redact = redactKeyShape
 		}
 	}
 
-	return { dir: root, baseSha, commitSha, changedFiles, diff, diffOf };
+	return { dir: root, baseSha, commitSha, changedFiles, changedPathCount, diff, diffOf };
 }
 
 /**
