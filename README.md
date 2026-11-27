@@ -66,7 +66,8 @@ the Sprite stays awake; it ends the task before a restore.
 - **GitHub, OAuth.** The connector acts as your own GitHub account.
 - **Label-scoped access policy.** Each connector serves only Sprites with the label `night-shift`.
 - **Endpoint allow and block lists.** The GitHub connector allows only the issues, pull requests and Git
-  data of one repository, and blocks writes to `main`. From our Sprite, the repository root, its hooks,
+  data of one repository, and blocks direct writes to `main`'s ref, so `main` moves only when a pull
+  request is merged on your `/merge`. From our Sprite, the repository root, its hooks,
   environments, Actions secrets, invitations and `contents`, `/user` and another repository all answered
   `403`, and so did a PATCH to `git/refs/heads/main`.
 
@@ -121,7 +122,8 @@ else is reachable:
 }
 ```
 
-The block keeps the agent from moving or deleting `main`; use your repository's default branch name.
+The block keeps the agent from moving or deleting `main` directly; `main` still moves when a pull
+request is merged on your `/merge`. Use your repository's default branch name.
 Send it with `PUT /v1/oauth/connections/<connection_id>`, for example with `sprite api`. Block rules
 are checked before allow rules. For the model connector, the policy is the label and a block on key
 management:
@@ -211,16 +213,18 @@ This version has no command that asks again, so merge such a pull request yourse
 
 Which answer counts:
 
-- It comes from your login, and its first non-empty line is `/merge` or `/close`, in any letter case.
-  Night Shift's own comments come from the same login, but none of them starts with a command, and each
-  ends with a hidden marker line.
+- It comes from your login, and its first non-empty line starts with `/merge` or `/close`, in any letter
+  case. Text after `/close` is your reason; text after `/merge` is ignored, so write `/merge` only when
+  you mean now. Night Shift's own comments come from the same login, but none of them starts with a
+  command, and each ends with a hidden marker line.
 - It is newer than the ask, and newer than every command Night Shift has already answered. When a
   command cannot be carried out (the head moved, GitHub refused the merge), Night Shift says so in a
   note that names that command, so it is never used again. If there are several new commands, the
   newest one counts.
 - It survives a restart. The same check runs after a comment webhook that passed the first filters, at
   start-up, and right after the ask is recorded. The start-up scan looks at every asked pull request
-  whose issue is still open and still carries the label. So an answer posted while the service was
+  that has no final entry yet (merged, declined or gave up) and whose issue is still open and still
+  carries the label. So an answer posted while the service was
   down, or before the ask was recorded, is still found.
 - After a restore, the service takes no new work and writes nothing until it restarts. A webhook that
   arrives then gets `503` and is not recorded as handled. The start-up check finds the answer anyway.
