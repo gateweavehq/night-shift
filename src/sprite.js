@@ -105,7 +105,7 @@ export function createSpriteEnv({ run = defaultRun, socket = defaultSocket, comm
 			.map((row) => ({
 				id: row.id,
 				comment: typeof row.comment === "string" ? row.comment : "",
-				createdAt: typeof row.create_time === "string" ? row.create_time : "",
+				createdAt: String(row.create_time ?? ""),
 			}))
 			.sort((a, b) => compareIds(a.id, b.id));
 	}

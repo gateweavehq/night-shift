@@ -98,6 +98,12 @@ test("a comment that is not a string never matches, even an array holding the ta
 	);
 });
 
+test("a numeric create_time is kept as text", async () => {
+	const rows = () => [{ id: "v1", comment: "saved", create_time: 1700000000 }];
+	const [listed] = await checkpointEnv({ rows }).env.listCheckpoints();
+	assert.equal(listed.createdAt, "1700000000");
+});
+
 test("near matches are never chosen, not even a newer one", async () => {
 	const { env } = checkpointEnv({
 		rows: (tagged) => [
