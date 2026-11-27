@@ -299,6 +299,27 @@ test("the delivery store forgets an id only after the retention time, and surviv
 	}
 });
 
+test("an id recorded after a torn journal was repaired survives another restart", () => {
+	const dir = mkdtempSync(join(tmpdir(), "night-shift-"));
+	try {
+		const path = join(dir, "deliveries.jsonl");
+		const clock = () => 1_000_000;
+		const first = createDeliveryStore({ path, now: clock });
+		first.add("before");
+		appendFileSync(path, '{"id":"torn'); // a crash in the middle of a write, no newline
+		const second = createDeliveryStore({ path, now: clock });
+		assert.equal(second.has("before"), true);
+		assert.equal(second.has("torn"), false);
+		second.add("after"); // the first record written after recovery
+		const third = createDeliveryStore({ path, now: clock });
+		assert.equal(third.has("before"), true);
+		assert.equal(third.has("after"), true);
+		assert.equal(readFileSync(path, "utf8").endsWith("\n"), true);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
 test("a delivery handled before a restart is ignored after it", async () => {
 	const dir = mkdtempSync(join(tmpdir(), "night-shift-"));
 	const deliveriesPath = join(dir, "deliveries.jsonl");

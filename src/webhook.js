@@ -28,7 +28,11 @@ export function createDeliveryStore({ path, now = () => Date.now(), retentionMs 
 
 	if (path) {
 		try {
-			for (const line of readFileSync(path, "utf8").split("\n")) {
+			const text = readFileSync(path, "utf8");
+			// A crash in the middle of an append leaves a last line with no newline. Appending to it
+			// would glue the next id onto the fragment and lose both, so the file is rewritten whole.
+			const torn = text.length > 0 && !text.endsWith("\n");
+			for (const line of text.split("\n")) {
 				try {
 					const { id, time } = JSON.parse(line);
 					if (typeof id === "string" && Number.isFinite(time)) seen.set(id, time);
@@ -36,7 +40,7 @@ export function createDeliveryStore({ path, now = () => Date.now(), retentionMs 
 					// A torn or blank line, for example from a crash in the middle of a write.
 				}
 			}
-			if (prune()) {
+			if (prune() || torn) {
 				const lines = [...seen].map(([id, time]) => JSON.stringify({ id, time }));
 				writeFileSync(`${path}.tmp`, lines.length ? `${lines.join("\n")}\n` : "");
 				renameSync(`${path}.tmp`, path);
