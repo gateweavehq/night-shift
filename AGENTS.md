@@ -58,7 +58,7 @@ const { status, data, headers } = await gateway.call(provider, method, path, bod
 - `gateway.baseUrl(provider)` gives a connector's base URL from the same list `call` reads. Claude Code's
   base is, in this order, `config.coder.baseUrl`, `NIGHT_SHIFT_MODEL_BASE_URL`, then the `openrouter` base
   (`modelBaseUrl` in src/gateway.js). Nothing else fetches the list. Overlapping lookups share one request, and a
-  connector the list lacks is not looked for again for 30 seconds.
+  connector the list lacks is not looked for again until 30 seconds after the request that found it missing.
 - `redactingGateway(gateway, redact)` is the one choke point for what is posted to GitHub. `serve` wraps the real
   gateway in it, so every module's writes pass through it. For every POST, PATCH, PUT and DELETE to `github`, each
   string of the JSON body goes through the redactor from `createRedactor` (the webhook secret and key shapes): comments,
@@ -141,15 +141,16 @@ redacts the given secrets and anything shaped like a key (`sk-`, `ghp_`, `gho_`,
   confirm it through the connector, which acts as the owner:
   - Before an issue is claimed, it is read again (`GET /repos/{repo}/issues/{n}`). It must be open, carry the label now
     and not be a pull request.
-  - Before a `/merge` or `/close` is acted on, the comment is read again (`GET /repos/{repo}/issues/comments/{id}`). Its
-    author must be the owner, its body must parse to the same command and it must sit on that pull request.
-  - The comment's `issue_url` must be `/repos/{owner}/{repo}/issues/{n}` for this repository (case-insensitive) and that
-    pull request.
-  - Otherwise the event is ignored with the reason "not confirmed by GitHub". A failed read ignores it too, and logs it.
-- An answer must survive a restart. A webhook that arrives while the service is down, or gets a 503 after a restore, is
-  not sent again. So after every reconcile (start-up included) `ask.scan()` reads each asked pull request that has no
-  final entry and carries out the newest owner `/merge` or `/close` after the ask, through the same checks as a webhook
-  (the owner, the asked head, the lock per pull request). Repeating it is safe.
+  - A `/merge` or `/close` webhook is only a hint to look. The command itself is read from GitHub, from the comments of
+    that pull request (the repository is in the API path), never from the webhook body.
+  - Otherwise the event is ignored. A failed read ignores it too, and never merges.
+- An answer must survive a restart, and must be used once. One code path (`check` in src/ask.js) serves the webhook, the
+  start-up scan and the moment right after the ask is recorded. It runs inside a lock per pull request, from a fresh
+  read of the ledger and the comments, and acts only if the pull request has no final entry (`merged`, `declined`,
+  `gave-up`) and the owner's newest `/merge` or `/close` is newer than Night Shift's newest comment on that pull request.
+  Every comment Night Shift leaves there carries a marker (the ask, a refusal note, a moved-head note), so a command it
+  has answered is never acted on again. After every reconcile (start-up included) `ask.scan()` checks each asked pull
+  request, and `afterPullRequest` checks once right after `asked` is recorded.
 - The first filters on the signed body stay. A merge still needs the head the owner was asked about.
 - Nothing posted to GitHub can carry the exact secret (the choke point above), and the Sprite holds no other secret.
 - Limits: a secret changed beyond exact matching (split, encoded) is not caught, and a forger with the secret can still

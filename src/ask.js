@@ -4,7 +4,7 @@
 import { createGithub, withRetry } from "./github.js";
 import { isFinal, marker, readLedger } from "./ledger.js";
 import { redactKeyShapes } from "./log.js";
-import { createAskStore, createMerger, createPulls, parseCommentCommand } from "./merge.js";
+import { NIGHT_SHIFT_MARKER, createAskStore, createMerger, createPulls, parseCommentCommand } from "./merge.js";
 
 const MAX_FINDINGS_SHOWN = 10;
 
@@ -134,7 +134,6 @@ export function createAskAndMerge({ gateway, config, log, journal, github, pulls
 	const store = createAskStore({ github, config });
 	const merger = createMerger({ github, pulls, config, log, journal, retry, redact });
 	const owner = String(config.ownerLogin).toLowerCase();
-	const asking = new Map(); // pull request -> promise, so two calls cannot both send
 
 	async function ask({ issue, pullRequest, headSha, run, reader, reask = false }) {
 		const issueNumber = numberOf(issue, "issue");
@@ -186,79 +185,59 @@ export function createAskAndMerge({ gateway, config, log, journal, github, pulls
 		return { asked: true };
 	}
 
-	// A signed webhook body is a hint. Before anything is merged or closed, GitHub is asked what the comment really
-	// is: its author must be the owner, its body must be the same command, and it must sit on this pull request.
-	// A read that fails ignores the event and never acts.
-	async function confirmed(event, command) {
-		const id = event.comment?.id;
-		if (!Number.isInteger(id)) return false;
-		let real;
-		try {
-			real = await withRetry(() => github.getComment(id), { log, what: `confirm comment ${id}`, ...retry });
-		} catch (error) {
-			log?.error("comment ignored: GitHub could not confirm it", { pullRequest: event.issue.number, reason: "not confirmed by GitHub", error });
-			return false;
-		}
-		const again = parseCommentCommand(real?.body);
-		// The whole address: /repos/{owner}/{repo}/issues/{n}. A comment on another repository's issue of the same
-		// number must not count. Owner and repository names are case-insensitive on GitHub.
-		const issueUrl = /^\/?(?:.*?)\/repos\/([^/]+)\/([^/]+)\/issues\/(\d+)\/?$/.exec(String(real?.issue_url ?? ""));
-		return (
-			String(real?.user?.login ?? "").toLowerCase() === owner &&
-			again !== null &&
-			again.action === command.action &&
-			again.reason === command.reason &&
-			issueUrl !== null &&
-			`${issueUrl[1]}/${issueUrl[2]}`.toLowerCase() === config.repo.toLowerCase() &&
-			Number(issueUrl[3]) === event.issue.number
-		);
-	}
-
-	// The newest ask comment of the agent for this pull request and head. Its hidden last line names both.
-	function askCommentOf(comments, pullRequest, sha) {
-		const trusted = String(config.agentLogin).toLowerCase();
-		for (const comment of [...comments].reverse()) {
-			if (String(comment?.user?.login ?? "").toLowerCase() !== trusted) continue;
-			const last = String(comment.body ?? "").trimEnd().split(/\r?\n/).at(-1).trim();
-			const found = /^<!-- night-shift:ask (\{.*\}) -->$/.exec(last);
-			if (!found) continue;
-			try {
-				const data = JSON.parse(found[1]);
-				if (data.pr === pullRequest && data.sha === sha) return comment;
-			} catch {
-				// Not ours.
-			}
-		}
-		return null;
+	// One thing at a time for each pull request: the ask, and every answer to it. An answer is decided inside this
+	// lock from a fresh read, so two callers that read the same state cannot both act on it.
+	const locks = new Map();
+	function withLock(key, fn) {
+		const running = (locks.get(key) ?? Promise.resolve()).catch(() => {}).then(fn);
+		locks.set(key, running);
+		const clear = () => locks.get(key) === running && locks.delete(key);
+		running.then(clear, clear);
+		return running;
 	}
 
 	const timeOf = (comment) => Date.parse(comment?.created_at ?? "");
+	const isNightShift = (comment) =>
+		String(comment?.user?.login ?? "").toLowerCase() === String(config.agentLogin).toLowerCase() && NIGHT_SHIFT_MARKER.test(String(comment?.body ?? ""));
+
+	/**
+	 * What GitHub says now about one pull request, and what to do about it. The caller holds the lock. It acts only if
+	 * the ledger has an open ask with no final entry, and the owner's newest /merge or /close is newer than Night
+	 * Shift's newest comment on the pull request (the ask, a refusal note, a moved-head note: each carries a marker). A
+	 * command Night Shift has answered is therefore never used again. The command is read from GitHub, never from a
+	 * webhook body, so a webhook is only a hint to run this.
+	 */
+	async function answerFromGithub(prNumber) {
+		const found = await store.find(prNumber);
+		if (!found) return { result: "ignored", reason: "no open ask for this pull request" };
+		const comments = await github.listComments(prNumber);
+		const answered = comments.filter(isNightShift).at(-1);
+		if (!answered) return { result: "ignored", reason: "no ask comment on this pull request" };
+		const newer = comments.filter((c) => c.id > answered.id && !(timeOf(c) < timeOf(answered)));
+		for (const comment of newer.reverse()) {
+			if (String(comment?.user?.login ?? "").toLowerCase() !== owner) continue;
+			const command = parseCommentCommand(comment.body);
+			if (!command) continue;
+			log?.info("the owner answered on the pull request", { pullRequest: found.ask.pr, action: command.action });
+			return merger.answer({ ...found, action: command.action, reason: command.reason });
+		}
+		return { result: "ignored", reason: "no new answer from the owner" };
+	}
+
+	const check = (prNumber) => withLock(prNumber, () => answerFromGithub(prNumber));
 
 	/**
 	 * Start-up and every reconcile: an answer can arrive while the service is down, or be turned away with a 503 while
-	 * it restarts, and GitHub does not send it again. So each asked pull request that has no final entry is read: the
-	 * newest owner comment after its ask that parses to /merge or /close is carried out, through the same checks as a
-	 * webhook (the ask's own head, the lock per pull request). These comments come straight from GitHub, so no second
-	 * read is needed. Repeating it is safe: a finished ask is skipped, and a note is posted once per text.
+	 * it restarts, and GitHub does not send it again. So each asked pull request is checked.
 	 */
 	async function scan() {
 		const results = [];
-		for (const { issue, ask } of await store.pending()) {
+		for (const { ask } of await store.pending()) {
 			try {
-				const comments = await github.listComments(ask.pr);
-				const asked = askCommentOf(comments, ask.pr, ask.sha);
-				if (!asked) continue;
-				const later = comments.filter((c) => c.id > asked.id && !(timeOf(c) < timeOf(asked)));
-				for (const comment of later.reverse()) {
-					if (String(comment?.user?.login ?? "").toLowerCase() !== owner) continue;
-					const command = parseCommentCommand(comment.body);
-					if (!command) continue;
-					log?.info("acting on an answer that came while the service was away", { pullRequest: ask.pr, action: command.action });
-					results.push({ pullRequest: ask.pr, ...(await merger.answer({ issue, ask, action: command.action, reason: command.reason })) });
-					break;
-				}
+				const out = await check(ask.pr);
+				if (out.result !== "ignored") results.push({ pullRequest: ask.pr, ...out });
 			} catch (error) {
-				log?.error("could not act on an answer found at start-up", { pullRequest: ask.pr, error });
+				log?.error("could not check an asked pull request", { pullRequest: ask.pr, error });
 			}
 		}
 		return results;
@@ -269,14 +248,20 @@ export function createAskAndMerge({ gateway, config, log, journal, github, pulls
 		/** Asks once for this pull request. Hook for the runner. */
 		afterPullRequest(args) {
 			const key = numberOf(args?.pullRequest, "pullRequest");
-			const running = (asking.get(key) ?? Promise.resolve()).catch(() => {}).then(() => ask(args));
-			asking.set(key, running);
-			const clear = () => asking.get(key) === running && asking.delete(key);
-			running.then(clear, clear);
-			return running;
+			return withLock(key, async () => {
+				const out = await ask(args);
+				// An answer may have been posted before the ask was recorded: the start-up scan could not see it then.
+				if (out.asked) {
+					await answerFromGithub(key).catch((error) => log?.error("could not check the pull request after the ask", { pullRequest: key, error }));
+				}
+				return out;
+			});
 		},
 
-		/** Hook for the webhook: an issue_comment payload. Acts only on the owner's /merge and /close. */
+		/**
+		 * Hook for the webhook: an issue_comment payload, which is a hint. The first filters on the signed body stay, so
+		 * most comments cost no GitHub call. Then the pull request is checked against GitHub itself.
+		 */
 		async onIssueComment(event) {
 			if (event?.action !== "created") return { result: "ignored", reason: "not a new comment" };
 			if (!event.issue?.pull_request) return { result: "ignored", reason: "not a pull request" };
@@ -288,13 +273,8 @@ export function createAskAndMerge({ gateway, config, log, journal, github, pulls
 			const author = String(event.comment?.user?.login ?? "").toLowerCase();
 			const sender = String(event.sender?.login ?? "").toLowerCase();
 			if (author !== owner || sender !== owner) return { result: "ignored", reason: "not the owner" };
-			const command = parseCommentCommand(event.comment?.body);
-			if (!command) return { result: "ignored", reason: "not a command" };
-			if (!(await confirmed(event, command))) return { result: "ignored", reason: "not confirmed by GitHub" };
-			const found = await store.find(event.issue.number);
-			if (!found) return { result: "ignored", reason: "no open ask for this pull request" };
-			log?.info("the owner answered on the pull request", { pullRequest: found.ask.pr, action: command.action });
-			return merger.answer({ ...found, action: command.action, reason: command.reason });
+			if (!parseCommentCommand(event.comment?.body)) return { result: "ignored", reason: "not a command" };
+			return check(event.issue.number);
 		},
 	};
 }

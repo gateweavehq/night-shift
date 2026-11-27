@@ -197,12 +197,15 @@ test("a signed issues.labeled webhook ends in an open pull request and one ask, 
 		const asked = t.ledger(1).find((e) => e.step === "asked");
 		assert.deepEqual([asked.pr, asked.sha], [101, pull.head.sha]);
 
-		// Another login's /merge does nothing, even when the event says it came from the owner.
+		// Another login's /merge does nothing, even when the event says it came from the owner: GitHub is asked, and it
+		// holds no such command from the owner.
+		const listings = () => t.github.state.requests.filter((r) => r.method === "GET" && r.path.includes("/issues/101/comments")).length;
+		const before = listings();
 		assert.equal(await t.comment("/merge", { login: "mallory" }), 202);
 		assert.equal(await t.comment("/merge", { login: OWNER, shown: { login: "mallory" } }), 202);
 		assert.equal(await t.comment("/merge", { login: OWNER, shown: { body: "thanks, looks fine" } }), 202);
 		assert.equal(await t.comment("/merge", { login: OWNER, shown: null }), 202);
-		await until(() => t.github.state.requests.filter((r) => r.path.includes("/issues/comments/")).length >= 3, "the reads of the forged comments");
+		await until(() => listings() - before >= 3, "the reads of the forged comments");
 		await sleep(50);
 		assert.deepEqual(t.github.state.merges, []);
 		assert.equal(t.steps(1).includes("merged"), false);
@@ -226,7 +229,7 @@ test("a /merge from another login does nothing", async () => {
 		await sleep(100);
 		assert.deepEqual(t.github.state.merges, []);
 		// The signed body is the first filter: GitHub is not even asked.
-		assert.equal(t.github.state.requests.slice(before).filter((r) => r.path.includes("/issues/comments/")).length, 0);
+		assert.equal(t.github.state.requests.slice(before).filter((r) => r.path.includes("/issues/101/comments")).length, 0);
 		assert.equal(t.steps(1).at(-1), "asked");
 	});
 });

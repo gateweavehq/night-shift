@@ -170,51 +170,36 @@ test("the parser reads only the first line", () => {
 	assert.equal(parseCommentCommand("NO"), null);
 });
 
-test("a signed /merge that GitHub shows differently does not merge", async () => {
+const NO_ANSWER = { result: "ignored", reason: "no new answer from the owner" };
+
+test("a signed /merge that GitHub does not hold as the owner's command does not merge", async () => {
 	const { gateway, build } = await asked();
 	const ask = build();
 	for (const event of [
-		// By another login.
+		// GitHub holds it by another login.
 		commentEvent("/merge", { shown: { login: "someone-else" } }),
-		// With another body, or none that parses to a command.
+		// GitHub holds a comment that is no command.
 		commentEvent("/merge", { shown: { body: "thanks" } }),
-		commentEvent("/merge", { shown: { body: "/close" } }),
-		commentEvent("/close not good", { shown: { body: "/close another reason" } }),
-		// Missing.
+		// GitHub does not hold it at all.
 		commentEvent("/merge", { shown: null }),
-		// On another pull request or issue.
+		// GitHub holds it on another pull request.
 		commentEvent("/merge", { shown: { number: 8 } }),
-		// No id at all.
-		{ ...commentEvent("/merge"), comment: { body: "/merge", user: { login: "owner" } } },
 	]) {
-		assert.deepEqual(await ask.onIssueComment(event), { result: "ignored", reason: "not confirmed by GitHub" });
+		assert.deepEqual(await ask.onIssueComment(event), NO_ANSWER);
 	}
 	assert.deepEqual(gateway.state.merges, []);
 	assert.deepEqual(gateway.state.closed, []);
 	assert.deepEqual(steps(gateway), ["asked"]);
 });
 
-test("a failed read of the comment ignores the event and never merges", async () => {
+test("a failed read of the pull request's comments ignores the event and never merges", async () => {
 	const { gateway, build } = await asked();
-	const failing = { call: (provider, method, path, ...rest) => (path.includes("/issues/comments/") ? Promise.reject(new Error("network down")) : gateway.call(provider, method, path, ...rest)) };
-	const logged = [];
-	const ask = build({ gateway: failing, retry: { delays: [], sleep: async () => {} }, log: { info() {}, warn() {}, error: (message) => logged.push(message) } });
-	assert.equal((await ask.onIssueComment(commentEvent("/merge"))).reason, "not confirmed by GitHub");
+	const failing = { call: (provider, method, path, ...rest) => (path.includes("/issues/7/comments") ? Promise.reject(new Error("network down")) : gateway.call(provider, method, path, ...rest)) };
+	const event = commentEvent("/merge");
+	await assert.rejects(build({ gateway: failing, retry: { delays: [], sleep: async () => {} } }).onIssueComment(event), /network down/);
 	assert.deepEqual(gateway.state.merges, []);
-	assert.equal(logged.length, 1);
 	// The same event, once GitHub answers, merges.
-	assert.equal((await build().onIssueComment(commentEvent("/merge"))).result, "merged");
-});
-
-test("an issue_url for another repository's issue of the same number does not merge, and the whole path is compared without case", async () => {
-	const { gateway, build } = await asked();
-	const ask = build();
-	for (const repo of ["other/widgets", "acme/other", "other/repo"]) {
-		assert.deepEqual(await ask.onIssueComment(commentEvent("/merge", { shown: { repo } })), { result: "ignored", reason: "not confirmed by GitHub" });
-	}
-	assert.deepEqual(gateway.state.merges, []);
-	assert.equal((await ask.onIssueComment(commentEvent("/merge", { shown: { repo: "ACME/Widgets" } }))).result, "merged");
-	assert.equal(gateway.state.merges.length, 1);
+	assert.equal((await build().onIssueComment(event)).result, "merged");
 });
 
 // ---- an answer that came while the service was away ----
@@ -269,7 +254,8 @@ test("running the scan twice merges once, and a moved head is noted once", async
 	moved.gateway.comment(7, "owner", "/merge");
 	moved.gateway.moveHead(7, "c".repeat(40));
 	assert.equal((await moved.build().scan())[0].result, "head-moved");
-	assert.equal((await moved.build().scan())[0].result, "head-moved");
+	// The note that says so is newer than the command, so the command is not used again.
+	assert.deepEqual(await moved.build().scan(), []);
 	assert.deepEqual(moved.gateway.state.merges, []);
 	assert.equal(movedNotes(moved.gateway).length, 1);
 });
@@ -280,7 +266,94 @@ test("a /close reason is redacted before it is cut to length", async () => {
 	const redact = createRedactor({ secrets: [SECRET] });
 	// The secret starts after 181 characters, so a cut at 200 would leave 16 characters of it.
 	await build({ redact, journal: { append: async (e) => lessons.push(e) } }).onIssueComment(commentEvent(`/close ${"x".repeat(180)} ${SECRET}`));
-	const text = JSON.stringify([gateway.commentsOn(5), gateway.commentsOn(7), lessons]);
+	// The owner's own comment is on GitHub as they typed it. What Night Shift wrote is checked.
+	const text = JSON.stringify([gateway.commentsOn(5), gateway.commentsOn(7).filter((c) => !c.body.startsWith("/close")), lessons]);
 	for (let i = 0; i + 8 <= SECRET.length; i++) assert.equal(text.includes(SECRET.slice(i, i + 8)), false, `piece at ${i}`);
 	assert.match(text, /\[redacted\]/);
+});
+
+// ---- the decision is made from a fresh read, inside the lock ----
+
+test("a /merge posted between the ask comment and the asked entry merges once asked is recorded", async () => {
+	const { gateway, build } = world();
+	// The service stops after the ask comment went out and before the record on the issue was written.
+	gateway.state.failIssueComments = 1;
+	await assert.rejects(build().afterPullRequest({ issue: 5, pullRequest: 7, headSha: SHA }), /status 422/);
+	assert.equal(gateway.commentsOn(7).length, 1);
+	assert.deepEqual(steps(gateway), []);
+
+	gateway.comment(7, "owner", "/merge");
+	// The start-up scan cannot see an ask that is not recorded yet.
+	assert.deepEqual(await build().scan(), []);
+	assert.deepEqual(gateway.state.merges, []);
+
+	// The job that records it again checks the pull request right after, once.
+	assert.deepEqual(await build().afterPullRequest({ issue: 5, pullRequest: 7, headSha: SHA }), { asked: true });
+	assert.deepEqual(gateway.state.merges, [{ number: 7, body: { merge_method: "squash", sha: SHA } }]);
+	assert.deepEqual(steps(gateway), ["asked", "merged"]);
+	assert.equal(gateway.commentsOn(7).filter((c) => /asks once/.test(c.body)).length, 1);
+});
+
+test("an answered command is never used again: a refused /merge is not retried by a restart, and a new /merge after the note merges", async () => {
+	const { gateway, build } = await asked();
+	gateway.state.mergeStatus = 405;
+	gateway.comment(7, "owner", "/merge");
+	assert.deepEqual(await build().scan(), [{ pullRequest: 7, result: "refused", status: 405 }]);
+	const notes = () => gateway.commentsOn(7).filter((c) => /Not merged: GitHub refused/.test(c.body));
+	assert.equal(notes().length, 1);
+	assert.match(notes()[0].body, /<!-- night-shift:note -->$/);
+
+	// A restart, with GitHub willing now: the old /merge was answered, so nothing happens.
+	gateway.state.mergeStatus = 200;
+	assert.deepEqual(await build().scan(), []);
+	assert.deepEqual(await build().onIssueComment(commentEvent("/merge", { shown: null })), NO_ANSWER);
+	assert.equal(gateway.state.merges.length, 1, "only the refused attempt");
+	assert.deepEqual(steps(gateway), ["asked"]);
+
+	// A new /merge, newer than the note, is acted on.
+	gateway.comment(7, "owner", "/merge");
+	assert.deepEqual(await build().scan(), [{ pullRequest: 7, result: "merged" }]);
+	assert.equal(gateway.state.merges.length, 2);
+	assert.deepEqual(steps(gateway), ["asked", "merged"]);
+});
+
+test("the refusal note is posted even when the listing of comments fails", async () => {
+	const { gateway, build } = await asked();
+	gateway.state.mergeStatus = 405;
+	gateway.comment(7, "owner", "/merge");
+	let listings = 0;
+	// The first listing is the check's own read. Every later one fails.
+	const flaky = {
+		call: (provider, method, path, ...rest) =>
+			method === "GET" && path.includes("/issues/7/comments") && ++listings > 1 ? Promise.resolve({ status: 503, data: {} }) : gateway.call(provider, method, path, ...rest),
+	};
+	assert.deepEqual(await build({ gateway: flaky, retry: { delays: [], sleep: async () => {} } }).scan(), [{ pullRequest: 7, result: "refused", status: 405 }]);
+	assert.equal(gateway.commentsOn(7).filter((c) => /Not merged: GitHub refused/.test(c.body)).length, 1);
+});
+
+test("two scans interleaved so that the first read before the second merged make one merge and one merged entry", async () => {
+	const { gateway, build } = await asked();
+	gateway.comment(7, "owner", "/merge");
+	// The first scan's list of open issues is held back after it was read.
+	let release;
+	const gate = new Promise((resolve) => (release = resolve));
+	let held = false;
+	const slow = {
+		call: async (provider, method, path, ...rest) => {
+			const res = await gateway.call(provider, method, path, ...rest);
+			if (method === "GET" && /\/issues\?/.test(path) && !held) {
+				held = true;
+				await gate;
+			}
+			return res;
+		},
+	};
+	const first = build({ gateway: slow }).scan();
+	await new Promise((resolve) => setTimeout(resolve, 20));
+	assert.equal(held, true);
+	assert.deepEqual(await build().scan(), [{ pullRequest: 7, result: "merged" }]);
+	release();
+	assert.deepEqual(await first, []);
+	assert.equal(gateway.state.merges.length, 1);
+	assert.deepEqual(steps(gateway), ["asked", "merged"]);
 });

@@ -67,15 +67,19 @@ export function createGateway({ listUrl = DEFAULT_LIST_URL, fetch: fetchFn = glo
 
 	async function baseFor(provider) {
 		const name = String(provider).toLowerCase();
+		let looked = false;
 		if (!bases) {
 			await load();
+			looked = true;
 		} else if (!bases.has(name) && !(now() - (misses.get(name) ?? -Infinity) < missRetryMs)) {
 			// A connector added since the last look: ask once more, but not again and again for one that is not there.
 			await load();
+			looked = true;
 		}
 		const base = bases.get(name);
 		if (!base) {
-			misses.set(name, now());
+			// The miss expires `missRetryMs` after the request that found it. Asking again never extends it.
+			if (looked) misses.set(name, now());
 			throw new Error(`no gateway connector for provider "${provider}"`);
 		}
 		misses.delete(name);

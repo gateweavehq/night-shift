@@ -6,25 +6,19 @@ export const SHA = "a".repeat(40);
 const quiet = { info() {}, warn() {}, error() {} };
 
 // The agent and the owner share one login, as they do with the GitHub connector.
-// What GitHub shows for the comments the tests made up. Ids are unique across the whole run.
-const published = new Map();
-let nextEventId = 90_000;
+// The gateway of the latest world(): a comment event is built after its world.
+let current;
 
 /**
- * A signed `issue_comment.created` payload, and the comment as GitHub shows it. By default GitHub shows what the
- * payload says. `shown` changes that: `{ login, body, number, repo }` for a comment GitHub shows differently, `null` for one
- * GitHub does not have.
+ * A signed `issue_comment.created` payload. A webhook body is only a hint, so the comment is also stored on the
+ * pull request as GitHub would hold it. By default GitHub holds what the payload says. `shown` changes that:
+ * `{ login, body, number }` for a comment GitHub holds differently, `null` for one GitHub does not have.
  */
 export function commentEvent(body, { login = "owner", sender = login, number = 7, pull = true, shown } = {}) {
-	const id = nextEventId++;
+	let id = 987_654;
 	if (shown !== null) {
 		const real = { login, body, number, ...shown };
-		published.set(id, {
-			id,
-			body: real.body,
-			user: { login: real.login },
-			issue_url: `https://api.github.com/repos/${real.repo ?? "acme/widgets"}/issues/${real.number}`,
-		});
+		id = current.comment(real.number, real.login, real.body).id;
 	}
 	return {
 		action: "created",
@@ -36,7 +30,8 @@ export function commentEvent(body, { login = "owner", sender = login, number = 7
 }
 
 export function world() {
-	const gateway = createFakeAskGateway({ agentLogin: "owner", published });
+	const gateway = createFakeAskGateway({ agentLogin: "owner" });
+	current = gateway;
 	gateway.addIssue(5);
 	gateway.addPull(7, { sha: SHA });
 	const config = { repo: "acme/widgets", label: "night-shift", agentLogin: "owner", ownerLogin: "owner" };

@@ -64,9 +64,8 @@ export function createGithub({ gateway, repo, perPage = PER_PAGE }) {
 			const issues = await paged(`/repos/${repo}/issues?state=open&labels=${encodeURIComponent(label)}`, (i) => i?.number);
 			return issues.filter((issue) => !issue.pull_request);
 		},
-		// A signed webhook body is only a hint. These two reads are how a decision is checked against GitHub.
+		// A signed webhook body is only a hint. This read is how a claim is checked against GitHub.
 		getIssue: (number) => request("GET", `/repos/${repo}/issues/${number}`),
-		getComment: (id) => request("GET", `/repos/${repo}/issues/comments/${id}`),
 		listComments: (number) => paged(`/repos/${repo}/issues/${number}/comments`, (c) => c?.id),
 		createComment: (number, body) => request("POST", `/repos/${repo}/issues/${number}/comments`, { body }),
 	};

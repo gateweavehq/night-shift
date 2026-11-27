@@ -249,3 +249,29 @@ test("once halted, the filter refuses every call that is not a GET, and nothing 
 	assert.equal((await gateway.call("github", "GET", "/repos/o/r/pulls/3")).status, 200);
 	assert.equal(inner.calls.length, 2, "the first write and the read");
 });
+
+test("a miss expires 30 seconds after the request that found it, and lookups never extend it", async () => {
+	let clock = 0;
+	let calls = 0;
+	const fetch = async () => {
+		calls++;
+		return { status: 200, json: async () => ({ connections: [{ provider: "github", gateway_base_url: "https://gw.test/github/1" }] }) };
+	};
+	const gateway = createGateway({ fetch, now: () => clock });
+	await assert.rejects(() => gateway.baseUrl("openrouter"), /no gateway connector/);
+	assert.equal(calls, 1);
+	// Steady lookups every 29 seconds: the first finds the miss still held, the next is past 30 seconds and fetches.
+	clock = 29_000;
+	await assert.rejects(() => gateway.baseUrl("openrouter"), /no gateway connector/);
+	assert.equal(calls, 1);
+	clock = 58_000;
+	await assert.rejects(() => gateway.baseUrl("openrouter"), /no gateway connector/);
+	assert.equal(calls, 2);
+	// And exactly at 30 seconds after that request.
+	clock = 87_999;
+	await assert.rejects(() => gateway.baseUrl("openrouter"), /no gateway connector/);
+	assert.equal(calls, 2);
+	clock = 88_000;
+	await assert.rejects(() => gateway.baseUrl("openrouter"), /no gateway connector/);
+	assert.equal(calls, 3);
+});

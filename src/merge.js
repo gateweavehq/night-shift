@@ -5,8 +5,12 @@ import { isFinal, marker, readLedger } from "./ledger.js";
 import { withRetry } from "./github.js";
 import { redactKeyShapes } from "./log.js";
 
-const NIGHT_SHIFT_MARKER = /<!--\s*night-shift:/i;
+export const NIGHT_SHIFT_MARKER = /<!--\s*night-shift:/i;
 const VIA = "comment";
+
+// Every note Night Shift leaves on a pull request carries this line. It marks the owner's commands before it as
+// answered: only a command that is newer than the newest such comment is acted on (see src/ask.js).
+const noted = (text) => `${text}\n\n<!-- night-shift:note -->`;
 
 const short = (sha) => String(sha).slice(0, 7);
 
@@ -149,7 +153,7 @@ export function createMerger({ github, pulls, config, log, journal, retry, redac
 
 	async function noteMoved(ask, current) {
 		const now = current ? ` to ${short(current)}` : "";
-		await postOnce(ask.pr, `Not merged: the head of this pull request moved from ${short(ask.sha)}${now} after Night Shift asked. A new ask is needed.`);
+		await postOnce(ask.pr, noted(`Not merged: the head of this pull request moved from ${short(ask.sha)}${now} after Night Shift asked. A new ask is needed.`));
 	}
 
 	async function recordMerged(issue, ask) {
@@ -180,7 +184,8 @@ export function createMerger({ github, pulls, config, log, journal, retry, redac
 			return { result: "head-moved" };
 		}
 		const why = clip(res.data?.message, 200);
-		await postOnce(ask.pr, `Not merged: GitHub refused the merge with status ${res.status}${why ? ` (${why})` : ""}. Fix that and answer again.`);
+		// Posted directly: this note is what marks the command as answered, so it must not wait for a listing.
+		await post(ask.pr, noted(`Not merged: GitHub refused the merge with status ${res.status}${why ? ` (${why})` : ""}. Fix that and answer again.`));
 		return { result: "refused", status: res.status };
 	}
 
@@ -200,7 +205,7 @@ export function createMerger({ github, pulls, config, log, journal, retry, redac
 				// comes again tries the deletion again.
 				await postOnce(
 					ask.pr,
-					`Closed this pull request, but its branch ${clip(branch, 200)} could not be deleted: GitHub refused and the branch is still there. Delete it, or answer again to retry.`,
+					noted(`Closed this pull request, but its branch ${clip(branch, 200)} could not be deleted: GitHub refused and the branch is still there. Delete it, or answer again to retry.`),
 				);
 				return { result: "cleanup-pending" };
 			}
