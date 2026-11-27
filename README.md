@@ -1,3 +1,18 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/logo-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/logo-light.svg">
+    <img alt="Night Shift" src="docs/assets/logo-light.svg" height="72">
+  </picture>
+</p>
+
+<p align="center">A coding agent that works your issues at night and asks before it merges.</p>
+
+<p align="center">
+  <a href="https://github.com/gateweavehq/night-shift/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/gateweavehq/night-shift/actions/workflows/ci.yml/badge.svg?branch=main"></a>
+  <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-blue.svg"></a>
+</p>
+
 # Night Shift
 
 Night Shift is a personal coding agent that sleeps on a [Fly.io Sprite](https://sprites.dev), wakes when
@@ -213,10 +228,18 @@ This version has no command that asks again, so merge such a pull request yourse
 
 Which answer counts:
 
-- It comes from your login, and its first non-empty line is `/merge` or `/close`, in any letter case.
-  The lines below a `/close`, except quoted (`>`) lines, are your reason. Night Shift's own comments
-  come from the same login, but none of them starts with a command, and each ends with a hidden marker
-  line.
+- It comes from your login, and its first non-empty line (lines end at `CRLF`, `LF`, `CR`, U+2028 or
+  U+2029; surrounding whitespace and letter case do not matter) is one of these:
+  - `/merge` alone merges. The lines below it change nothing.
+  - `/merge` followed by whitespace and more text (`/merge later`) is answered and not carried out:
+    Night Shift posts a note that starts with "Not merged:", says a merge needs `/merge` alone on the
+    first line and that nothing was done, and names that comment, so it is not used again.
+  - `/close` closes when it stands alone or is followed by whitespace and more text (`/close too thin`).
+    The rest of its line and the lines below, except quoted (`>`) lines, are your reason.
+  - Anything else (`/merged`, `/merge.`, `/merge?`) is not a command and is ignored.
+
+  Night Shift's own comments come from the same login, but none of them starts with a command, and
+  each ends with a hidden marker line.
 - It is newer than the ask, and newer than every command Night Shift has already answered. When a
   command cannot be carried out (the head moved, GitHub refused the merge), Night Shift says so in a
   note that names that command, so it is never used again. If there are several new commands, the
@@ -256,6 +279,10 @@ npm test
 
 The tests use fakes only: no Sprite, no network, no keys. See `AGENTS.md` for the layout and the
 contracts between modules.
+
+## Author
+
+Yiğit Tanrıverdi ([@xgame92](https://github.com/xgame92))
 
 ## License
 
