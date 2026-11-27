@@ -6,6 +6,7 @@
 //
 // Everything that runs a process is injected, so the module is testable without Linux, sudo or a Sprite.
 import { spawn as nodeSpawn } from "node:child_process";
+import { lookup as dnsLookup } from "node:dns/promises";
 import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { posix } from "node:path";
 import { runProcess } from "./coder/index.js";
@@ -34,6 +35,8 @@ export const SANDBOX_PATHS = Object.freeze({
 export const BRIDGE_PORT = 8765;
 export const BRIDGE_URL = `http://127.0.0.1:${BRIDGE_PORT}`;
 export const SPRITE_SOCKET = "/.sprite/api.sock";
+/** The host the self-test must not reach, by name or by address. */
+export const NETWORK_PROBE_HOST = "api.sprites.dev";
 export const SPRITE_BIN = "/.sprite/bin";
 /** Each gets a fresh tmpfs inside the sandbox, where it exists. */
 export const FRESH_TMPFS = Object.freeze(["/run", "/.sprite/checkpoints", "/.sprite/logs", "/.sprite/policy", "/.sprite/tmp"]);
@@ -188,7 +191,7 @@ import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import http from "node:http";
 import net from "node:net";
-const [secretPath, configPath, spriteSocket, proxyUrl, proxyHeader] = process.argv.slice(1);
+const [secretPath, configPath, spriteSocket, proxyUrl, proxyHeader, addresses = ""] = process.argv.slice(1);
 const out = { uid: process.getuid() };
 const refused = (file) => {
 	try {
@@ -200,13 +203,16 @@ const refused = (file) => {
 };
 out.secret = refused(secretPath);
 out.config = refused(configPath);
-out.network = await new Promise((resolve) => {
-	const socket = net.connect({ host: "api.sprites.dev", port: 443 });
+// By name, and by the addresses the service resolved outside: a sandbox without DNS but with a route must not pass.
+const connectTo = (host) => new Promise((resolve) => {
+	const socket = net.connect({ host, port: 443 });
 	const done = (result) => { socket.destroy(); resolve(result); };
-	socket.setTimeout(5000, () => done({ ok: true, detail: "no connection within 5 s" }));
-	socket.on("connect", () => done({ ok: false, detail: "it connected" }));
-	socket.on("error", (error) => done({ ok: true, detail: error.code ?? error.message }));
+	socket.setTimeout(5000, () => done({ ok: true, detail: host + ": no connection within 5 s" }));
+	socket.on("connect", () => done({ ok: false, detail: host + ": it connected" }));
+	socket.on("error", (error) => done({ ok: true, detail: host + ": " + (error.code ?? error.message) }));
 });
+const tries = await Promise.all(["api.sprites.dev", ...addresses.split(",").filter(Boolean)].map(connectTo));
+out.network = { ok: tries.every((t) => t.ok), detail: tries.map((t) => t.detail).join("; ") };
 out.spriteSocket = await new Promise((resolve) => {
 	let connected = false;
 	const req = http.request({ socketPath: spriteSocket, path: "/v1/checkpoints", method: "GET", headers: { host: "sprite" } }, (res) => {
@@ -398,6 +404,7 @@ export function createSandbox({
 	spriteSocket = SPRITE_SOCKET,
 	unshareFlags = UNSHARE_FLAGS,
 	script = launchScript({ spriteSocket }),
+	lookup = (host) => dnsLookup(host, { all: true }),
 } = {}) {
 	let ids = null;
 	const need = () => {
@@ -512,9 +519,14 @@ export function createSandbox({
 		 */
 		async selfTest({ secretPath, configPath, socketPath = paths.proxySocket, timeoutMs = 60_000 }) {
 			const { uid } = need();
+			// Resolved out here, where DNS works, so the probe also tries the addresses themselves.
+			const addresses = await lookup(NETWORK_PROBE_HOST).then(
+				(found) => [...new Set(found.map((entry) => entry.address))],
+				() => [],
+			);
 			const result = await runProcess({
 				command: nodePath,
-				args: ["--input-type=module", "-e", PROBE_SOURCE, secretPath, configPath, spriteSocket, `${BRIDGE_URL}${PROXY_PING_PATH}`, PROXY_HEADER],
+				args: ["--input-type=module", "-e", PROBE_SOURCE, secretPath, configPath, spriteSocket, `${BRIDGE_URL}${PROXY_PING_PATH}`, PROXY_HEADER, addresses.join(",")],
 				cwd: "/",
 				env: {},
 				spawn: sandbox.spawnFor({ bridge: true, socketPath }),

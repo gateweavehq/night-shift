@@ -71,6 +71,8 @@ async function started(options = {}) {
 		serviceGid: 1001,
 		source: () => "BRIDGE SOURCE",
 		waitMs: 50,
+		// No DNS in these tests: the address is from the documentation range.
+		lookup: async () => [{ address: "192.0.2.10" }],
 		spawn: (command, args, spawnOptions) => {
 			const child = fakeChild();
 			spawned.push({ command, args, options: spawnOptions, child });
@@ -347,6 +349,8 @@ test("selfTest runs the probe in the sandbox behind the bridge, with the paths t
 		SPRITE_SOCKET,
 		`${BRIDGE_URL}${PROXY_PING_PATH}`,
 		PROXY_HEADER,
+		// The self-test also tries the address the service resolved, so a sandbox with a route but no DNS fails.
+		"192.0.2.10",
 	]);
 	assert.equal(spawned[0].options.cwd, "/");
 });
