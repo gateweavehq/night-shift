@@ -1,0 +1,72 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { formatDuration, renderPullRequestBody } from "../src/pr-body.js";
+
+const run = { command: "npm test", passed: true, durationMs: 12_400, attempts: 2, checkpoints: ["v12", "v13"] };
+const files = [{ path: "src/slug.js", status: "modified" }, { path: "test/slug.test.js", status: "added" }];
+const reader = {
+	findings: [
+		{ rank: 1, severity: "blocking", file: "src/slug.js", line: 4, claim: "An empty string returns undefined.", evidence: "line 4 has no guard", fix: "Return an empty string." },
+		{ rank: 2, severity: "nit", file: "", line: 0, claim: "Name is vague.", evidence: "", fix: "" },
+	],
+	notChecked: "How callers use the result.",
+};
+
+test("the body has the three sections, in order", () => {
+	const body = renderPullRequestBody({ issueNumber: 5, summary: "Keep digits in slugs.", files, run, reader });
+	const headings = body.match(/^## .*$/gm);
+	assert.deepEqual(headings, ["## What changed", "## What ran", "## Second reader's findings (not an approval)"]);
+});
+
+test("What changed lists the summary and the files", () => {
+	const body = renderPullRequestBody({ issueNumber: 5, summary: "Keep digits in slugs.", files, run, reader });
+	assert.match(body, /Keep digits in slugs\./);
+	assert.match(body, /- modified `src\/slug\.js`/);
+	assert.match(body, /- added `test\/slug\.test\.js`/);
+	assert.match(body, /Closes #5\./);
+});
+
+test("What ran holds the command, result, duration, attempts and checkpoint ids", () => {
+	const body = renderPullRequestBody({ summary: "s", files, run, reader });
+	assert.match(body, /- Command: `npm test`/);
+	assert.match(body, /- Result: passed/);
+	assert.match(body, /- Duration: 12 s/);
+	assert.match(body, /- Attempts: 2/);
+	assert.match(body, /- Checkpoints: `v12`, `v13`/);
+	assert.doesNotMatch(body, /Closes/);
+	assert.match(renderPullRequestBody({ summary: "s", files, run: { ...run, passed: false, checkpoints: [] }, reader }), /Result: failed[\s\S]*Checkpoints: none/);
+});
+
+test("the findings are ranked, with their evidence and fix, and what was not checked", () => {
+	const body = renderPullRequestBody({ summary: "s", files, run, reader });
+	assert.match(body, /1\. \*\*blocking\*\* `src\/slug\.js:4`: An empty string returns undefined\./);
+	assert.match(body, /- Evidence: line 4 has no guard/);
+	assert.match(body, /- Suggested fix: Return an empty string\./);
+	assert.match(body, /2\. \*\*nit\*\*: Name is vague\./);
+	assert.match(body, /Not checked: How callers use the result\./);
+	assert.match(renderPullRequestBody({ summary: "s", files, run, reader: { findings: [], notChecked: "" } }), /listed no problems/);
+});
+
+test("no text in the body says approve or LGTM, even when a finding does", () => {
+	const dirty = {
+		findings: [{ rank: 1, severity: "nit", file: "a.js", line: 1, claim: "LGTM, I approve", evidence: "It looks good", fix: "Ready to merge" }],
+		notChecked: "approved by lgtm",
+	};
+	const body = renderPullRequestBody({ summary: "The reader said looks good.", files, run, reader: dirty });
+	assert.doesNotMatch(body, /\bapprove[ds]?\b|\blgtm\b|looks good|ready to merge/i);
+	// The one allowed word is in the heading, which says it is not an approval.
+	assert.equal(body.match(/approval/gi).length, 1);
+});
+
+test("a long finding is cut, and a resolved or open mark is shown", () => {
+	const long = { rank: 1, severity: "should-fix", file: "a.js", line: 2, claim: "x".repeat(5000), evidence: "", fix: "", status: "open" };
+	const body = renderPullRequestBody({ summary: "s", files, run, reader: { findings: [long], notChecked: "" } });
+	assert.match(body, /\*\*should-fix\*\* \(open\)/);
+	assert.ok(body.length < 2000);
+});
+
+test("durations read as seconds or minutes", () => {
+	assert.equal(formatDuration(0), "0 s");
+	assert.equal(formatDuration(59_400), "59 s");
+	assert.equal(formatDuration(65_000), "1 min 5 s");
+});
