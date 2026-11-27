@@ -32,7 +32,9 @@ export function defaultRunGit(args, { cwd, input, env, redact = redactKeyShapes,
 				if (error) {
 					// When git's output passed maxBuffer, Node kept only the start of stderr: its end is a cut edge, so the
 					// last `overlap` characters go (after redaction) before the 500-character tail is taken.
-					const cutAtEnd = error.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER";
+					// Only when stderr itself overflowed: Node's message names the stream, and a stdout overflow leaves the
+					// stderr diagnostic whole.
+					const cutAtEnd = error.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER" && /^stderr /.test(String(error.message));
 					const kept = boundedRedacted(new StringDecoder("utf8").end(Buffer.from(stderr ?? "")).trim(), { redact, side: "head", partial: cutAtEnd });
 					const detail = boundedRedacted(kept, { limit: 500, redact, side: "tail", partial: false });
 					reject(new WorkspaceError(`git ${args.find((a) => !a.startsWith("-") && !a.includes("=")) ?? ""} failed: ${detail || error.message}`));

@@ -145,10 +145,13 @@ export function defaultKillTree(child, { platform = process.platform, spawn = no
 			const keepChars = 2000 + overlap;
 			let cut = false;
 			const decoders = { stdout: new StringDecoder("utf8"), stderr: new StringDecoder("utf8") };
+			// One buffer in arrival order. It is filled to exactly `keepChars`, so the last `overlap` characters it holds
+			// are the ones dropped when the capture was cut.
 			const collect = (name) => (chunk) => {
 				const text = decoders[name].write(chunk);
-				if (output.length < keepChars) output += text;
-				else cut = true;
+				const room = keepChars - output.length;
+				if (text.length > room) cut = true;
+				if (room > 0) output += text.slice(0, room);
 			};
 			killer.stdout?.on("data", collect("stdout"));
 			killer.stderr?.on("data", collect("stderr"));
@@ -227,16 +230,15 @@ export async function runTests({
 	const startedAt = now();
 
 	return await new Promise((resolve) => {
-		// Each stream has its own tail, its own decoder and its own redaction: chunks of two streams that arrive
-		// side by side must not be joined into one text, and a character split across two chunks stays whole.
-		// A tail keeps `overlap` more characters than the 2 KB limit. Its first `overlap` characters are dropped
+		// One tail, in the order the chunks arrive, so a secret printed in pieces stays in one piece. Each stream has its
+		// own decoder, so a character split across two chunks stays whole.
+		// The tail keeps `overlap` more characters than the 2 KB limit. Its first `overlap` characters are dropped
 		// after redaction once the front was cut, because a secret the cut went through leaves a fragment there.
 		const overlap = overlapFor(redact);
 		const keepChars = OUTPUT_TAIL_BYTES + overlap;
-		const streams = {
-			stdout: { text: "", trimmed: false, decoder: new StringDecoder("utf8") },
-			stderr: { text: "", trimmed: false, decoder: new StringDecoder("utf8") },
-		};
+		let tail = "";
+		let trimmed = false;
+		const decoders = { stdout: new StringDecoder("utf8"), stderr: new StringDecoder("utf8") };
 		let timedOut = false;
 		let settled = false;
 		let closed = false;
@@ -256,12 +258,8 @@ export async function runTests({
 			}
 			// Everything is redacted before any cut: the captured tail first (without its cut edge), then the
 			// whole text with the diagnostics appended, and only then the 2 KB limit.
-			const shown = Object.values(streams).map((stream) => {
-				const text = redact(stream.text + stream.decoder.end());
-				return stream.trimmed ? text.slice(overlap) : text;
-			});
-			// The two streams are joined with a line break, after each one is redacted.
-			let output = shown.filter((text) => text !== "").join("\n");
+			let output = redact(tail + decoders.stdout.end() + decoders.stderr.end());
+			if (trimmed) output = output.slice(overlap);
 			if (extra) output = `${output}${output.endsWith("\n") || output === "" ? "" : "\n"}${extra}`;
 			output = redact(output);
 			resolve({
@@ -277,11 +275,10 @@ export async function runTests({
 		};
 
 		const collect = (name) => (chunk) => {
-			const stream = streams[name];
-			stream.text += stream.decoder.write(chunk);
-			if (stream.text.length > keepChars * 2) {
-				stream.text = stream.text.slice(-keepChars);
-				stream.trimmed = true;
+			tail += decoders[name].write(chunk);
+			if (tail.length > keepChars * 2) {
+				tail = tail.slice(-keepChars);
+				trimmed = true;
 			}
 		};
 

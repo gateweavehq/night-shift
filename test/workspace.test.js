@@ -448,3 +448,10 @@ for (const offset of [1, 32, 63]) {
 		assert.deepEqual(wsPieces(error.message.split(" failed: ")[1]), []);
 	});
 }
+
+test("git stdout that ran over maxBuffer leaves the short stderr diagnostic whole", async () => {
+	const args = ["-c", "alias.noisy=!echo diagnostic text >&2; echo 01234567890123456789012345678901234567890123456789", "noisy"];
+	const error = await defaultRunGit(args, { maxBuffer: 30 }).catch((e) => e);
+	assert.ok(error instanceof Error);
+	assert.match(error.message, /diagnostic text/);
+});

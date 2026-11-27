@@ -479,30 +479,54 @@ test("test output decodes a character split across two chunks", async () => {
 	const result = await runTests({ dir: ".", command: "x", spawn: printing([bytes.subarray(0, 9), bytes.subarray(9)]) });
 	assert.match(result.output, /fail: 日本語 ok/);
 });
+// Live captures keep one stream, in the order the chunks arrive: a secret printed in pieces stays in one piece.
 
-test("the two streams are not joined: a key at the start of one stream is not glued to a word at the end of the other", async () => {
-	const key = "sk-test-not-a-key-0123456789abcdef";
-	const redact = createRedactor({ secrets: [HEX_SECRET] });
-	const spawn = () =>
-		startedChild((child) => {
-			child.stdout.emit("data", Buffer.from("token=abc"));
-			child.stderr.emit("data", Buffer.from(`${key} and more`));
-			child.emit("close", 1, null);
+// A taskkill that prints [stream, chunk] pairs in order and exits with 1.
+function orderedTaskkill(pairs) {
+	return () => {
+		const killer = new EventEmitter();
+		killer.stdout = new EventEmitter();
+		killer.stderr = new EventEmitter();
+		setImmediate(() => {
+			for (const [stream, chunk] of pairs) killer[stream].emit("data", chunk);
+			killer.emit("close", 1, null);
 		});
-	const result = await runTests({ dir: ".", command: "x", spawn, redact });
-	assert.equal(result.output.includes("0123456789abcdef"), false);
+		return killer;
+	};
+}
+
+test("a taskkill capture cut after a secret that a stderr chunk interrupted keeps no fragment of it", async () => {
+	const redact = createRedactor({ secrets: [HEX_SECRET] });
+	const pairs = [
+		["stdout", " ".repeat(2000)],
+		["stdout", HEX_SECRET.slice(0, 32)],
+		["stderr", " ".repeat(300)],
+		["stdout", HEX_SECRET.slice(32)],
+	];
+	const result = await defaultKillTree({ pid: 7, kill() {} }, { platform: "win32", spawn: orderedTaskkill(pairs), redact });
+	assert.deepEqual(secretPieces(result.detail), []);
 });
 
-test("a secret split by a chunk of the other stream is still found in its own stream", async () => {
+test("a secret printed half on stdout and half on stderr is one piece in arrival order, and is redacted", async () => {
 	const redact = createRedactor({ secrets: [HEX_SECRET] });
 	const spawn = () =>
 		startedChild((child) => {
-			child.stdout.emit("data", Buffer.from(`a ${HEX_SECRET.slice(0, 32)}`));
-			child.stderr.emit("data", Buffer.from("warning: slow"));
-			child.stdout.emit("data", Buffer.from(`${HEX_SECRET.slice(32)} b`));
+			child.stdout.emit("data", Buffer.from(`${"f".repeat(2050)} ${HEX_SECRET.slice(0, 32)}`));
+			child.stderr.emit("data", Buffer.from(HEX_SECRET.slice(32)));
 			child.emit("close", 1, null);
 		});
 	const result = await runTests({ dir: ".", command: "x", spawn, redact });
 	assert.deepEqual(secretPieces(result.output), []);
-	assert.match(result.output, /a \[redacted\] b/);
+	assert.match(result.output, /\[redacted\]$/);
+});
+
+test("the tail of the output ends with the last thing printed, whichever stream it came on", async () => {
+	const spawn = () =>
+		startedChild((child) => {
+			child.stderr.emit("data", Buffer.from("e".repeat(2048)));
+			child.stdout.emit("data", Buffer.from("final failure"));
+			child.emit("close", 1, null);
+		});
+	const result = await runTests({ dir: ".", command: "x", spawn });
+	assert.ok(result.output.endsWith("final failure"));
 });

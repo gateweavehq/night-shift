@@ -309,3 +309,15 @@ test("an error answer from the API is redacted before it is serialized and cut",
 	assert.ok(error instanceof SpriteEnvError);
 	assert.equal(error.message.includes("01234567"), false);
 });
+
+test("a key after a newline in an API error body is redacted before the body is serialized, on the checkpoint and the task path", async () => {
+	const key = "sk-test-not-a-key-0123456789abcdef";
+	const socket = async () => ({ status: 500, data: { message: `first line\n${key}`, nested: { list: [`x\n${key}`] } } });
+	const env = createSpriteEnv({ run: async () => ({ code: 0, stdout: "", stderr: "" }), socket });
+	const listed = await env.listCheckpoints().catch((e) => e);
+	assert.ok(listed instanceof SpriteEnvError);
+	assert.equal(listed.message.includes("0123456789abcdef"), false);
+	const started = await env.task.start("work", "5m").catch((e) => e);
+	assert.ok(started instanceof SpriteEnvError);
+	assert.equal(started.message.includes("0123456789abcdef"), false);
+});
