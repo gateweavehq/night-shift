@@ -334,14 +334,14 @@ test("the refusal note is posted even when the listing of comments fails", async
 test("two scans interleaved so that the first read before the second merged make one merge and one merged entry", async () => {
 	const { gateway, build } = await asked();
 	gateway.comment(7, "owner", "/merge");
-	// The first scan's list of open issues is held back after it was read.
+	// The first scan has read the ledger of the issue, and is held back there.
 	let release;
 	const gate = new Promise((resolve) => (release = resolve));
 	let held = false;
 	const slow = {
 		call: async (provider, method, path, ...rest) => {
 			const res = await gateway.call(provider, method, path, ...rest);
-			if (method === "GET" && /\/issues\?/.test(path) && !held) {
+			if (method === "GET" && path.includes("/issues/5/comments") && !held) {
 				held = true;
 				await gate;
 			}
