@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { appendFile, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { appendFile, mkdtemp, readdir, readFile, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
@@ -129,5 +129,62 @@ test("lessons.md is rewritten from the journal, so a stale copy heals", async ()
 		await writeFile(journal.lessonsFile, "stale");
 		await journal.replay([]);
 		assert.match(await journal.lessons(), /- real/);
+	});
+});
+
+test("renderLessons never passes the limit, even when what is left is shorter than the clip marker", () => {
+	// The newest lesson leaves 5 bytes: not enough for a line, so the older one is dropped.
+	const tight = renderLessons(["older lesson", "n".repeat(2012)]);
+	assert.ok(Buffer.byteLength(tight) <= MAX_LESSONS_BYTES, `${Buffer.byteLength(tight)} bytes`);
+	assert.doesNotMatch(tight, /older lesson/);
+
+	// Walk the boundary: every size of the newest lesson, with an older one behind it.
+	for (let size = 1900; size <= 2030; size++) {
+		const text = renderLessons(["older lesson", "n".repeat(size)]);
+		assert.ok(Buffer.byteLength(text) <= MAX_LESSONS_BYTES, `size ${size}: ${Buffer.byteLength(text)} bytes`);
+		assert.doesNotMatch(text, /�/);
+	}
+
+	// Five bytes after the header: room for the marker alone is no room at all, so no line is written.
+	assert.equal(renderLessons(["x".repeat(30)], 29 + 5), "# Lessons from earlier runs\n");
+});
+
+test("overlapping replays of the same entries add each comment id once", async () => {
+	await withDir(async (dir) => {
+		const ledger = [entry(1, { lesson: "one" }), entry(2, { lesson: "two" })];
+		// Two journal objects over one directory, as two callers in one process would hold.
+		const a = createJournal({ dir });
+		const b = createJournal({ dir });
+		const results = await Promise.all([a.replay(ledger), b.replay(ledger), a.replay([...ledger, entry(3)]), b.append(entry(1))]);
+		assert.deepEqual((await a.entries()).map((e) => e.commentId), [1, 2, 3]);
+		assert.deepEqual(results.map((r) => (Array.isArray(r) ? r.length : r)), [2, 0, 1, false]);
+		assert.match(await a.lessons(), /- one\n- two\n/);
+	});
+});
+
+test("a failed replay does not block the next one", async () => {
+	await withDir(async (dir) => {
+		const journal = createJournal({ dir });
+		const bad = journal.replay([{ step: "green" }]);
+		const good = journal.replay([entry(1)]);
+		await assert.rejects(bad, /id of its ledger comment/);
+		assert.equal((await good).length, 1);
+	});
+});
+
+test("an identical replay leaves lessons.md alone, and a changed digest replaces it", async () => {
+	await withDir(async (dir) => {
+		const journal = createJournal({ dir });
+		await journal.replay([entry(1, { lesson: "real" })]);
+		const past = new Date("2020-01-01T00:00:00Z");
+		await utimes(journal.lessonsFile, past, past);
+
+		await journal.replay([entry(1, { lesson: "real" })]);
+		assert.equal((await stat(journal.lessonsFile)).mtimeMs, past.getTime(), "an unchanged digest is not rewritten");
+
+		await journal.replay([entry(2, { lesson: "newer" })]);
+		assert.ok((await stat(journal.lessonsFile)).mtimeMs > past.getTime());
+		assert.match(await journal.lessons(), /- newer/);
+		assert.deepEqual((await readdir(dir)).sort(), ["journal.jsonl", "lessons.md"], "no temporary file is left behind");
 	});
 });

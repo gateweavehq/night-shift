@@ -40,6 +40,50 @@ test("checkpoint reads the id from stderr and ignores an id-like word in an echo
 	assert.equal(await createSpriteEnv({ run }).checkpoint(comment), "v7");
 });
 
+test("checkpoint reads the id even when the comment looks like the front of it", async () => {
+	const first = fakeRunner([ok("Checkpoint created: v12\n")]);
+	assert.equal(await createSpriteEnv({ run: first.run }).checkpoint("v1"), "v12");
+	assert.equal(first.calls.length, 1, "no list call is needed");
+
+	const second = fakeRunner([ok("comment: v12\ncreated v13\n")]);
+	assert.equal(await createSpriteEnv({ run: second.run }).checkpoint("v12"), "v13");
+	assert.equal(second.calls.length, 1);
+
+	// When the only id-like text is the echo itself, fall back to the list.
+	const third = fakeRunner([ok("created checkpoint with comment v1\n"), ok("v1  2026-11-27T10:00:00Z  v1\n")]);
+	assert.equal(await createSpriteEnv({ run: third.run }).checkpoint("v1"), "v1");
+	assert.equal(third.calls.length, 2);
+});
+
+test("the fallback matches a comment that ends in a separator", async () => {
+	const { run } = fakeRunner([
+		ok("done\n"),
+		ok("v8  2026-11-27T10:00:00Z  retry-\nv9  2026-11-27T11:00:00Z  retry\nv10  2026-11-27T12:00:00Z  other\n"),
+	]);
+	assert.equal(await createSpriteEnv({ run }).checkpoint("retry-"), "v8");
+});
+
+test("the text list keeps the whole comment and trims only column separators", async () => {
+	const text = [
+		"v1  2026-11-27T10:00:00Z  retry-",
+		"v2 | 2026-11-27T10:01:00Z | -dash first |",
+		"- v3: 2026-11-27T10:02:00Z - spaced - out",
+		"v4  2026-11-27T10:03:00Z  a  double  space",
+		"v5  2026-11-27T10:04:00Z",
+	].join("\n");
+	const rows = await createSpriteEnv({ run: fakeRunner([ok(text)]).run }).listCheckpoints();
+	assert.deepEqual(
+		rows.map((r) => [r.id, r.comment]),
+		[
+			["v1", "retry-"],
+			["v2", "-dash first"],
+			["v3", "spaced - out"],
+			["v4", "a  double  space"],
+			["v5", ""],
+		],
+	);
+});
+
 test("checkpoint lists and takes the newest with the comment when the output has no id", async () => {
 	const { run, calls } = fakeRunner([
 		ok("done\n"),

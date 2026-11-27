@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readFile, readlink, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
@@ -15,12 +15,18 @@ function gitBlobSha(content) {
 /** A tiny in-memory GitHub: just the four Git Data API reads the workspace makes. */
 function fakeGitHub(files, { truncated = false, branchType = "commit", tamper = false } = {}) {
 	const blobs = new Map();
+	const dirs = new Set();
 	const tree = Object.entries(files).map(([filePath, spec]) => {
+		const parts = filePath.split("/");
+		for (let i = 1; i < parts.length; i++) dirs.add(parts.slice(0, i).join("/"));
+		// A submodule is a "commit" entry: GitHub lists it, but there is no blob behind it.
+		if (spec.type === "commit") return { path: filePath, mode: spec.mode ?? "160000", type: "commit", sha: "a".repeat(40) };
 		const content = Buffer.isBuffer(spec.content) ? spec.content : Buffer.from(spec.content);
 		const sha = gitBlobSha(content);
 		blobs.set(sha, content);
 		return { path: filePath, mode: spec.mode ?? "100644", type: "blob", sha, size: spec.size ?? content.length };
 	});
+	for (const dir of dirs) tree.push({ path: dir, mode: "040000", type: "tree", sha: "b".repeat(40) });
 	const calls = [];
 	const base = `/repos/${REPO}`;
 	const gateway = {
@@ -214,4 +220,139 @@ test("it will not build into a directory that already has files", async () => {
 
 test("it rejects a bad repository name", async () => {
 	await assert.rejects(createWorkspace({ gateway: fakeGitHub(sample).gateway, repo: "../etc", dir: "x" }), /not a repository name/);
+});
+
+async function canMakeLinks() {
+	const parent = await mkdtemp(path.join(tmpdir(), "ns-link-probe-"));
+	try {
+		await symlink("target", path.join(parent, "link"));
+		return true;
+	} catch {
+		return false;
+	} finally {
+		await rm(parent, { recursive: true, force: true });
+	}
+}
+
+const linkTree = {
+	"README.md": { content: "# hi\n" },
+	"docs/guide.md": { content: "guide\n" },
+	"link": { content: "README.md", mode: "120000" },
+	"docs/up": { content: "../README.md", mode: "120000" },
+};
+
+// "win32" writes a link as a small file and tells git it is a link; "linux" makes a real link.
+for (const [label, platform] of [["as small files when the disk has no links", "win32"], ["as real links", "linux"]]) {
+	test(`symbolic links are kept as links, ${label}`, async (t) => {
+		if (platform === "linux" && !(await canMakeLinks())) {
+			t.skip("this machine cannot make symbolic links");
+			return;
+		}
+		const { gateway } = fakeGitHub(linkTree);
+		await withDir(async (dir) => {
+			const ws = await createWorkspace({ gateway, repo: REPO, dir, platform });
+			const listing = (await defaultRunGit(["ls-tree", "-r", "HEAD"], { cwd: dir })).toString("utf8");
+			assert.match(listing, /^120000 blob \w+\tlink$/m);
+			assert.match(listing, /^120000 blob \w+\tdocs\/up$/m);
+			assert.match(listing, /^100644 blob \w+\tREADME\.md$/m);
+			if (platform === "linux") {
+				assert.equal(await readlink(path.join(dir, "link")), "README.md");
+				assert.equal((await readlink(path.join(dir, "docs", "up"))).replaceAll("\\", "/"), "../README.md");
+			} else {
+				assert.equal(await readFile(path.join(dir, "link"), "utf8"), "README.md");
+			}
+			assert.deepEqual(await ws.changedFiles(), [], "an untouched link is not a change");
+			assert.equal(await ws.diff(), "");
+
+			// Point the link somewhere else.
+			const link = path.join(dir, "link");
+			if (platform === "linux") {
+				await rm(link);
+				await symlink("docs/guide.md", link);
+			} else {
+				await writeFile(link, "docs/guide.md");
+			}
+			assert.deepEqual(await ws.changedFiles(), [{ path: "link", status: "modified", mode: "120000", content: Buffer.from("docs/guide.md") }]);
+
+			// Delete one: the mode of the link is kept.
+			await rm(path.join(dir, "docs", "up"));
+			const files = await ws.changedFiles();
+			assert.deepEqual(
+				files.map((f) => [f.path, f.status, f.mode]),
+				[
+					["docs/up", "deleted", "120000"],
+					["link", "modified", "120000"],
+				],
+			);
+			assert.equal(files[0].content, null);
+		});
+	});
+}
+
+test("a file turned into a link reports the link text, never what the link points at", async (t) => {
+	if (!(await canMakeLinks())) {
+		t.skip("this machine cannot make symbolic links");
+		return;
+	}
+	const { gateway } = fakeGitHub(sample);
+	await withDir(async (dir) => {
+		const ws = await createWorkspace({ gateway, repo: REPO, dir, platform: "linux" });
+		const outside = path.join(path.dirname(dir), "outside-secret.txt");
+		await writeFile(outside, "OUTSIDE CONTENT");
+		await rm(path.join(dir, "README.md"));
+		// A relative target that leaves the working copy, in the form git stores on every platform.
+		await symlink("../outside-secret.txt", path.join(dir, "README.md"));
+		const file = (await ws.changedFiles()).find((f) => f.path === "README.md");
+		assert.ok(file, "the new link is reported");
+		assert.equal(file.mode, "120000");
+		assert.equal(file.content.toString(), "../outside-secret.txt");
+		assert.doesNotMatch(file.content.toString(), /OUTSIDE CONTENT/);
+	});
+});
+
+test("change content is read from the staged blob, not from the working tree", async () => {
+	const { gateway } = fakeGitHub(sample);
+	await withDir(async (dir) => {
+		const ws = await createWorkspace({
+			gateway,
+			repo: REPO,
+			dir,
+			runGit: async (args, options) => {
+				// Swap the file the moment the content is read: only the staged copy may be used.
+				if (args.includes("cat-file")) await writeFile(path.join(dir, "README.md"), "SWAPPED AFTER STAGING\n");
+				return defaultRunGit(args, options);
+			},
+		});
+		await writeFile(path.join(dir, "README.md"), "# Staged\n");
+		const [file] = await ws.changedFiles();
+		assert.equal(file.content.toString(), "# Staged\n");
+	});
+});
+
+test("a submodule is refused by name, before any blob is fetched", async () => {
+	const { gateway, calls } = fakeGitHub({ ...sample, "vendor/lib": { type: "commit" } });
+	await withDir(async (dir) => {
+		await assert.rejects(createWorkspace({ gateway, repo: REPO, dir }), /vendor\/lib is a submodule \(mode 160000\)/);
+		assert.ok(calls.every((c) => !c.includes("/git/blobs/")));
+	});
+});
+
+test("a mode the workspace cannot keep is refused by name", async () => {
+	await withDir(async (dir) => {
+		await assert.rejects(createWorkspace({ gateway: fakeGitHub({ "odd.txt": { content: "x", mode: "100664" } }).gateway, repo: REPO, dir }), /odd\.txt has the entry type blob and mode 100664/);
+	});
+});
+
+test("a nested repository the coder adds is refused instead of reported as a file", async () => {
+	const { gateway } = fakeGitHub(sample);
+	await withDir(async (dir) => {
+		const ws = await createWorkspace({ gateway, repo: REPO, dir });
+		const nested = path.join(dir, "nested");
+		await mkdir(nested);
+		await writeFile(path.join(nested, "a.txt"), "a");
+		await defaultRunGit(["init", "--quiet"], { cwd: nested });
+		await defaultRunGit(["add", "."], { cwd: nested });
+		await defaultRunGit(["-c", "user.name=x", "-c", "user.email=", "commit", "-qm", "inner"], { cwd: nested });
+		await assert.rejects(ws.changedFiles(), /nested has mode 160000/);
+	});
 });

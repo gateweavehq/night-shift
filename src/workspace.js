@@ -2,13 +2,15 @@
 // forwards the GitHub REST API. A local baseline commit lets `git diff` show what the coder did.
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmod, mkdir, readdir, readFile, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readdir, symlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 
 export const MAX_FILES = 2000;
 export const MAX_BYTES = 50 * 1024 * 1024;
 
 const FETCH_CONCURRENCY = 8;
+const SYMLINK_MODE = "120000";
+const SUPPORTED_MODES = new Set(["100644", "100755", SYMLINK_MODE]);
 
 export class WorkspaceError extends Error {
 	constructor(message) {
@@ -108,8 +110,20 @@ export async function createWorkspace({ gateway, repo, dir, branch = "main", run
 	const tree = await get(`/git/trees/${treeSha}?recursive=1`);
 	if (tree.truncated) throw new WorkspaceError("the repository tree is truncated by GitHub: the repository is too large for Night Shift");
 
-	// Symlinks (120000) are written as plain files holding the link target. Submodules (commit) are skipped.
-	const blobs = (tree.tree ?? []).filter((entry) => entry.type === "blob");
+	// Regular files (100644, 100755) and symbolic links (120000) are copied as they are. Anything else
+	// would be changed or dropped on the way, so it is refused by name instead.
+	const blobs = [];
+	for (const entry of tree.tree ?? []) {
+		if (entry.type === "tree") continue;
+		checkPath(entry.path);
+		if (entry.type === "commit") {
+			throw new WorkspaceError(`${entry.path} is a submodule (mode ${entry.mode}), which Night Shift cannot copy`);
+		}
+		if (entry.type !== "blob" || !SUPPORTED_MODES.has(entry.mode)) {
+			throw new WorkspaceError(`${entry.path} has the entry type ${String(entry.type)} and mode ${String(entry.mode)}, which Night Shift cannot copy`);
+		}
+		blobs.push(entry);
+	}
 	if (blobs.length > MAX_FILES) {
 		throw new WorkspaceError(`the repository has ${blobs.length} files, more than the limit of ${MAX_FILES}`);
 	}
@@ -117,27 +131,55 @@ export async function createWorkspace({ gateway, repo, dir, branch = "main", run
 	if (totalBytes > MAX_BYTES) {
 		throw new WorkspaceError(`the repository is ${totalBytes} bytes, more than the limit of ${MAX_BYTES}`);
 	}
-	for (const entry of blobs) checkPath(entry.path);
 
+	const links = [];
 	await mapLimit(blobs, FETCH_CONCURRENCY, async (entry) => {
 		const blob = await get(`/git/blobs/${entry.sha}`);
 		const content = blob.encoding === "base64" ? Buffer.from(blob.content ?? "", "base64") : Buffer.from(blob.content ?? "", "utf8");
 		if (blobSha(content) !== entry.sha) throw new WorkspaceError(`blob ${entry.sha} for ${entry.path} did not arrive intact`);
+		if (entry.mode === SYMLINK_MODE) {
+			links.push({ entry, content });
+			return;
+		}
 		const target = path.join(root, ...entry.path.split("/"));
 		await mkdir(path.dirname(target), { recursive: true });
 		await writeFile(target, content);
 		if (entry.mode === "100755") await chmod(target, 0o755);
 	});
 
+	// Links come last: a link never takes the place of a directory that a file needs. Where the disk
+	// cannot hold a link (Windows), the file holds the link text and git is told it is a link.
+	const nativeLinks = platform !== "win32";
+	for (const { entry, content } of links) {
+		const target = path.join(root, ...entry.path.split("/"));
+		await mkdir(path.dirname(target), { recursive: true });
+		if (nativeLinks) {
+			const linkText = content.toString("utf8");
+			if (linkText === "" || linkText.includes("\0")) throw new WorkspaceError(`${entry.path} is a symbolic link with an empty or unusable target`);
+			await symlink(linkText, target);
+		} else {
+			await writeFile(target, content);
+		}
+	}
+
 	const git = (args, options = {}) => runGit([...GIT_SETTINGS, ...args], { cwd: root, ...options });
 
 	await git(["init", "--quiet"]);
-	// A Windows disk has no executable bit, so git ignores file modes there. Keep the bit in the index.
-	if (platform !== "win32") await git(["config", "core.fileMode", "true"]);
+	// A Windows disk has no executable bit and no links, so git must keep both in the index instead
+	// of reading them from the files.
+	await git(["config", "core.fileMode", nativeLinks ? "true" : "false"]);
+	await git(["config", "core.symlinks", nativeLinks ? "true" : "false"]);
 	await git(["add", "--all", "--force"]);
 	const executable = blobs.filter((entry) => entry.mode === "100755").map((entry) => entry.path);
 	if (executable.length > 0) {
 		await git(["update-index", "--chmod=+x", "-z", "--stdin"], { input: `${executable.join("\0")}\0` });
+	}
+	if (links.length > 0) {
+		// `git add` took a plain file for a link on Windows, so record the link itself. The target text
+		// is written as a blob first, so the entry points at an object that exists.
+		for (const { content } of links) await git(["hash-object", "-w", "--no-filters", "--stdin"], { input: content });
+		const lines = links.map(({ entry }) => `${SYMLINK_MODE} ${entry.sha}\t${entry.path}\0`);
+		await git(["update-index", "--add", "-z", "--index-info"], { input: lines.join("") });
 	}
 	await git(["commit", "--quiet", "--allow-empty", "--no-verify", "-m", `baseline ${commitSha}`]);
 	const baseSha = (await git(["rev-parse", "HEAD"])).toString("utf8").trim();
@@ -148,9 +190,11 @@ export async function createWorkspace({ gateway, repo, dir, branch = "main", run
 		await git(["add", "--all"]);
 	}
 
+	// Content comes from the staged blob, never from the working tree: a path the coder turned into a
+	// link must not make us read whatever the link points at.
 	async function changedFiles() {
 		await stage();
-		const raw = (await git(["diff", "--cached", "--raw", "-z", "--no-renames", "--no-ext-diff", baseSha])).toString("utf8");
+		const raw = (await git(["diff", "--cached", "--raw", "-z", "--no-renames", "--no-ext-diff", "--no-abbrev", baseSha])).toString("utf8");
 		const fields = raw.split("\0");
 		const files = [];
 		for (let i = 0; i + 1 < fields.length; i += 2) {
@@ -158,18 +202,22 @@ export async function createWorkspace({ gateway, repo, dir, branch = "main", run
 			const filePath = fields[i + 1];
 			// ":oldmode newmode oldsha newsha status"
 			const parts = meta.replace(/^:/, "").split(" ");
-			const [oldMode, newMode] = parts;
+			const [oldMode, newMode, , newSha] = parts;
 			const code = parts[4]?.[0];
 			if (!filePath) continue;
+			const mode = code === "D" ? oldMode : newMode;
+			if (!SUPPORTED_MODES.has(mode)) {
+				throw new WorkspaceError(`${filePath} has mode ${mode}, which Night Shift cannot send (a submodule or a nested repository?)`);
+			}
 			if (code === "D") {
-				files.push({ path: filePath, status: "deleted", mode: oldMode === "100755" ? "100755" : "100644", content: null });
+				files.push({ path: filePath, status: "deleted", mode, content: null });
 				continue;
 			}
 			files.push({
 				path: filePath,
 				status: code === "A" ? "added" : "modified",
-				mode: newMode === "100755" ? "100755" : "100644",
-				content: await readFile(path.join(root, ...filePath.split("/"))),
+				mode,
+				content: await git(["cat-file", "blob", newSha]),
 			});
 		}
 		return files;

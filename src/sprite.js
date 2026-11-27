@@ -66,6 +66,26 @@ function describe(result) {
 	return text === "" ? `exit code ${result.code}` : text.slice(-500);
 }
 
+function escapeRegExp(text) {
+	return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/**
+ * The id a `checkpoints create` call printed. The CLI may echo the comment, and a comment can hold
+ * text like "v2" or "v1", so each echo is blanked out as a whole token first: the comment "v1" must
+ * not eat the front of "v12". Returns null when the output names no id.
+ */
+function readCreatedId(stdout, stderr, comment) {
+	let output = `${stdout}\n${stderr}`;
+	for (const echoed of new Set([comment, comment.trim()])) {
+		const before = /^\w/.test(echoed) ? "(?<!\\w)" : "";
+		const after = /\w$/.test(echoed) ? "(?!\\w)" : "";
+		output = output.replace(new RegExp(`${before}${escapeRegExp(echoed)}${after}`, "g"), " ");
+	}
+	const found = [...output.matchAll(ID_IN_TEXT)];
+	return found.length > 0 ? `v${found[found.length - 1][1]}` : null;
+}
+
 function parseCheckpointList(text) {
 	const trimmed = text.trim();
 	if (trimmed === "") return [];
@@ -81,16 +101,22 @@ function parseCheckpointList(text) {
 			.filter((row) => ID.test(row.id));
 	}
 	// Plain text: one checkpoint per line, with the id first. The exact layout is not documented,
-	// so read it loosely.
+	// so read it loosely. The comment is what is left after the id and the date, with only column
+	// separators trimmed: a comment such as "retry-" must come back as it was written.
 	const rows = [];
 	for (const line of trimmed.split(/\r?\n/)) {
 		const anchored = /^\s*(?:[*-]\s+)?(v\d+)\b/.exec(line);
-		const id = anchored ? anchored[1] : (/\b(v\d+)\b/.exec(line)?.[1] ?? null);
-		if (!id) continue;
-		const date = DATE_IN_TEXT.exec(line)?.[0] ?? "";
-		let rest = line.replace(id, " ");
+		const found = anchored ?? /\b(v\d+)\b/.exec(line);
+		if (!found) continue;
+		const id = found[1];
+		const at = found.index + found[0].length - id.length;
+		let rest = `${anchored ? "" : line.slice(0, at)} ${line.slice(at + id.length)}`;
+		const date = DATE_IN_TEXT.exec(rest)?.[0] ?? "";
 		if (date) rest = rest.replace(date, " ");
-		const comment = rest.replace(/^[\s|:,-]+|[\s|:,-]+$/g, "").replace(/^(["'])(.*)\1$/, "$2");
+		const comment = rest
+			.replace(/^(?:\s*[|,:-](?=\s))*\s*/, "")
+			.replace(/(?:\s+\|)*\s*$/, "")
+			.replace(/^(["'])(.*)\1$/, "$2");
 		rows.push({ id, comment, createdAt: date });
 	}
 	return rows;
@@ -126,10 +152,8 @@ export function createSpriteEnv({ run = defaultRun, socket = defaultSocket, comm
 	async function checkpoint(comment) {
 		if (typeof comment !== "string" || comment.trim() === "") throw new SpriteEnvError("a checkpoint needs a comment");
 		const { stdout, stderr } = await cli(["checkpoints", "create", "--comment", comment]);
-		// The CLI may echo the comment, and a comment can hold text like "v2": look past it.
-		const output = `${stdout}\n${stderr}`.split(comment).join(" ");
-		const found = [...output.matchAll(ID_IN_TEXT)];
-		if (found.length > 0) return `v${found[found.length - 1][1]}`;
+		const created = readCreatedId(stdout, stderr, comment);
+		if (created !== null) return created;
 		// The output named no id, so take the newest checkpoint that carries our comment.
 		const matches = (await listCheckpoints()).filter((row) => row.comment === comment || row.comment === comment.trim());
 		if (matches.length === 0) throw new SpriteEnvError("the checkpoint was created but its id could not be found");

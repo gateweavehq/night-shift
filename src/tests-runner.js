@@ -49,8 +49,9 @@ async function detect(dir) {
 			// A broken package.json is the coder's problem to find, not ours.
 		}
 		const script = pkg?.scripts?.test;
-		// `npm init` writes a stub that always fails. It is not a real test script.
-		if (typeof script === "string" && script.trim() !== "" && !/no test specified/.test(script)) return "npm test";
+		// A declared script wins, even the failing stub `npm init` writes: that failure is the
+		// repository's own answer, and quietly running another tool instead would hide it.
+		if (typeof script === "string" && script.trim() !== "") return "npm test";
 	}
 	const pythonMarkers = ["pytest.ini", "conftest.py", "tox.ini", "setup.cfg", "setup.py", "pyproject.toml"];
 	for (const marker of pythonMarkers) {
@@ -91,25 +92,95 @@ export async function chooseTestCommand({ dir, journal }) {
 	return { command: detected, source: "detected" };
 }
 
-/** Ends a process and everything it started. Windows has no process groups, so it asks taskkill. */
-export function defaultKillTree(child, { platform = process.platform, spawn = nodeSpawn } = {}) {
-	if (child.pid === undefined) return;
+export const KILL_GRACE_MS = 2000;
+const TASKKILL_TIMEOUT_MS = 10_000;
+
+/**
+ * Ends a process and everything it started, and says whether that worked: it resolves with
+ * `{ confirmed: true }`, or `{ confirmed: false, detail }` when the tree may still be running.
+ *
+ * Windows has no process groups, so it asks taskkill and checks its exit code. The root pid is read
+ * at launch (it is what taskkill walks the tree from), so this cannot find children of a root that
+ * already exited: taskkill then reports "not found" and that is returned as unconfirmed.
+ *
+ * @param {{ pid?: number, kill: Function }} child
+ * @param {{ platform?: string, spawn?: typeof nodeSpawn, taskkillTimeoutMs?: number }} [options]
+ * @returns {Promise<{ confirmed: boolean, detail?: string }>}
+ */
+export function defaultKillTree(child, { platform = process.platform, spawn = nodeSpawn, taskkillTimeoutMs = TASKKILL_TIMEOUT_MS } = {}) {
+	const pid = child.pid;
+	if (pid === undefined) return Promise.resolve({ confirmed: false, detail: "the process never started, so there is no process id to stop" });
 	if (platform === "win32") {
-		const killer = spawn("taskkill", ["/pid", String(child.pid), "/T", "/F"], { stdio: "ignore", windowsHide: true });
-		killer.on("error", () => child.kill());
-		return;
+		return new Promise((resolve) => {
+			let done = false;
+			let timer;
+			let output = "";
+			const settle = (result) => {
+				if (done) return;
+				done = true;
+				clearTimeout(timer);
+				// Whatever taskkill did, stop the shell itself too. Cleanup stays unconfirmed unless taskkill said so.
+				if (!result.confirmed) {
+					try {
+						child.kill();
+					} catch {
+						// Already gone.
+					}
+				}
+				resolve(result);
+			};
+			let killer;
+			try {
+				killer = spawn("taskkill", ["/pid", String(pid), "/T", "/F"], { stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
+			} catch (error) {
+				settle({ confirmed: false, detail: `taskkill could not start: ${error.message}` });
+				return;
+			}
+			const collect = (chunk) => {
+				if (output.length < 2000) output += String(chunk);
+			};
+			killer.stdout?.on("data", collect);
+			killer.stderr?.on("data", collect);
+			killer.on("error", (error) => settle({ confirmed: false, detail: `taskkill could not start: ${error.message}` }));
+			killer.on("close", (code) => {
+				if (code === 0) {
+					settle({ confirmed: true });
+					return;
+				}
+				const text = output.replace(/\s+/g, " ").trim().slice(0, 200);
+				settle({ confirmed: false, detail: `taskkill exited with code ${code}${text ? `: ${text}` : ""}` });
+			});
+			timer = setTimeout(() => {
+				try {
+					killer.kill();
+				} catch {
+					// Nothing more to do.
+				}
+				settle({ confirmed: false, detail: `taskkill did not finish within ${taskkillTimeoutMs} ms` });
+			}, taskkillTimeoutMs);
+		});
 	}
 	try {
 		// The child leads its own process group (see `detached` below), so a negative pid reaches all of it.
-		process.kill(-child.pid, "SIGKILL");
-	} catch {
-		child.kill("SIGKILL");
+		process.kill(-pid, "SIGKILL");
+		return Promise.resolve({ confirmed: true });
+	} catch (error) {
+		// No such group: it is already gone.
+		if (error.code === "ESRCH") return Promise.resolve({ confirmed: true });
+		try {
+			child.kill("SIGKILL");
+		} catch {
+			// Already gone.
+		}
+		return Promise.resolve({ confirmed: false, detail: `could not signal the process group: ${error.message}` });
 	}
 }
 
 /**
  * Runs the repository's tests. Resolves with the exit code, the duration and the last 2 KB of
- * output. After a timeout `exitCode` is null and `timedOut` is true.
+ * output. After a timeout `exitCode` is null and `timedOut` is true, and `cleanup` says whether the
+ * process tree was confirmed stopped: `{ confirmed: true }`, or `{ confirmed: false, detail }`, in
+ * which case the output also says so. Without a timeout `cleanup` is null.
  *
  * @param {object} options
  * @param {string} options.dir
@@ -117,7 +188,9 @@ export function defaultKillTree(child, { platform = process.platform, spawn = no
  * @param {number} [options.timeoutMs]
  * @param {string} [options.command] skips the choice when given
  * @param {typeof nodeSpawn} [options.spawn]
- * @param {(child: object) => void} [options.killTree]
+ * @param {(child: object) => (void | { confirmed: boolean, detail?: string } | Promise<void | { confirmed: boolean, detail?: string }>)} [options.killTree]
+ *   stops the tree. A result of `{ confirmed: false }`, or a throw, is reported as a cleanup failure.
+ * @param {number} [options.graceMs] how long to wait for the child to close after the kill
  * @param {() => number} [options.now] milliseconds
  * @param {NodeJS.ProcessEnv} [options.env]
  */
@@ -128,6 +201,7 @@ export async function runTests({
 	command,
 	spawn = nodeSpawn,
 	killTree = defaultKillTree,
+	graceMs = KILL_GRACE_MS,
 	now = Date.now,
 	env = process.env,
 }) {
@@ -138,18 +212,20 @@ export async function runTests({
 		let tail = Buffer.alloc(0);
 		let timedOut = false;
 		let settled = false;
+		let closed = false;
+		let cleanup = null;
 		let timer;
-		let grace;
+		let onClosed = () => {};
 
 		const finish = (exitCode, extra = "") => {
 			if (settled) return;
 			settled = true;
+			clearTimeout(timer);
 			if (timedOut) {
 				exitCode = null;
 				extra = `timed out after ${timeoutMs} ms`;
+				if (cleanup && !cleanup.confirmed) extra += `\ncould not confirm that the test processes ended: ${cleanup.detail}`;
 			}
-			clearTimeout(timer);
-			clearTimeout(grace);
 			let output = tail.toString("utf8").replace(/^�+/, "");
 			if (extra) output = `${output}${output.endsWith("\n") || output === "" ? "" : "\n"}${extra}`;
 			resolve({
@@ -157,6 +233,7 @@ export async function runTests({
 				source: chosen.source,
 				exitCode,
 				timedOut,
+				cleanup,
 				durationMs: Math.max(0, now() - startedAt),
 				output: Buffer.from(output, "utf8").subarray(-OUTPUT_TAIL_BYTES).toString("utf8").replace(/^�+/, ""),
 			});
@@ -176,14 +253,38 @@ export async function runTests({
 		}
 		child.stdout?.on("data", collect);
 		child.stderr?.on("data", collect);
-		child.on("error", (error) => finish(null, `could not start the tests: ${error.message}`));
-		child.on("close", (code, signal) => finish(code ?? (signal ? null : 1)));
+		child.on("error", (error) => {
+			if (!timedOut) finish(null, `could not start the tests: ${error.message}`);
+		});
+		child.on("close", (code, signal) => {
+			closed = true;
+			onClosed();
+			// After a timeout the result waits for the kill to be confirmed.
+			if (!timedOut) finish(code ?? (signal ? null : 1));
+		});
 
-		timer = setTimeout(() => {
+		timer = setTimeout(async () => {
 			timedOut = true;
-			killTree(child);
-			// A grandchild may hold the pipes open, so do not wait for "close" forever.
-			grace = setTimeout(() => finish(null, `timed out after ${timeoutMs} ms`), 2000);
+			let killed;
+			try {
+				killed = (await killTree(child)) ?? { confirmed: true };
+			} catch (error) {
+				killed = { confirmed: false, detail: `the kill failed: ${error.message}` };
+			}
+			// A grandchild may hold the pipes open, so wait for "close" only for a while.
+			if (!closed) {
+				await new Promise((done) => {
+					const wait = setTimeout(done, graceMs);
+					onClosed = () => {
+						clearTimeout(wait);
+						done();
+					};
+				});
+			}
+			if (!killed.confirmed) cleanup = { confirmed: false, detail: killed.detail ?? "the kill was not confirmed" };
+			else if (!closed) cleanup = { confirmed: false, detail: `the process was still open ${graceMs} ms after the kill` };
+			else cleanup = { confirmed: true };
+			finish(null);
 		}, timeoutMs);
 	});
 }
