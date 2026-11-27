@@ -159,11 +159,14 @@ export async function claimIssue({ github, login, number, retry, log, token = ne
 				const window = await github.listComments(number, { since });
 				if (findOwnPost(window, { login, step: "claimed", token })) {
 					// Saved by an earlier try of this call. The window only deduplicates: the entries returned are the
-					// whole ledger, as on a first try, and a finished issue is still not ours to log a claim on. Our claim
-					// is added from the window if a page shift hid it from the full read.
+					// whole ledger, as on a first try, and the final-state check runs on that full read. A page shift can
+					// hide our claim from the full read: then only the claim with our token is restored from the window,
+					// in comment order. No other window entry is copied.
 					const entries = readLedger(await github.listComments(number), { login });
-					for (const entry of readLedger(window, { login })) {
-						if (!entries.some((known) => known.commentId === entry.commentId)) entries.push(entry);
+					const ours = readLedger(window, { login }).find((entry) => entry.step === "claimed" && entry.post === token);
+					if (ours && !entries.some((known) => known.commentId === ours.commentId)) {
+						const at = entries.findIndex((known) => known.commentId > ours.commentId);
+						entries.splice(at === -1 ? entries.length : at, 0, ours);
 					}
 					if (isFinal(entries)) return { posted: false, entries };
 					// Its failure kept the log line from being written.

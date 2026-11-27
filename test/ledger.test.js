@@ -123,6 +123,75 @@ ${marker("merged", { pr: 1 })}` }) };
 	assert.equal(claimedLines(w.lines).length, 0);
 });
 
+// A GitHub whose window read (the `since` query) serves the recent comments, and after which `afterWindow` runs.
+function windowWorld() {
+	const w = claimWorld();
+	const github = {
+		...w.github,
+		createComment: async (...args) => {
+			try {
+				return await w.github.createComment(...args);
+			} finally {
+				w.afterCreate?.();
+			}
+		},
+		listComments: async (number, options) => {
+			const all = await w.github.listComments(number);
+			if (!options?.since) return all;
+			const recent = all.filter((c) => c.id > 1);
+			w.afterWindow?.();
+			return recent;
+		},
+	};
+	const claim = () => claimIssue({ github, login: bot.login, number: 5, retry: { delays: [0], sleep: async () => {} }, log: w.log, token: TOKEN_A });
+	return { ...w, claim, hide: (fn) => { w.afterWindow = fn; }, afterSave: (fn) => { w.afterCreate = fn; } };
+}
+
+const oldGreen = { id: 1, user: { login: bot.login }, body: `Old.
+
+${marker("green", { attempt: 1 })}` };
+const finalMarker = (id) => ({ id, user: { login: bot.login }, body: `Gave up.
+
+${marker("gave-up", {})}` });
+
+test("a final marker removed between the window read and the full read is not carried over: the claim is logged, the ledger is the full read", async () => {
+	const w = windowWorld();
+	w.comments.push(oldGreen);
+	w.next.mode = "lost";
+	// The window read sees the final marker; it is deleted before the full read.
+	w.hide(() => {
+		const at = w.comments.findIndex((c) => c.id === 3);
+		if (at !== -1) w.comments.splice(at, 1);
+	});
+	// Someone's final marker lands right after our claim is saved.
+	w.afterSave(() => w.comments.push(finalMarker(3)));
+	const result = await w.claim();
+	assert.equal(result.posted, true);
+	assert.deepEqual(result.entries.map((entry) => entry.step), ["green", "claimed"]);
+	assert.equal(claimedLines(w.lines).length, 1);
+});
+
+test("a claim hidden from the full read is restored from the window in comment order, and nothing else is", async () => {
+	const w = windowWorld();
+	w.comments.push(oldGreen);
+	w.next.mode = "lost";
+	const origList = w.github.listComments;
+	const github = {
+		...w.github,
+		listComments: async (number, options) => {
+			const all = await origList(number, options);
+			if (options?.since) return [...all, { id: 7, user: { login: bot.login }, body: `Other.
+
+${marker("checkpoint", { id: "x" })}` }];
+			return all.filter((c) => !/"claimed"/.test(c.body));
+		},
+	};
+	const result = await claimIssue({ github, login: bot.login, number: 5, retry: { delays: [0], sleep: async () => {} }, log: w.log, token: TOKEN_A });
+	assert.equal(result.posted, true);
+	assert.deepEqual(result.entries.map((entry) => entry.step), ["green", "claimed"]);
+	assert.equal(claimedLines(w.lines).length, 1);
+});
+
 test("a claim saved by another claimant while ours failed is not adopted: one comment, one log line, not posted", async () => {
 	const w = claimWorld();
 	w.next.mode = "race";
