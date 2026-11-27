@@ -2,7 +2,7 @@
 import { spawn as nodeSpawn } from "node:child_process";
 import { readFile, readdir } from "node:fs/promises";
 import path from "node:path";
-import { overlapFor } from "./log.js";
+import { boundedRedacted, overlapFor } from "./log.js";
 
 export const DEFAULT_TIMEOUT_MS = 10 * 60 * 1000;
 export const OUTPUT_TAIL_BYTES = 2048;
@@ -108,7 +108,7 @@ const TASKKILL_TIMEOUT_MS = 10_000;
  * @param {{ platform?: string, spawn?: typeof nodeSpawn, taskkillTimeoutMs?: number }} [options]
  * @returns {Promise<{ confirmed: boolean, detail?: string }>}
  */
-export function defaultKillTree(child, { platform = process.platform, spawn = nodeSpawn, taskkillTimeoutMs = TASKKILL_TIMEOUT_MS } = {}) {
+export function defaultKillTree(child, { platform = process.platform, spawn = nodeSpawn, taskkillTimeoutMs = TASKKILL_TIMEOUT_MS, redact = (text) => text } = {}) {
 	const pid = child.pid;
 	if (pid === undefined) return Promise.resolve({ confirmed: false, detail: "the process never started, so there is no process id to stop" });
 	if (platform === "win32") {
@@ -148,8 +148,9 @@ export function defaultKillTree(child, { platform = process.platform, spawn = no
 					settle({ confirmed: true });
 					return;
 				}
-				const text = output.replace(/\s+/g, " ").trim().slice(0, 200);
-				settle({ confirmed: false, detail: `taskkill exited with code ${code}${text ? `: ${text}` : ""}` });
+				const text = output.replace(/\s+/g, " ").trim();
+				const shown = boundedRedacted(text, { limit: 200, redact, side: "head", partial: false });
+				settle({ confirmed: false, detail: `taskkill exited with code ${code}${shown ? `: ${shown}` : ""}` });
 			});
 			timer = setTimeout(() => {
 				try {
@@ -289,7 +290,7 @@ export async function runTests({
 			timedOut = true;
 			let killed;
 			try {
-				killed = (await killTree(child)) ?? { confirmed: true };
+				killed = (await killTree(child, { redact })) ?? { confirmed: true };
 			} catch (error) {
 				killed = { confirmed: false, detail: `the kill failed: ${error.message}` };
 			}

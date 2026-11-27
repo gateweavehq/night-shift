@@ -1,6 +1,8 @@
 // A small chat client for the model connector. It speaks OpenAI-style chat/completions through the
 // injected gateway, so it holds no key and needs no network in tests.
 
+import { boundedRedacted, redactKeyShapes } from "./log.js";
+
 export class ModelError extends Error {
 	constructor(message, { status } = {}) {
 		super(message);
@@ -15,9 +17,10 @@ function isRetryable(status) {
 	return status === 429 || (status >= 500 && status <= 599);
 }
 
-function describeFailure(res) {
+function describeFailure(res, redact) {
 	const message = res.data?.error?.message;
-	const detail = typeof message === "string" ? `: ${message.slice(0, 200)}` : "";
+	// Redacted whole before the cut, so the cut cannot leave the start of a secret.
+	const detail = typeof message === "string" ? `: ${boundedRedacted(message, { limit: 200, redact, side: "head", partial: false })}` : "";
 	return `model call failed with status ${res.status}${detail}`;
 }
 
@@ -25,10 +28,11 @@ function describeFailure(res) {
  * @param {object} options
  * @param {{ call: Function }} options.gateway
  * @param {number} [options.timeoutMs] per request, default 60 seconds
+ * @param {(text: string) => string} [options.redact] cleans an error message from the model before it is cut
  * @param {number} [options.retryDelayMs] pause before the one retry
  * @param {(ms: number) => Promise<void>} [options.sleep]
  */
-export function createModelClient({ gateway, timeoutMs = 60_000, retryDelayMs = 1000, sleep = defaultSleep } = {}) {
+export function createModelClient({ gateway, timeoutMs = 60_000, retryDelayMs = 1000, sleep = defaultSleep, redact = redactKeyShapes } = {}) {
 	if (!gateway) throw new TypeError("createModelClient needs a gateway");
 
 	// The gateway gets the timeout too, but a stuck gateway must not hang the run, so we also race it.
@@ -63,7 +67,7 @@ export function createModelClient({ gateway, timeoutMs = 60_000, retryDelayMs = 
 			await sleep(retryDelayMs);
 			res = await post(body);
 		}
-		if (res.status < 200 || res.status > 299) throw new ModelError(describeFailure(res), { status: res.status });
+		if (res.status < 200 || res.status > 299) throw new ModelError(describeFailure(res, redact), { status: res.status });
 		const content = res.data?.choices?.[0]?.message?.content;
 		if (typeof content !== "string") throw new ModelError("model reply had no message content", { status: res.status });
 		let json;

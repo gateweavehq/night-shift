@@ -3,6 +3,7 @@
 import { execFile } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import http from "node:http";
+import { boundedRedacted, redactKeyShapes } from "./log.js";
 
 export class SpriteEnvError extends Error {
 	constructor(message) {
@@ -67,9 +68,9 @@ function compareIds(a, b) {
 	return x < y ? -1 : x > y ? 1 : 0;
 }
 
-function describe(result) {
+function describe(result, redact) {
 	const text = (result.stderr || result.stdout || "").trim();
-	return text === "" ? `exit code ${result.code}` : text.slice(-500);
+	return text === "" ? `exit code ${result.code}` : boundedRedacted(text, { limit: 500, redact, side: "tail", partial: false });
 }
 
 /**
@@ -77,14 +78,16 @@ function describe(result) {
  * @param {(file: string, args: string[]) => Promise<{code: number, stdout: string, stderr: string}>} [deps.run]
  * @param {(request: {method: string, path: string, body?: object}) => Promise<{status: number, data: any}>} [deps.socket]
  * @param {string} [deps.command] the CLI to run
+ * @param {(text: string) => string} [deps.redact] cleans CLI output and API answers before they are cut into an error
  * @param {string} [deps.defaultExpire] how long a task holds the Sprite when no expiry is given
  */
-export function createSpriteEnv({ run = defaultRun, socket = defaultSocket, command = "sprite-env", defaultExpire = "5m" } = {}) {
+export function createSpriteEnv({ run = defaultRun, socket = defaultSocket, command = "sprite-env", defaultExpire = "5m", redact = redactKeyShapes } = {}) {
+	const cut = (text, limit, side = "head") => boundedRedacted(text, { limit, redact, side, partial: false });
 	const expiries = new Map();
 
 	async function cli(args) {
 		const result = await run(command, args);
-		if (result.code !== 0) throw new SpriteEnvError(`${command} ${args.slice(0, 2).join(" ")} failed: ${describe(result)}`);
+		if (result.code !== 0) throw new SpriteEnvError(`${command} ${args.slice(0, 2).join(" ")} failed: ${describe(result, redact)}`);
 		return result;
 	}
 
@@ -94,7 +97,7 @@ export function createSpriteEnv({ run = defaultRun, socket = defaultSocket, comm
 		const { status, data } = await socket({ method: "GET", path: "/v1/checkpoints" });
 		if (status < 200 || status >= 300) {
 			const detail = typeof data === "string" ? data : JSON.stringify(data ?? "");
-			throw new SpriteEnvError(`checkpoints API GET /v1/checkpoints answered ${status}: ${detail.slice(0, 300)}`);
+			throw new SpriteEnvError(`checkpoints API GET /v1/checkpoints answered ${status}: ${cut(detail, 300)}`);
 		}
 		if (!Array.isArray(data) || data.some((row) => row === null || typeof row !== "object" || typeof row.id !== "string")) {
 			throw new SpriteEnvError("the checkpoint list is not an array of objects with a string id");
@@ -123,7 +126,7 @@ export function createSpriteEnv({ run = defaultRun, socket = defaultSocket, comm
 		// the newest, whatever order the list came in.
 		const matches = rows.filter((row) => row.comment === tagged);
 		if (matches.length === 0) {
-			const output = `${created.stdout}${created.stderr}`.trim().slice(0, 500);
+			const output = cut(`${created.stdout}${created.stderr}`.trim(), 500);
 			throw new SpriteEnvError(`the checkpoint was created but its id could not be found in the list. Create output: ${output}`);
 		}
 		return matches.reduce((best, row) => (compareIds(row.id, best.id) > 0 ? row : best)).id;
@@ -140,7 +143,7 @@ export function createSpriteEnv({ run = defaultRun, socket = defaultSocket, comm
 		if (status === 404 && allowMissing) return;
 		if (status < 200 || status >= 300) {
 			const detail = typeof data === "string" ? data : JSON.stringify(data ?? "");
-			throw new SpriteEnvError(`tasks API ${method} ${path} answered ${status}: ${detail.slice(0, 300)}`);
+			throw new SpriteEnvError(`tasks API ${method} ${path} answered ${status}: ${cut(detail, 300)}`);
 		}
 	}
 

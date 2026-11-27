@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { createRedactor } from "../src/log.js";
 import { createModelClient } from "../src/models.js";
 import { assertFamilies, createReader, cutDiff, MAX_DIFF_BYTES } from "../src/reader.js";
 import { hasBannedWords, stripBannedWords } from "../src/words-guard.js";
@@ -160,3 +161,29 @@ test("the words guard catches spellings with markup or punctuation inside", () =
 	assert.equal(hasBannedWords("a logistics team"), false);
 	assert.equal(hasBannedWords("the proof of the approach"), false);
 });
+
+// ---- redaction comes before the diff cut ----
+
+const SECRET = Array.from({ length: 64 }, (_, i) => "0123456789abcdef"[(i * i + 3 * i + (i >> 3)) % 16]).join("");
+const KEY = "sk-test-not-a-key-Q7Zk9Xw2Lp4Rt8Vb";
+const pieces = (token) => Array.from({ length: token.length - 7 }, (_, i) => token.slice(i, i + 8));
+const leakedPieces = (text, token) => pieces(token).filter((piece) => text.includes(piece));
+
+for (const [name, token, redact] of [
+	["a key-shaped token", KEY, undefined],
+	["the webhook secret", SECRET, createRedactor({ secrets: [SECRET] })],
+]) {
+	for (const offset of [1, 8, 20, 32, 63]) {
+		test(`${name} that the ${MAX_DIFF_BYTES} byte diff cut falls inside (offset ${offset}) is not sent to the model`, async () => {
+			const at = Math.min(offset, token.length - 1);
+			const diff = `${"z".repeat(MAX_DIFF_BYTES - at - 1)} ${token} ${"z".repeat(500)}`;
+			const gateway = createScriptedGateway([chatReply({ findings: [], not_checked: "" })]);
+			const models = createModelClient({ gateway, retryDelayMs: 0, sleep: async () => {} });
+			const reader = createReader({ models, model: "test/reader", ...(redact ? { redact } : {}) });
+			await reader.review({ issue: { title: `t ${token}`, body: `b ${token}` }, diff });
+			const sent = JSON.stringify(gateway.calls[0].body);
+			assert.deepEqual(leakedPieces(sent, token), []);
+			assert.match(JSON.parse(gateway.calls[0].body.messages[1].content).diff, /cut here/);
+		});
+	}
+}

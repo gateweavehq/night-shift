@@ -9,6 +9,8 @@ import { main } from "../bin/night-shift.js";
 import { createCoder } from "../src/coder/index.js";
 import { commitAndOpenPullRequest } from "../src/commit.js";
 import { createJournal } from "../src/journal.js";
+import { createModelClient } from "../src/models.js";
+import { createReader, MAX_DIFF_BYTES } from "../src/reader.js";
 import { marker, readLedger } from "../src/ledger.js";
 import { createLog, createRedactor } from "../src/log.js";
 import { runTests as realRunTests, OUTPUT_TAIL_BYTES } from "../src/tests-runner.js";
@@ -1159,3 +1161,76 @@ test("a red fix round makes no extra reader call", async () => {
 		assert.equal(world.ledger(1).filter((e) => e.step === "review").length, 1);
 	});
 });
+
+// ---- one sweep: the webhook secret across every cut, nothing reaches GitHub, the model or the log ----
+
+for (const offset of [1, 32, 63]) {
+	test(`the webhook secret across every cut (offset ${offset}) reaches no GitHub call, no model call and no log line`, async () => {
+		const redact = createRedactor({ secrets: [HEX_SECRET] });
+		const cutTitle = `${"z".repeat(200 - offset)}${HEX_SECRET} tail`;
+		// The first change the reader sees holds the secret where the 60 KiB diff cut falls. The fake diff starts with
+		// a header line for the file, then its content.
+		const header = "--- src/app.js (modified)\n";
+		const leaky = `${"z".repeat(MAX_DIFF_BYTES - header.length - offset - 1)} ${HEX_SECRET} ${"z".repeat(300)}\n`;
+
+		const captured = [];
+		const lines = [];
+		const log = createLog({ secrets: [HEX_SECRET], write: (line) => lines.push(line) });
+		const issues = { 1: { title: cutTitle, body: `The secret ${HEX_SECRET} must not leak.` } };
+		await withWorld({ issues }, async (world) => {
+			let replies = 0;
+			const gateway = {
+				call: async (provider, method, apiPath, body, options) => {
+					captured.push(JSON.stringify({ provider, method, apiPath, body }));
+					if (provider !== "openrouter") return world.github.call(provider, method, apiPath, body, options);
+					replies++;
+					if (replies === 1) {
+						const claim = `${"c".repeat(380)} ${HEX_SECRET} tail`;
+						const findings = [{ rank: 1, severity: "blocking", file: "src/app.js", line: 1, claim, evidence: "e", fix: "f" }];
+						return { status: 200, data: { choices: [{ message: { content: JSON.stringify({ findings, not_checked: "x" }) } }] }, headers: {} };
+					}
+					// The final read fails, with the secret across the 200-character error cut.
+					return { status: 400, data: { error: { message: `${"z".repeat(200 - offset)}${HEX_SECRET} tail` } }, headers: {} };
+				},
+			};
+			const models = createModelClient({ gateway, redact, retryDelayMs: 0, sleep: async () => {} });
+			const reader = createReader({ models, model: "reader-model", redact });
+			const realCoder = createCoder({ coder: { kind: "claude-code", model: "m", family: "alpha" } }, {
+				baseUrl: "http://gateway.test",
+				parentEnv: {},
+				redact,
+				maxOutputBytes: 200,
+				spawn: chunkedChild({ stderr: ["z".repeat(200 + 256 - offset) + HEX_SECRET.slice(0, offset), HEX_SECRET.slice(offset) + "z".repeat(50)] }, 1),
+			});
+			const scripted = [writes("export const value = 3;\n"),writes(leaky), writes("export const value = 2;\n")];
+			let coderCalls = 0;
+			const coder = { kind: "claude-code", family: "alpha", run: (task) => (coderCalls++ === 0 ? realCoder.run(task) : scripted.shift()(task)) };
+			// The first test run is red, with the secret across the trim of the test output.
+			const keep = OUTPUT_TAIL_BYTES + 256;
+			const stream = "z".repeat(2 * keep + 1 - keep - offset) + HEX_SECRET + "z".repeat(keep - HEX_SECRET.length + offset);
+			let testRuns = 0;
+			const runTests = async (options) => {
+				const red = testRuns++ === 0;
+				const spawn = red ? chunkedChild({ stdout: [stream.slice(0, 2 * keep), stream.slice(2 * keep)] }, 1) : chunkedChild({ stdout: ["ok"] }, 0);
+				return realRunTests({ ...options, spawn });
+			};
+			const settings = { config: { ...config, limits: { ...config.limits, maxAttempts: 4 } }, gateway, coder, reader, redact, runTests, log };
+			let result;
+			for (let i = 0; i < 8 && result?.status !== "pull-request"; i++) {
+				try {
+					result = await world.boot(settings).run({ number: 1 });
+				} catch (error) {
+					if (!(error instanceof ProcessRestarted)) throw error;
+				}
+			}
+			assert.equal(result?.status, "pull-request");
+			// The cuts were really exercised: a failed coder, a red test run, a first read and a failed final read.
+			assert.equal(world.ledger(1).filter((e) => e.step === "attempt-failed").length, 2);
+			assert.equal(replies, 2);
+			assert.equal(world.ledger(1).filter((e) => e.step === "review")[1].readFailed, true);
+		});
+		const everything = [...captured, ...lines].join("\n");
+		assert.deepEqual(secretPieces(everything), []);
+		assert.ok(lines.length > 0);
+	});
+}

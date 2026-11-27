@@ -3,6 +3,7 @@
 // cache that replay() rebuilds from the ledger entries.
 import { appendFile, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { redactKeyShapes } from "./log.js";
 
 export const MAX_LESSONS_BYTES = 2048;
 
@@ -38,9 +39,10 @@ function clipToBytes(text, limit) {
 }
 
 /** Renders the digest: the newest lessons that fit in the limit, oldest first. */
-export function renderLessons(lessons, limit = MAX_LESSONS_BYTES) {
+export function renderLessons(lessons, limit = MAX_LESSONS_BYTES, redact = redactKeyShapes) {
 	const unique = [];
-	for (const lesson of lessons.map(oneLine).filter((l) => l !== "")) {
+	// Each lesson is redacted whole before it is clipped to fit.
+	for (const lesson of lessons.map((l) => oneLine(redact(String(l)))).filter((l) => l !== "")) {
 		const at = unique.indexOf(lesson);
 		if (at !== -1) unique.splice(at, 1);
 		unique.push(lesson);
@@ -76,8 +78,9 @@ function serialize(key, task) {
 /**
  * @param {object} options
  * @param {string} options.dir where journal.jsonl and lessons.md live
+ * @param {(text: string) => string} [options.redact] cleans each lesson before it is clipped into the digest
  */
-export function createJournal({ dir }) {
+export function createJournal({ dir, redact = redactKeyShapes }) {
 	if (!dir) throw new Error("a journal needs a directory");
 	const journalFile = path.resolve(dir, "journal.jsonl");
 	const lessonsFile = path.join(dir, "lessons.md");
@@ -102,7 +105,7 @@ export function createJournal({ dir }) {
 	// replay, while an unchanged digest is left alone (same bytes, same modification time).
 	async function writeLessons(all) {
 		const lessons = all.filter((e) => typeof e.lesson === "string").map((e) => e.lesson);
-		const rendered = renderLessons(lessons);
+		const rendered = renderLessons(lessons, MAX_LESSONS_BYTES, redact);
 		if ((await readIfExists(lessonsFile)) === rendered) return;
 		const temp = `${lessonsFile}.${process.pid}.${++tempCounter}.tmp`;
 		try {

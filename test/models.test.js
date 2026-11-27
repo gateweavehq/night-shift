@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { createRedactor } from "../src/log.js";
 import { createModelClient, ModelError } from "../src/models.js";
 import { chatReply, createScriptedGateway } from "./fakes/scripted-gateway.js";
 
@@ -66,3 +67,20 @@ test("it needs a schema, a model and messages", async () => {
 	await assert.rejects(client.chat({ ...input, model: "" }), /model/);
 	await assert.rejects(client.chat({ ...input, messages: [] }), /messages/);
 });
+
+// ---- redaction comes before the 200-character error cut ----
+
+const SECRET = Array.from({ length: 64 }, (_, i) => "0123456789abcdef"[(i * i + 3 * i + (i >> 3)) % 16]).join("");
+const secretPieces = (text) => Array.from({ length: SECRET.length - 7 }, (_, i) => SECRET.slice(i, i + 8)).filter((piece) => text.includes(piece));
+
+for (const offset of [1, 32, 63]) {
+	test(`an error message with the webhook secret across the 200-character cut (offset ${offset}) carries no piece of it`, async () => {
+		const message = `${"z".repeat(200 - offset)}${SECRET}${"z".repeat(30)}`;
+		const gateway = createScriptedGateway([{ status: 400, data: { error: { message } } }]);
+		const client = createModelClient({ gateway, redact: createRedactor({ secrets: [SECRET] }), ...noWait });
+		const error = await client.chat(input).catch((e) => e);
+		assert.ok(error instanceof ModelError);
+		assert.equal(error.status, 400);
+		assert.deepEqual(secretPieces(error.message), []);
+	});
+}

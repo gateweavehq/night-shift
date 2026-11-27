@@ -488,6 +488,7 @@ export function createRunner({
 				},
 				reader: { findings, notChecked: shown.notChecked },
 				fixInterrupted: current.fixInterrupted === true,
+				redact,
 				...(final !== undefined ? { fixRound: { blocking: blockingCount(review), finalRead } } : {}),
 			});
 			// Every commit a run put on the branch, so the branch is recognised as ours. A commit is written to the
@@ -504,6 +505,7 @@ export function createRunner({
 				title,
 				body: prBody,
 				base,
+				redact,
 				ownedCommits: [...owned],
 				onCommit: async (sha) => {
 					if (owned.has(sha)) return;
@@ -623,7 +625,7 @@ export function createRunner({
 			let why = "its working copy could not be opened again";
 			if (snapshot?.workspaceBase) {
 				try {
-					const opened = await openWorkspace({ dir: path.join(issueDir(number), "work"), baseSha: snapshot.workspaceBase, commitSha: snapshot.baseSha });
+					const opened = await openWorkspace({ dir: path.join(issueDir(number), "work"), baseSha: snapshot.workspaceBase, commitSha: snapshot.baseSha, redact });
 					if (changedPaths(snapshot.files, await opened.changedFiles()).length === 0) workspace = opened;
 					else why = "its working copy no longer matched the saved change";
 				} catch (error) {
@@ -684,7 +686,7 @@ export function createRunner({
 		const workDir = path.join(issueDir(number), "work");
 		await mkdir(issueDir(number), { recursive: true });
 		await heartbeat.beat();
-		const workspace = await createWorkspace({ gateway, repo: config.repo, dir: workDir, branch: base });
+		const workspace = await createWorkspace({ gateway, repo: config.repo, dir: workDir, branch: base, redact });
 
 		let chosen;
 		try {

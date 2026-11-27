@@ -50,22 +50,22 @@ async function serve({ env, stdout, hooks }) {
 	// What the coder or the reader wrote is cleaned with the same secrets as the log, before any text is cut.
 	const redact = createRedactor({ secrets: [webhookSecret] });
 	const gateway = createGateway();
-	const models = createModelClient({ gateway });
+	const models = createModelClient({ gateway, redact });
 	const stateDir = dirname(configPaths({ env }).configPath);
 	const minute = 60_000;
 	// The runner checks that the reader's model family differs from the coder's, and refuses to start if not.
 	const runner = createRunner({
 		config,
 		gateway,
-		spriteEnv: createSpriteEnv(),
+		spriteEnv: createSpriteEnv({ redact }),
 		coder: createCoder(config, {
 			models,
 			redact,
 			baseUrl: config.coder?.baseUrl ?? env.NIGHT_SHIFT_MODEL_BASE_URL,
 			wallClockMs: (config.limits?.coderMinutes ?? 15) * minute,
 		}),
-		reader: createReader({ models, model: config.reader?.model }),
-		journal: createJournal({ dir: join(stateDir, "journal") }),
+		reader: createReader({ models, model: config.reader?.model, redact }),
+		journal: createJournal({ dir: join(stateDir, "journal"), redact }),
 		dataDir: join(stateDir, "runs"),
 		log,
 		redact,

@@ -4,6 +4,7 @@ import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { chmod, mkdir, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { boundedRedacted, redactKeyShapes } from "./log.js";
 
 export const MAX_FILES = 2000;
 export const MAX_BYTES = 50 * 1024 * 1024;
@@ -20,7 +21,7 @@ export class WorkspaceError extends Error {
 }
 
 /** Runs git and resolves with its stdout. `input` goes to stdin, `env` is added to the environment. */
-export function defaultRunGit(args, { cwd, input, env } = {}) {
+export function defaultRunGit(args, { cwd, input, env, redact = redactKeyShapes } = {}) {
 	return new Promise((resolve, reject) => {
 		const child = execFile(
 			"git",
@@ -28,7 +29,7 @@ export function defaultRunGit(args, { cwd, input, env } = {}) {
 			{ cwd, encoding: "buffer", maxBuffer: 256 * 1024 * 1024, windowsHide: true, ...(env ? { env: { ...process.env, ...env } } : {}) },
 			(error, stdout, stderr) => {
 				if (error) {
-					const detail = Buffer.from(stderr ?? "").toString("utf8").trim().slice(-500);
+					const detail = boundedRedacted(Buffer.from(stderr ?? "").toString("utf8").trim(), { limit: 500, redact, side: "tail", partial: false });
 					reject(new WorkspaceError(`git ${args.find((a) => !a.startsWith("-") && !a.includes("=")) ?? ""} failed: ${detail || error.message}`));
 					return;
 				}
@@ -86,7 +87,7 @@ async function mapLimit(items, limit, fn) {
  * @param {string} [options.commitSha]
  * @param {(args: string[], options: {cwd: string, input?: Buffer|string}) => Promise<Buffer>} [options.runGit]
  */
-export function openWorkspace({ dir, baseSha, commitSha, runGit = defaultRunGit }) {
+export function openWorkspace({ dir, baseSha, commitSha, redact = redactKeyShapes, runGit = (args, options) => defaultRunGit(args, { ...options, redact }) }) {
 	if (!dir || !baseSha) throw new WorkspaceError("opening a working copy needs its directory and its baseline commit");
 	const root = path.resolve(dir);
 	const git = (args, options = {}) => runGit([...GIT_SETTINGS, ...args], { cwd: root, ...options });
@@ -174,7 +175,7 @@ export function openWorkspace({ dir, baseSha, commitSha, runGit = defaultRunGit 
  * @param {(args: string[], options: {cwd: string, input?: Buffer|string}) => Promise<Buffer>} [options.runGit]
  * @param {string} [options.platform] only tests change this
  */
-export async function createWorkspace({ gateway, repo, dir, branch = "main", runGit = defaultRunGit, platform = process.platform }) {
+export async function createWorkspace({ gateway, repo, dir, branch = "main", redact = redactKeyShapes, runGit = (args, options) => defaultRunGit(args, { ...options, redact }), platform = process.platform }) {
 	if (!/^[\w.-]+\/[\w.-]+$/.test(repo ?? "") || repo.split("/").some((part) => /^\.+$/.test(part))) throw new WorkspaceError(`not a repository name: ${String(repo)}`);
 	if (!dir) throw new WorkspaceError("a working directory is required");
 	const root = path.resolve(dir);
@@ -290,5 +291,5 @@ export async function createWorkspace({ gateway, repo, dir, branch = "main", run
 	await git(["commit", "--quiet", "--allow-empty", "--no-verify", "-m", `baseline ${commitSha}`]);
 	const baseSha = (await git(["rev-parse", "HEAD"])).toString("utf8").trim();
 
-	return openWorkspace({ dir: root, baseSha, commitSha, runGit });
+	return openWorkspace({ dir: root, baseSha, commitSha, redact, runGit });
 }
