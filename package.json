@@ -1,7 +1,8 @@
 {
 	"name": "night-shift",
 	"version": "0.1.0",
-	"description": "A personal coding agent that sleeps on a Fly.io Sprite, wakes when you file an issue, and asks you before it merges.",
+	"description": "A personal coding agent that sleeps on a Fly.io Sprite, wakes when you label an issue, and merges only on your /merge.",
+	"author": "Yiğit Tanrıverdi (https://github.com/xgame92)",
 	"license": "MIT",
 	"private": true,
 	"type": "module",
