@@ -1643,7 +1643,7 @@ const fieldsOf = (line) => Object.fromEntries(Object.entries(line).filter(([key]
 const named = (lines, message) => lines.filter((l) => l.message === message);
 
 // Throws when the lines are not right: once per coder run, exactly the named fields, in order.
-// `rounds` lists each coder run as { attempt, phase?, ok, files (null: the count failed), end } where `end` is the event that must follow it.
+// `rounds` lists each coder run as { attempt, phase?, ok, files (null: no count could be made), end } where `end` is the event that must follow it.
 function checkCoderLines({ lines, events }, rounds) {
 	const started = named(lines, "coding agent started");
 	const finished = named(lines, "coding agent finished");
@@ -1653,7 +1653,7 @@ function checkCoderLines({ lines, events }, rounds) {
 		const where = { issue: 1, attempt: round.attempt, ...(round.phase ? { phase: round.phase } : {}) };
 		assert.deepEqual(fieldsOf(started[i]), { ...where, kind: "edit-loop" });
 		const { durationMs, ...rest } = fieldsOf(finished[i]);
-		assert.deepEqual(rest, { ...where, files: round.files, ...(round.files === null ? { countFailed: true } : {}), ok: round.ok });
+		assert.deepEqual(rest, { ...where, files: round.files, ok: round.ok });
 		assert.ok(Number.isInteger(durationMs) && durationMs >= 0);
 	});
 	// Order: started, then the coder, then finished, then the ledger line that follows.
@@ -1875,12 +1875,11 @@ test("a change the full read refuses is still counted, and the run meets the sam
 		await assert.rejects(() => world.boot({ log: seen.log, ...refusing }).run({ number: 1 }), /nested has mode 160000/);
 		const [finished] = named(seen.lines, "coding agent finished");
 		assert.equal(finished.files, 1);
-		assert.equal(finished.countFailed, undefined);
 		assert.equal(finished.ok, true);
 	});
 });
 
-test("a count that cannot be made is null with countFailed, never 0", async () => {
+test("a count that cannot be made is null, never 0, and adds no field", async () => {
 	await withWorld({}, async (world) => {
 		const seen = watchLog(world);
 		const broken = withPatchedWorkspace(world, (ws) => ({
@@ -1895,7 +1894,7 @@ test("a count that cannot be made is null with countFailed, never 0", async () =
 		await assert.rejects(() => world.boot({ log: seen.log, ...broken }).run({ number: 1 }), /git is gone/);
 		const [finished] = named(seen.lines, "coding agent finished");
 		assert.equal(finished.files, null);
-		assert.equal(finished.countFailed, true);
+		assert.deepEqual(Object.keys(finished).filter((key) => !["time", "level", "message", "issue", "attempt", "durationMs", "files", "ok"].includes(key)), []);
 		assert.equal(finished.ok, true);
 	});
 });

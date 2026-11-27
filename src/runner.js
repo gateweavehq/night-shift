@@ -636,11 +636,10 @@ export function createRunner({
 				try {
 					count = await workspace.changedPathCount();
 				} catch {
-					// Left null: the line says the count failed.
+					// Left null: the line says the count could not be made.
 				}
 			}
-			const counted = Number.isInteger(count) ? { files: count } : { files: null, countFailed: true };
-			quietly(() => log.info("coding agent finished", { ...where, durationMs: endedAt - startedAt, ...counted, ok: result?.ok === true }));
+			quietly(() => log.info("coding agent finished", { ...where, durationMs: endedAt - startedAt, files: Number.isInteger(count) ? count : null, ok: result?.ok === true }));
 			return { result, changed };
 		}
 
