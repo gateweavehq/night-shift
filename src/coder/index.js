@@ -105,17 +105,22 @@ export function taskkill(pid, command = "taskkill") {
 	});
 }
 
+const NOT_STOPPED = "the coding agent's processes could not be stopped at the time limit, so some may still be running";
+const ROOT_GONE = "the coding agent's root process had exited at the time limit, but its descendants could not be verified, so some may still be running";
+
 /**
  * Ends a child and everything it started, then waits until none of it is left. On Windows that is
  * `taskkill /T`; elsewhere the child leads its own process group (see `runProcess`), so one signal
  * reaches the group. Without a working tree kill the descendants are unknown, so a failed taskkill
- * or a failed group signal is a failure even when the direct child is gone.
+ * or a failed group signal is a failure even when the direct child is gone. That includes exit 128
+ * ("no such process") once the root has exited: its descendants may live on and can no longer be
+ * listed. Night Shift runs on Linux, so there is no Windows job object to ask instead.
  * @param {{ platform?: string, taskkill?: (pid: number) => Promise<{ code: number|null, out: string }> }} [options]
- * @returns {Promise<boolean>} false when something may still be running
+ * @returns {Promise<{ stopped: boolean, detail?: string }>} `detail` says why when `stopped` is false
  */
-export async function killTree(child, { waitMs = STOP_WAIT_MS, platform = process.platform, taskkill: runTaskkill = taskkill } = {}) {
+export async function killTreeDetailed(child, { waitMs = STOP_WAIT_MS, platform = process.platform, taskkill: runTaskkill = taskkill } = {}) {
 	const pid = child.pid;
-	if (pid === undefined) return true;
+	if (pid === undefined) return { stopped: true };
 	if (platform === "win32") {
 		let result;
 		try {
@@ -123,9 +128,8 @@ export async function killTree(child, { waitMs = STOP_WAIT_MS, platform = proces
 		} catch {
 			result = { code: null, out: "" };
 		}
-		const exited = child.exitCode !== null && child.exitCode !== undefined;
-		// 128 is "no such process": fine when the child had already exited by itself.
-		const treeEnded = result.code === 0 || (result.code === 128 && exited);
+		const treeEnded = result.code === 0;
+		const rootExited = result.code === 128 && child.exitCode !== null && child.exitCode !== undefined;
 		const pids = new Set([pid]);
 		// Each line names the ended process first and its parent after it: "PID 12 (child process of PID 7)".
 		for (const row of String(result.out).split(/\r?\n/)) {
@@ -134,7 +138,8 @@ export async function killTree(child, { waitMs = STOP_WAIT_MS, platform = proces
 		}
 		child.kill("SIGKILL");
 		const gone = await allGone([...pids], waitMs);
-		return treeEnded && gone;
+		if (treeEnded && gone) return { stopped: true };
+		return { stopped: false, detail: rootExited ? ROOT_GONE : NOT_STOPPED };
 	}
 	let groupSignalled = true;
 	try {
@@ -145,7 +150,12 @@ export async function killTree(child, { waitMs = STOP_WAIT_MS, platform = proces
 		child.kill("SIGKILL");
 	}
 	const gone = await allGone([-pid], waitMs);
-	return groupSignalled && gone;
+	return groupSignalled && gone ? { stopped: true } : { stopped: false, detail: NOT_STOPPED };
+}
+
+/** @returns {Promise<boolean>} false when something may still be running */
+export async function killTree(child, options) {
+	return (await killTreeDetailed(child, options)).stopped;
 }
 
 /**
@@ -156,7 +166,7 @@ export async function killTree(child, { waitMs = STOP_WAIT_MS, platform = proces
  * @returns {Promise<{ exitCode: number|null, signal: string|null, timedOut: boolean, durationMs: number, stdout: string, stderr: string, error?: string, cleanupFailed?: boolean }>}
  */
 export function runProcess({ command, args, cwd, env, spawn = nodeSpawn, wallClockMs = DEFAULT_WALL_CLOCK_MS, maxOutputBytes = 1_000_000, platform = process.platform, taskkill: runTaskkill, kill }) {
-	const stopTree = kill ?? ((child) => killTree(child, { platform, ...(runTaskkill ? { taskkill: runTaskkill } : {}) }));
+	const stopTree = kill ?? ((child) => killTreeDetailed(child, { platform, ...(runTaskkill ? { taskkill: runTaskkill } : {}) }));
 	return new Promise((resolve) => {
 		const started = Date.now();
 		let stdout = "";
@@ -194,13 +204,15 @@ export function runProcess({ command, args, cwd, env, spawn = nodeSpawn, wallClo
 			// A grandchild may hold the pipes open, so do not wait for "close".
 			child.stdout.destroy();
 			child.stderr.destroy();
-			let stopped = false;
+			let outcome;
 			try {
-				stopped = await stopTree(child);
+				outcome = await stopTree(child);
 			} catch {
-				stopped = false;
+				outcome = false;
 			}
-			finish(stopped ? exit : { ...exit, cleanupFailed: true, error: "the coding agent's processes could not be stopped at the time limit, so some may still be running" });
+			// An injected `kill` may answer with a plain boolean.
+			const stopped = typeof outcome === "object" && outcome !== null ? outcome.stopped : outcome === true;
+			finish(stopped ? exit : { ...exit, cleanupFailed: true, error: outcome?.detail ?? NOT_STOPPED });
 		}, wallClockMs);
 	});
 }

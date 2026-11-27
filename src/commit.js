@@ -1,5 +1,5 @@
 // Turns a changed working copy into a pull request with the Git Data API. There is no git push:
-// the GitHub connector only speaks REST. One commit, whose parent is the base SHA.
+// the GitHub connector only speaks REST. One commit, whose parent is always the base SHA.
 
 export class CommitError extends Error {
 	constructor(message, { status } = {}) {
@@ -9,7 +9,8 @@ export class CommitError extends Error {
 	}
 }
 
-const MODES = new Set(["100644", "100755"]);
+// 120000 is a symbolic link: its blob holds the link target's bytes.
+const MODES = new Set(["100644", "100755", "120000"]);
 
 // Git on Windows and macOS also reaches .git through a trailing dot or space and through GIT~1.
 function isGitName(part) {
@@ -40,11 +41,6 @@ function describe(res) {
 		: [];
 	const text = [message, ...errors].join("; ").slice(0, 300);
 	return text ? `: ${text}` : "";
-}
-
-// GitHub says "A pull request already exists for <owner>:<branch>." in the errors of a 422.
-function alreadyExists(res, head) {
-	return describe(res).toLowerCase().includes(`a pull request already exists for ${head.toLowerCase()}`);
 }
 
 /**
@@ -93,10 +89,10 @@ export async function commitAndOpenPullRequest({ gateway, repo, issueNumber, bas
 	// The pull request must be ours: this exact repository, head and base.
 	const owner = repo.split("/")[0];
 	const listOpen = async () => {
-		const open = await github("GET", `/pulls?head=${encodeURIComponent(`${owner}:${branch}`)}&state=open`);
+		const open = await github("GET", `/pulls?state=open&head=${owner}:${branch}`);
 		return Array.isArray(open) ? open : [];
 	};
-	const isOurs = (pull) => pull?.head?.ref === branch && pull.head.repo?.full_name?.toLowerCase() === repo.toLowerCase() && pull.base?.ref === base;
+	const isOurs = (pull) => pull?.head?.ref === branch && pull.head.repo?.full_name === repo && pull.base?.ref === base;
 
 	// Look at the branch before anything is uploaded, so a refusal leaves nothing behind. An existing
 	// branch is reused only when its head is a commit this run made, as the caller recorded it. Having
@@ -149,26 +145,42 @@ export async function commitAndOpenPullRequest({ gateway, repo, issueNumber, bas
 			// The same work is already on the branch: nothing to move.
 			commitSha = existingHead;
 		} else {
-			// A new commit on top of our own, so a plain (not forced) update succeeds only while the branch
-			// still ends at that commit. If it moved, GitHub refuses and the error is surfaced.
+			// The parent is the base SHA, as for a new branch, so the update is not a fast-forward and needs force.
 			const commit = await github("POST", "/git/commits", {
 				message: message ?? `Night Shift: ${title}\n\nFor issue #${issueNumber}.`,
 				tree: tree.sha,
-				parents: [existingHead],
+				parents: [baseSha],
 			});
 			commitSha = commit.sha;
-			await github("PATCH", `/git/refs/heads/${branch}`, { sha: commitSha, force: false });
+			// GitHub's REST ref update has no compare-and-swap, so the window between this read and the update
+			// is a limit of the API. We accept it because the branch name belongs to Night Shift: read the ref
+			// again right before the update and leave it alone if its head is no longer the one recorded.
+			const again = await gateway.call("github", "GET", `${root}/git/ref/heads/${branch}`);
+			if (again.status !== 200 && again.status !== 404) {
+				throw new CommitError(`GitHub GET /git/ref/heads/${branch} failed with status ${again.status}${describe(again)}`, { status: again.status });
+			}
+			const nowHead = again.status === 200 ? again.data?.object?.sha : undefined;
+			if (nowHead !== existingHead) {
+				throw new CommitError(`the branch ${branch} moved while Night Shift worked (it was ${existingHead}, it is now ${nowHead ?? "gone"}), so it is left as it is`, { status: 409 });
+			}
+			await github("PATCH", `/git/refs/heads/${branch}`, { sha: commitSha, force: true });
 		}
 	}
 
 	const result = (data) => ({ branch, commitSha, treeSha: tree.sha, pullNumber: data.number, pullUrl: data.html_url });
 	const pull = await gateway.call("github", "POST", `${root}/pulls`, { title, head: branch, base, body });
 	if (pull.status === 201 || pull.status === 200) return result(pull.data);
-	// Only GitHub's own "already exists for this head" answer means a pull request is there to reuse.
-	// Any other 422 is a real refusal and is surfaced.
-	if (pull.status === 422 && alreadyExists(pull, `${owner}:${branch}`)) {
-		const ours = (await listOpen()).filter(isOurs);
-		if (ours.length === 1) return result(await github("PATCH", `/pulls/${ours[0].number}`, { title, body }));
+	// A 422 may mean a pull request is already open for this head. The message is not parsed: the open
+	// pull requests are listed and one is reused only when its head ref, head repository and base all match
+	// exactly. Otherwise the original 422 is surfaced.
+	if (pull.status === 422) {
+		let ours;
+		try {
+			ours = (await listOpen()).find(isOurs);
+		} catch {
+			// The list failed: the original 422 is the answer to give.
+		}
+		if (ours) return result(await github("PATCH", `/pulls/${ours.number}`, { title, body }));
 	}
 	throw new CommitError(`GitHub POST /pulls failed with status ${pull.status}${describe(pull)}`, { status: pull.status });
 }

@@ -481,3 +481,29 @@ test("killTree on Windows needs taskkill to succeed: a missing program or a fail
 		}
 	}
 });
+
+// Exit 128 is "no such process". When the root is gone by then, its descendants cannot be listed any
+// more and may still run, so the timeout is not clean.
+test("taskkill exit 128 after a timeout is unconfirmed cleanup: the root had exited and its descendants could not be verified", async () => {
+	const dir = await workdir();
+	let grandchild;
+	// A fake taskkill that finds nothing: the root has already died by the time it runs.
+	const rootAlreadyGone = async (pid) => {
+		process.kill(pid, "SIGKILL");
+		while (isAlive(pid)) await new Promise((resolve) => setTimeout(resolve, 20));
+		await new Promise((resolve) => setTimeout(resolve, 200));
+		return { code: 128, out: `ERROR: The process "${pid}" not found.\n` };
+	};
+	try {
+		const coder = createCoder(claudeConfig, { baseUrl, parentEnv: parentEnv(), spawn: spawnFromPath, wallClockMs: 4000, platform: "win32", taskkill: rootAlreadyGone });
+		const result = await coder.run({ issue: { ...issue, title: "SPAWN-GRANDCHILD" }, workdir: dir });
+		grandchild = Number(await readFile(join(dir, ".fake-grandchild-pid"), "utf8"));
+		assert.equal(result.ok, false);
+		assert.equal(result.timedOut, true);
+		assert.equal(result.cleanupFailed, true);
+		assert.match(result.detail, /root process had exited.*descendants could not be verified/);
+	} finally {
+		if (grandchild && isAlive(grandchild)) process.kill(grandchild, "SIGKILL");
+		await rm(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+	}
+});
