@@ -4,6 +4,7 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
+import { createRedactor } from "../src/log.js";
 import { chooseTestCommand, defaultKillTree, NoTestCommandError, OUTPUT_TAIL_BYTES, runTests } from "../src/tests-runner.js";
 
 async function withDir(files, fn) {
@@ -388,4 +389,52 @@ test("the output is redacted before it is cut to its last 2 KB", async () => {
 	const clean = await run({ redact });
 	assert.doesNotMatch(clean.output, /Xw2Lp4Rt8Vb/);
 	assert.match(clean.output, /\[redacted\]/);
+});
+
+// ---- the capture, the trim and the final cut all come after redaction ----
+
+// 64 hex characters that do not repeat in any run of eight, built here so no real secret is written down.
+const HEX_SECRET = Array.from({ length: 64 }, (_, i) => "0123456789abcdef"[(i * i + 3 * i + (i >> 3)) % 16]).join("");
+const secretPieces = (text) => Array.from({ length: HEX_SECRET.length - 7 }, (_, i) => HEX_SECRET.slice(i, i + 8)).filter((piece) => String(text).includes(piece));
+
+// A child that prints the chunks in order, then exits with 1.
+const printing = (chunks, spawnOptions = {}) => () =>
+	startedChild((child) => {
+		for (const chunk of chunks) child.stdout.emit("data", Buffer.from(chunk));
+		child.emit("close", 1, null);
+	}, spawnOptions);
+
+// `trimAt` is the buffer length that makes the tail trim; the secret starts `offset` characters before the trim's cut.
+for (const [name, trimAt, keep] of [["the old 4 KB trim", 2 * OUTPUT_TAIL_BYTES, OUTPUT_TAIL_BYTES], ["the new trim", 2 * (OUTPUT_TAIL_BYTES + 256), OUTPUT_TAIL_BYTES + 256]]) {
+	for (const offset of [1, 32, 63]) {
+		test(`a secret cut at offset ${offset} by ${name} leaves no piece in the output`, async () => {
+			const redact = createRedactor({ secrets: [HEX_SECRET] });
+			// First chunk is exactly at the trim size, the second pushes it over. The cut then falls
+			// `offset` characters into the secret.
+			const total = trimAt + 1;
+			const cutAt = total - keep;
+			const secretAt = cutAt - offset;
+			const stream = "z".repeat(secretAt) + HEX_SECRET + "z".repeat(total - secretAt - HEX_SECRET.length);
+			assert.equal(stream.length, total);
+			const result = await runTests({ dir: ".", command: "x", redact, spawn: printing([stream.slice(0, trimAt), stream.slice(trimAt)]) });
+			assert.deepEqual(secretPieces(result.output), []);
+		});
+	}
+}
+
+test("an appended diagnostic is redacted before the final cut", async () => {
+	const key = "sk-test-not-a-key-Q7Zk9Xw2Lp4Rt8Vb";
+	const redact = createRedactor({ secrets: [HEX_SECRET] });
+	const result = await runTests({
+		dir: ".",
+		command: "x",
+		timeoutMs: 20,
+		redact,
+		spawn: () => startedChild(() => {}),
+		killTree: () => ({ confirmed: false, detail: `${key} ${"d".repeat(2058 - key.length - 1)}` }),
+		graceMs: 1,
+	});
+	assert.equal(result.timedOut, true);
+	// The cut would have landed inside the key, leaving its end.
+	assert.doesNotMatch(result.output, /Zk9Xw2Lp|Xw2Lp4Rt8Vb|Lp4Rt8Vb/);
 });

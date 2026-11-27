@@ -11,6 +11,7 @@ import { commitAndOpenPullRequest } from "../src/commit.js";
 import { createJournal } from "../src/journal.js";
 import { marker, readLedger } from "../src/ledger.js";
 import { createLog, createRedactor } from "../src/log.js";
+import { runTests as realRunTests, OUTPUT_TAIL_BYTES } from "../src/tests-runner.js";
 import { blockingCount, createRunner, planFromLedger } from "../src/runner.js";
 import { createFakeGithub } from "./fakes/fake-github.js";
 import { createFakeSpriteEnv, createFakeSpriteStore, ProcessRestarted } from "./fakes/fake-sprite-env.js";
@@ -1013,5 +1014,78 @@ test("a key or the webhook secret that straddles the first cut reaches no pull r
 		await world.boot({ redact }).run({ number: 1 });
 		assert.equal(publicText(world).includes("R5Tn8Vc3"), false);
 		assert.equal(world.github.state.pulls[0].body.includes("R5Tn8Vc3"), false);
+	});
+});
+
+// ---- a capture limit cannot leave a piece of the webhook secret in anything the runner writes ----
+
+// 64 hex characters that do not repeat in any run of eight, built here so no real secret is written down.
+const HEX_SECRET = Array.from({ length: 64 }, (_, i) => "0123456789abcdef"[(i * i + 3 * i + (i >> 3)) % 16]).join("");
+const secretPieces = (text) => Array.from({ length: HEX_SECRET.length - 7 }, (_, i) => HEX_SECRET.slice(i, i + 8)).filter((piece) => String(text).includes(piece));
+
+// Everything the runner can publish: comments, the pull request, commit messages and the raw API bodies.
+const everythingWritten = (world) =>
+	[publicText(world), JSON.stringify(world.github.state.pulls), JSON.stringify(world.github.state.commits), JSON.stringify(world.ledger(1))].join("\n");
+
+function chunkedChild(streams, code) {
+	return () => {
+		const child = new EventEmitter();
+		child.pid = 1;
+		child.stdout = new EventEmitter();
+		child.stderr = new EventEmitter();
+		setImmediate(() => {
+			child.emit("spawn");
+			for (const chunk of streams.stdout ?? []) child.stdout.emit("data", Buffer.from(chunk));
+			for (const chunk of streams.stderr ?? []) child.stderr.emit("data", Buffer.from(chunk));
+			child.emit("close", code, null);
+		});
+		return child;
+	};
+}
+
+for (const offset of [1, 32, 63]) {
+	test(`the coder capture cut at offset ${offset} of the webhook secret reaches no GitHub write`, async () => {
+		const redact = createRedactor({ secrets: [HEX_SECRET] });
+		// A small limit keeps the capture inside what the lesson shows. The window is the limit plus 256.
+		const stderr = ["z".repeat(200 + 256 - offset) + HEX_SECRET.slice(0, offset), HEX_SECRET.slice(offset) + "z".repeat(50)];
+		const coder = createCoder({ coder: { kind: "claude-code", model: "m", family: "alpha" } }, { baseUrl: "http://gateway.test", parentEnv: {}, redact, maxOutputBytes: 200, spawn: chunkedChild({ stderr }, 1) });
+		await withWorld({}, async (world) => {
+			await assert.rejects(() => world.boot({ coder, redact }).run({ number: 1 }), ProcessRestarted);
+			assert.equal(world.ledger(1).at(-1).step, "attempt-failed");
+			assert.deepEqual(secretPieces(everythingWritten(world)), []);
+		});
+	});
+
+	for (const keep of [OUTPUT_TAIL_BYTES, OUTPUT_TAIL_BYTES + 256]) test(`the test output cut at offset ${offset} of the webhook secret, trim keeping ${keep} bytes, reaches no GitHub write`, async () => {
+		const redact = createRedactor({ secrets: [HEX_SECRET] });
+		// The trim fires when the buffer passes twice what it keeps; its cut falls `offset` characters into the secret.
+		const total = 2 * keep + 1;
+		const secretAt = total - keep - offset;
+		const stream = "z".repeat(secretAt) + HEX_SECRET + "z".repeat(total - secretAt - HEX_SECRET.length);
+		const spawn = chunkedChild({ stdout: [stream.slice(0, 2 * keep), stream.slice(2 * keep)] }, 1);
+		await withWorld({}, async (world) => {
+			const runTests = async (options) => (world.testCalls.push(options), realRunTests({ ...options, spawn }));
+			await assert.rejects(() => world.boot({ redact, runTests }).run({ number: 1 }), ProcessRestarted);
+			assert.equal(world.ledger(1).at(-1).step, "attempt-failed");
+			assert.deepEqual(secretPieces(everythingWritten(world)), []);
+		});
+	});
+}
+
+test("a key-shaped value in an appended diagnostic reaches no GitHub write", async () => {
+	const redact = createRedactor({ secrets: [HEX_SECRET] });
+	const key = "sk-test-not-a-key-Q7Zk9Xw2Lp4Rt8Vb";
+	await withWorld({}, async (world) => {
+		const runTests = async (options) =>
+			realRunTests({
+				...options,
+				timeoutMs: 20,
+				graceMs: 1,
+				spawn: () => Object.assign(new EventEmitter(), { pid: 1, stdout: new EventEmitter(), stderr: new EventEmitter() }),
+				killTree: () => ({ confirmed: false, detail: `${key} ${"d".repeat(2058 - key.length - 1)}` }),
+			});
+		await assert.rejects(() => world.boot({ redact, runTests }).run({ number: 1 }), ProcessRestarted);
+		assert.equal(world.ledger(1).at(-1).step, "attempt-failed");
+		assert.equal(/Zk9Xw2Lp|Xw2Lp4Rt8Vb|Lp4Rt8Vb/.test(everythingWritten(world)), false);
 	});
 });

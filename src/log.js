@@ -26,11 +26,39 @@ export function createRedactor({ secrets = [] } = {}) {
 	const escaped = raw.map((secret) => JSON.stringify(secret).slice(1, -1));
 	const needles = [...new Set([...raw, ...escaped])].sort((a, b) => b.length - a.length);
 
-	return function redactText(text) {
+	function redactText(text) {
 		let out = String(text);
 		for (const needle of needles) out = out.split(needle).join("[redacted]");
 		return redactKeyShapes(out);
-	};
+	}
+	// How far a capture window must reach past its limit; see `boundedRedacted`.
+	redactText.maxSecretLength = needles.reduce((max, needle) => Math.max(max, needle.length), 0);
+	return redactText;
+}
+
+export const MIN_OVERLAP = 256;
+
+/** The overlap `boundedRedacted` needs for a redactor: its longest secret, and at least 256. */
+export function overlapFor(redact) {
+	const longest = Number(redact?.maxSecretLength);
+	return Math.max(MIN_OVERLAP, Number.isFinite(longest) ? longest : 0);
+}
+
+/**
+ * Redacts a captured window, then cuts it to `limit`. The redactor only matches whole values, so a
+ * capture that stopped inside a secret leaves a fragment at its edge. The caller keeps a window that
+ * is `overlap` characters longer than the limit; this redacts all of it and drops `overlap` characters
+ * at the cut edge first (the start for `side: "tail"`, the end for `"head"`). A fragment at that edge
+ * is shorter than `overlap`, so it is always dropped. `partial: false` says the window is the whole
+ * text, with no cut edge, so nothing is dropped before the limit is applied.
+ * @param {string} text
+ * @param {{ limit?: number, redact: (text: string) => string, overlap?: number, side?: "tail"|"head", partial?: boolean }} options
+ */
+export function boundedRedacted(text, { limit = Infinity, redact, overlap = overlapFor(redact), side = "tail", partial = true }) {
+	let out = String(redact(text));
+	if (partial) out = side === "tail" ? out.slice(overlap) : out.slice(0, Math.max(0, out.length - overlap));
+	if (out.length <= limit) return out;
+	return side === "tail" ? out.slice(out.length - limit) : out.slice(0, limit);
 }
 
 export function createLog({ secrets = [], write = (line) => process.stderr.write(line), now = () => new Date() } = {}) {

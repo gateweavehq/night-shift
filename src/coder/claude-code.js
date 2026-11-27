@@ -14,7 +14,7 @@ const BASE_TOOLS = ["Read", "Edit", "Write", "Glob", "Grep"];
  * @param {(text: string) => string} [options.redact] runs on every text before it is cut to length, so a cut
  *   cannot leave a piece of a secret behind
  */
-export function createClaudeCodeCoder({ model, baseUrl, maxTurns = 40, wallClockMs, command = "claude", parentEnv = process.env, spawn, platform, taskkill, redact = redactKeyShapes }) {
+export function createClaudeCodeCoder({ model, baseUrl, maxTurns = 40, wallClockMs, command = "claude", parentEnv = process.env, spawn, platform, taskkill, maxOutputBytes, redact = redactKeyShapes }) {
 	if (!model) throw new TypeError("the Claude Code coder needs a model");
 	if (!baseUrl) throw new TypeError("the Claude Code coder needs the gateway baseUrl");
 
@@ -34,7 +34,7 @@ export function createClaudeCodeCoder({ model, baseUrl, maxTurns = 40, wallClock
 			];
 			// The token is a placeholder: the gateway adds the real credential.
 			const env = buildEnv(parentEnv, { ANTHROPIC_BASE_URL: baseUrl, ANTHROPIC_AUTH_TOKEN: "sprites-gateway", ANTHROPIC_API_KEY: "" });
-			const run = await runProcess({ command, args, cwd: workdir, env, spawn, platform, taskkill, wallClockMs: wallClockMs ?? DEFAULT_WALL_CLOCK_MS });
+			const run = await runProcess({ command, args, cwd: workdir, env, spawn, platform, taskkill, redact, maxOutputBytes, wallClockMs: wallClockMs ?? DEFAULT_WALL_CLOCK_MS });
 
 			let reply = null;
 			try {

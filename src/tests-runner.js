@@ -2,6 +2,7 @@
 import { spawn as nodeSpawn } from "node:child_process";
 import { readFile, readdir } from "node:fs/promises";
 import path from "node:path";
+import { overlapFor } from "./log.js";
 
 export const DEFAULT_TIMEOUT_MS = 10 * 60 * 1000;
 export const OUTPUT_TAIL_BYTES = 2048;
@@ -214,6 +215,11 @@ export async function runTests({
 
 	return await new Promise((resolve) => {
 		let tail = Buffer.alloc(0);
+		// The tail keeps `overlap` more bytes than the 2 KB limit. Its first `overlap` characters are dropped
+		// after redaction once the front was cut, because a secret the cut went through leaves a fragment there.
+		const overlap = overlapFor(redact);
+		const keepBytes = OUTPUT_TAIL_BYTES + overlap;
+		let trimmed = false;
 		let timedOut = false;
 		let settled = false;
 		let closed = false;
@@ -231,9 +237,12 @@ export async function runTests({
 				extra = `timed out after ${timeoutMs} ms`;
 				if (cleanup && !cleanup.confirmed) extra += `\ncould not confirm that the test processes ended: ${cleanup.detail}`;
 			}
-			// Redacted before the cut below, so the cut cannot leave a piece of a key behind.
+			// Everything is redacted before any cut: the captured tail first (without its cut edge), then the
+			// whole text with the diagnostics appended, and only then the 2 KB limit.
 			let output = redact(tail.toString("utf8").replace(/^�+/, ""));
+			if (trimmed) output = output.slice(overlap);
 			if (extra) output = `${output}${output.endsWith("\n") || output === "" ? "" : "\n"}${extra}`;
+			output = redact(output);
 			resolve({
 				command: chosen.command,
 				source: chosen.source,
@@ -248,7 +257,10 @@ export async function runTests({
 
 		const collect = (chunk) => {
 			tail = Buffer.concat([tail, Buffer.from(chunk)]);
-			if (tail.length > OUTPUT_TAIL_BYTES * 2) tail = tail.subarray(-OUTPUT_TAIL_BYTES);
+			if (tail.length > keepBytes * 2) {
+				tail = tail.subarray(-keepBytes);
+				trimmed = true;
+			}
 		};
 
 		let child;

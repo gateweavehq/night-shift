@@ -2,7 +2,7 @@
 // process. createCoder picks the adapter named in config.coder.kind.
 import { spawn as nodeSpawn } from "node:child_process";
 import { homedir } from "node:os";
-import { redactKeyShapes } from "../log.js";
+import { boundedRedacted, overlapFor, redactKeyShapes } from "../log.js";
 import { createClaudeCodeCoder } from "./claude-code.js";
 import { createCodexCoder } from "./codex.js";
 import { createEditLoopCoder } from "./edit-loop.js";
@@ -168,12 +168,17 @@ export async function killTree(child, options) {
  * reported as a clean one.
  * @returns {Promise<{ exitCode: number|null, signal: string|null, timedOut: boolean, durationMs: number, stdout: string, stderr: string, error?: string, cleanupFailed?: boolean }>}
  */
-export function runProcess({ command, args, cwd, env, spawn = nodeSpawn, wallClockMs = DEFAULT_WALL_CLOCK_MS, maxOutputBytes = 1_000_000, platform = process.platform, taskkill: runTaskkill, kill }) {
+export function runProcess({ command, args, cwd, env, spawn = nodeSpawn, wallClockMs = DEFAULT_WALL_CLOCK_MS, maxOutputBytes = 1_000_000, platform = process.platform, taskkill: runTaskkill, kill, redact = redactKeyShapes }) {
 	const stopTree = kill ?? ((child) => killTreeDetailed(child, { platform, ...(runTaskkill ? { taskkill: runTaskkill } : {}) }));
 	return new Promise((resolve) => {
 		const started = Date.now();
 		let stdout = "";
 		let stderr = "";
+		// The capture keeps `overlap` characters more than the limit. Redaction runs over all of it, then the
+		// last `overlap` characters go, so a secret the capture stopped inside never leaves a fragment.
+		const overlap = overlapFor(redact);
+		const window = maxOutputBytes + overlap;
+		const cut = { stdout: false, stderr: false };
 		let settled = false;
 		let timedOut = false;
 		let exit = {};
@@ -184,9 +189,14 @@ export function runProcess({ command, args, cwd, env, spawn = nodeSpawn, wallClo
 			if (settled) return;
 			settled = true;
 			clearTimeout(timer);
-			resolve({ exitCode: null, signal: null, timedOut, durationMs: Date.now() - started, stdout, stderr, ...extra });
+			const clean = (text, partial) => boundedRedacted(text, { limit: maxOutputBytes, redact, overlap, side: "head", partial });
+			resolve({ exitCode: null, signal: null, timedOut, durationMs: Date.now() - started, stdout: clean(stdout, cut.stdout), stderr: clean(stderr, cut.stderr), ...extra });
 		};
-		const keep = (current, chunk) => (current.length < maxOutputBytes ? current + chunk : current);
+		const keep = (name, current, chunk) => {
+			if (current.length < window) return current + chunk;
+			cut[name] = true;
+			return current;
+		};
 
 		try {
 			// Off Windows the child gets its own process group, so the group can be ended as one.
@@ -195,8 +205,8 @@ export function runProcess({ command, args, cwd, env, spawn = nodeSpawn, wallClo
 			finish({ error: error.message });
 			return;
 		}
-		child.stdout.on("data", (chunk) => (stdout = keep(stdout, chunk)));
-		child.stderr.on("data", (chunk) => (stderr = keep(stderr, chunk)));
+		child.stdout.on("data", (chunk) => (stdout = keep("stdout", stdout, chunk)));
+		child.stderr.on("data", (chunk) => (stderr = keep("stderr", stderr, chunk)));
 		child.on("error", (error) => !timedOut && finish({ error: error.message }));
 		child.on("close", (exitCode, signal) => {
 			exit = { exitCode, signal };
@@ -233,7 +243,7 @@ export function tail(text, max = 2000) {
  */
 export function createCoder(config, deps = {}) {
 	const { kind, model, family } = config.coder;
-	const options = { model, wallClockMs: deps.wallClockMs, spawn: deps.spawn, parentEnv: deps.parentEnv, platform: deps.platform, taskkill: deps.taskkill, redact: deps.redact ?? redactKeyShapes };
+	const options = { model, wallClockMs: deps.wallClockMs, spawn: deps.spawn, parentEnv: deps.parentEnv, platform: deps.platform, taskkill: deps.taskkill, maxOutputBytes: deps.maxOutputBytes, redact: deps.redact ?? redactKeyShapes };
 	let adapter;
 	if (kind === "claude-code") adapter = createClaudeCodeCoder({ ...options, baseUrl: deps.baseUrl, maxTurns: deps.maxTurns, command: deps.command });
 	else if (kind === "codex") adapter = createCodexCoder({ ...options, env: deps.env, command: deps.command });

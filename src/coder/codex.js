@@ -11,7 +11,7 @@ import { buildEnv, DEFAULT_WALL_CLOCK_MS, runProcess, tail } from "./index.js";
  * @param {Record<string, string>} [options.env] extra variables, for how codex reaches the gateway
  * @param {(text: string) => string} [options.redact] runs on every text before it is cut to length
  */
-export function createCodexCoder({ model, env: extraEnv = {}, wallClockMs, command = "codex", parentEnv = process.env, spawn, platform, taskkill, redact = redactKeyShapes }) {
+export function createCodexCoder({ model, env: extraEnv = {}, wallClockMs, command = "codex", parentEnv = process.env, spawn, platform, taskkill, maxOutputBytes, redact = redactKeyShapes }) {
 	return {
 		async run({ prompt, workdir }) {
 			// codex writes its last message to this file, which is easier to read than its event stream.
@@ -27,6 +27,8 @@ export function createCodexCoder({ model, env: extraEnv = {}, wallClockMs, comma
 					spawn,
 					platform,
 					taskkill,
+					redact,
+					maxOutputBytes,
 					wallClockMs: wallClockMs ?? DEFAULT_WALL_CLOCK_MS,
 				});
 				const summary = await readFile(outFile, "utf8").catch(() => "");

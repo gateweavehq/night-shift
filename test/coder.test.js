@@ -632,3 +632,46 @@ test("the edit loop redacts the file names in its summary", async () => {
 		await rm(dir, { recursive: true, force: true });
 	}
 });
+
+// ---- a capture limit cannot cut through a secret and leave a piece of it ----
+
+// 64 hex characters that do not repeat in any run of eight, built here so no real secret is written down.
+const HEX_SECRET = Array.from({ length: 64 }, (_, i) => "0123456789abcdef"[(i * i + 3 * i + (i >> 3)) % 16]).join("");
+const secretPieces = (text) => Array.from({ length: HEX_SECRET.length - 7 }, (_, i) => HEX_SECRET.slice(i, i + 8)).filter((piece) => String(text).includes(piece));
+
+// A child that prints each chunk of stderr in turn and closes.
+function chunkSpawn(chunks) {
+	return () => {
+		const child = new EventEmitter();
+		child.stdout = new EventEmitter();
+		child.stderr = new EventEmitter();
+		setImmediate(() => {
+			for (const chunk of chunks) child.stderr.emit("data", chunk);
+			child.emit("close", 1, null);
+		});
+		return child;
+	};
+}
+
+for (const offset of [1, 32, 63]) {
+	test(`the process capture redacts before its limit, so a secret cut at offset ${offset} leaves no piece`, async () => {
+		const redact = createRedactor({ secrets: [HEX_SECRET] });
+		const limit = 1000;
+		// The window is the limit plus 256 characters. The first chunk fills it and ends inside the secret.
+		const first = "z".repeat(limit + 256 - offset) + HEX_SECRET.slice(0, offset);
+		const second = HEX_SECRET.slice(offset) + "z".repeat(50);
+		const run = await runProcess({ command: "x", args: [], spawn: chunkSpawn([first, second]), maxOutputBytes: limit, redact });
+		assert.deepEqual(secretPieces(run.stderr), []);
+		assert.ok(run.stderr.length <= limit);
+
+		const coder = createCoder({ coder: { kind: "claude-code", model: "m", family: "alpha" } }, { baseUrl, parentEnv: {}, redact, spawn: chunkSpawn(["z".repeat(1_000_000 + 256 - offset) + HEX_SECRET.slice(0, offset), second]) });
+		const failed = await coder.run({ issue: { title: "t", body: "b" }, workdir: "." });
+		assert.deepEqual(secretPieces(failed.detail), []);
+	});
+}
+
+test("the process capture still redacts a secret that spans two chunks inside the limit", async () => {
+	const redact = createRedactor({ secrets: [HEX_SECRET] });
+	const run = await runProcess({ command: "x", args: [], spawn: chunkSpawn([`a ${HEX_SECRET.slice(0, 20)}`, `${HEX_SECRET.slice(20)} b`]), redact });
+	assert.equal(run.stderr, "a [redacted] b");
+});
