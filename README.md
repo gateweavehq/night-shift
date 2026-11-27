@@ -66,8 +66,8 @@ the Sprite stays awake; it ends the task before a restore.
 - **GitHub, OAuth.** The connector acts as your own GitHub account.
 - **Label-scoped access policy.** Each connector serves only Sprites with the label `night-shift`.
 - **Endpoint allow and block lists.** The GitHub connector allows only the issues, pull requests and Git
-  data of one repository, and blocks direct writes to `main`'s ref, so `main` moves only when a pull
-  request is merged on your `/merge`. From our Sprite, the repository root, its hooks,
+  data of one repository, and blocks direct writes to `main`'s ref. The pull request merge endpoint stays
+  allowed, because that is how Night Shift merges on your `/merge`. From our Sprite, the repository root, its hooks,
   environments, Actions secrets, invitations and `contents`, `/user` and another repository all answered
   `403`, and so did a PATCH to `git/refs/heads/main`.
 
@@ -213,10 +213,11 @@ This version has no command that asks again, so merge such a pull request yourse
 
 Which answer counts:
 
-- It comes from your login, and its first non-empty line starts with `/merge` or `/close`, in any letter
-  case. Text after `/close` is your reason; text after `/merge` is ignored, so write `/merge` only when
-  you mean now. Night Shift's own comments come from the same login, but none of them starts with a
-  command, and each ends with a hidden marker line.
+- It comes from your login, and its first non-empty line is `/merge` or `/close`, alone or followed by
+  whitespace and more text, in any letter case (`/mergefoo` is not a command). For `/close`, the rest of that
+  line and the lines below it, except quoted (`>`) lines, are your reason. Text after `/merge` is ignored,
+  so write `/merge` only when you mean now. Night Shift's own comments come from the same login, but none
+  of them starts with a command, and each ends with a hidden marker line.
 - It is newer than the ask, and newer than every command Night Shift has already answered. When a
   command cannot be carried out (the head moved, GitHub refused the merge), Night Shift says so in a
   note that names that command, so it is never used again. If there are several new commands, the
@@ -240,6 +241,11 @@ answer. Today the comment is the only way to ask, and `/merge` and `/close` are 
 - The webhook secret is the only secret on the Sprite. Every key stays in a Sprites connector.
 - The coder runs as the same user as Night Shift, so a hostile issue could make it read that secret.
 - So GitHub, not the webhook, decides what is claimed and what is merged.
+- Limit: the coder can run code, because the tests it runs are code it may change. That code runs as the
+  same user on the same Sprite, so it can do what Night Shift can do: call the GitHub connector as you
+  (including the merge endpoint) and use the Sprite's management socket. The connector policy keeps
+  that to one repository's issues, pull requests and Git data, with no direct write to `main`. Label
+  only issues whose full text you have read.
 - Comments, titles, bodies and commit messages are cleaned of the secret and key-shaped values. File content and paths are never rewritten; one that holds the exact secret is refused. This only guards against accidental leaks.
 - The full threat model is in [`AGENTS.md`](AGENTS.md#threat-model).
 
