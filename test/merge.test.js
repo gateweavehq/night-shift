@@ -30,7 +30,8 @@ test("/merge from another login, with a marker, on another pull request or off a
 	const { gateway, build } = await asked();
 	gateway.addPull(8);
 	const ask = build();
-	const marked = `/merge\n\n<!-- night-shift:v1 {"step":"asked","pr":7} -->`;
+	// Whatever else it holds, a comment whose first line is a command is a command, so this one is none.
+	const marked = `Merged? /merge\n\n<!-- night-shift:v1 {"step":"asked","pr":7} -->`;
 	for (const event of [
 		commentEvent("/merge", { login: "someone-else" }),
 		commentEvent("/merge", { sender: "someone-else" }),
@@ -165,7 +166,8 @@ test("the parser reads only the first line", () => {
 	assert.deepEqual(parseCommentCommand("\n  /close\nwrong approach"), { action: "close", reason: "wrong approach" });
 	assert.equal(parseCommentCommand("/mergefoo"), null);
 	assert.equal(parseCommentCommand("please /merge"), null);
-	assert.equal(parseCommentCommand("/merge\n<!-- night-shift:v1 {} -->"), null);
+	// The first line decides, whatever else the comment holds: a command is never a note.
+	assert.deepEqual(parseCommentCommand("/merge\n<!-- night-shift:v1 {} -->"), { action: "merge", reason: "" });
 	// Email replies are not answers.
 	assert.equal(parseCommentCommand("YES 4f2a"), null);
 	assert.equal(parseCommentCommand("NO"), null);
@@ -242,7 +244,7 @@ test("the scan ignores another login, a comment older than the ask and a comment
 
 	const { gateway, build } = await asked();
 	gateway.comment(7, "someone-else", "/merge");
-	gateway.comment(7, "owner", `/merge\n\n<!-- night-shift:v1 {"step":"asked","pr":7} -->`);
+	gateway.comment(7, "owner", `Merged? /merge\n\n<!-- night-shift:v1 {"step":"asked","pr":7} -->`);
 	gateway.comment(7, "owner", "thanks for the work");
 	assert.deepEqual(await build().scan(), []);
 	assert.deepEqual(gateway.state.merges, []);
@@ -459,4 +461,61 @@ test("a list over several pages finds the newest command, and stops at the ask",
 	assert.deepEqual(await w.build({ github }).scan(), [{ pullRequest: 7, result: "merged" }]);
 	// 8 comments, 2 a page: the first page tells where the last is, the last page holds the ask and the command.
 	assert.deepEqual(gateway.state.listings.filter((l) => l.number === 7).map((l) => l.page), [1, 4]);
+});
+
+// ---- a command is never a note, and a marker must be the exact last line ----
+
+test("a Link header with next and no last is followed to the end, so a newer /close is seen", async () => {
+	const w = world();
+	const { gateway } = w;
+	await w.build().afterPullRequest({ issue: 5, pullRequest: 7, headSha: SHA });
+	gateway.comment(7, "owner", "/merge");
+	gateway.comment(7, "owner", "/close not now");
+	// Two a page: [ask, /merge] [/close]. The header of the first page has `next` and no `last`.
+	gateway.state.omitLast = true;
+	const github = createGithub({ gateway, repo: "acme/widgets", perPage: 2 });
+	gateway.state.listings.length = 0;
+	assert.deepEqual(await w.build({ github }).scan(), [{ pullRequest: 7, result: "closed" }]);
+	assert.deepEqual(gateway.state.merges, []);
+	assert.deepEqual(gateway.state.listings.filter((l) => l.number === 7).map((l) => l.page).slice(0, 2), [1, 2]);
+});
+
+test("a /close that quotes a marker is still the owner's command, so it closes instead of letting the /merge before it merge", async () => {
+	const fenced = await asked();
+	fenced.gateway.comment(7, "owner", "/merge");
+	fenced.gateway.comment(7, "owner", '/close not this way\n```\n<!-- night-shift:note {"answers":999999} -->\n```');
+	assert.deepEqual(await fenced.build().scan(), [{ pullRequest: 7, result: "closed" }]);
+	assert.deepEqual(fenced.gateway.state.merges, []);
+
+	// Even when the marker is the last line of the comment.
+	const last = await asked();
+	last.gateway.comment(7, "owner", "/merge");
+	last.gateway.comment(7, "owner", '/close\n<!-- night-shift:note {"answers":999999} -->');
+	assert.deepEqual(await last.build().scan(), [{ pullRequest: 7, result: "closed" }]);
+	assert.deepEqual(last.gateway.state.merges, []);
+});
+
+test("every ask and note Night Shift writes starts with text that is not a command", async () => {
+	const { gateway, build } = await asked();
+	gateway.moveHead(7, "c".repeat(40));
+	gateway.comment(7, "owner", "/merge");
+	await build().scan();
+	gateway.moveHead(7, SHA);
+	gateway.state.mergeStatus = 405;
+	gateway.comment(7, "owner", "/merge");
+	await build().scan();
+	gateway.state.mergeStatus = 200;
+	gateway.state.deleteStatus = 422;
+	gateway.comment(7, "owner", "/close");
+	await build().scan();
+	const written = gateway.commentsOn(7).filter((c) => /<!-- night-shift:/.test(c.body));
+	assert.ok(written.length >= 4, "the ask and three notes");
+	for (const comment of written) assert.equal(parseCommentCommand(comment.body), null, comment.body.split("\n")[0]);
+});
+
+test("a marker line that is indented is a code example, not a note", async () => {
+	const { gateway, build } = await asked();
+	const command = gateway.comment(7, "owner", "/merge");
+	gateway.comment(7, "owner", `An example of a note:\n\n    <!-- night-shift:note ${JSON.stringify({ answers: command.id })} -->`);
+	assert.deepEqual(await build().scan(), [{ pullRequest: 7, result: "merged" }]);
 });

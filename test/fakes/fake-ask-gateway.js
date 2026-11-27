@@ -17,6 +17,7 @@ export function createFakeAskGateway({ repo = "acme/widgets", agentLogin = "nigh
 		mergeStatus: 200,
 		failIssueComments: 0, // the next comment posts on an issue fail with a 422, which is not retried
 		nextId: 1,
+		omitLast: false, // leave `last` out of the Link header
 		listings: [], // [{ number, page }] for every read of a comment list
 		afterListing: [], // [{ number, run }]: run once, after the next read of that comment list, to change it between page reads
 	};
@@ -46,7 +47,7 @@ export function createFakeAskGateway({ repo = "acme/widgets", agentLogin = "nigh
 				const number = Number(match[1]);
 				if (method === "GET") {
 					state.listings.push({ number, page: Number(url.searchParams.get("page") ?? 1) });
-					const { data, headers } = pageOfList(state.comments.get(number) ?? [], new URLSearchParams(url.searchParams.has("per_page") ? url.searchParams : { per_page: "1000" }), route);
+					const { data, headers } = pageOfList(state.comments.get(number) ?? [], new URLSearchParams(url.searchParams.has("per_page") ? url.searchParams : { per_page: "1000" }), route, { omitLast: state.omitLast });
 					// A test can delete a comment between two page reads.
 					const at = state.afterListing.findIndex((entry) => entry.number === number);
 					if (at >= 0) state.afterListing.splice(at, 1)[0].run();

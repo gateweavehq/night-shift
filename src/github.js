@@ -91,6 +91,14 @@ export function createGithub({ gateway, repo, perPage = PER_PAGE }) {
 		if (last !== null && last > 1) {
 			page = last;
 			res = await requestFull("GET", at(page));
+		} else if (last === null) {
+			// A Link header without `last`: follow `next` to the end, and read back from there.
+			for (let reads = 0; reads < MAX_PAGES; reads++) {
+				const next = pageOf(res.headers, "next");
+				if (next === null || next <= page) break;
+				page = next;
+				res = await requestFull("GET", at(page));
+			}
 		}
 		for (let reads = 0; reads < MAX_PAGES; reads++) {
 			if (!Array.isArray(res.data)) throw new Error(`GitHub GET ${path} did not return a list`);

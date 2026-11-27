@@ -201,7 +201,8 @@ export function createAskAndMerge({ gateway, config, log, journal, github, pulls
 	const lastLine = (comment) =>
 		String(comment?.body ?? "")
 			.split(/\r?\n/)
-			.map((line) => line.trim())
+			// Only trailing whitespace is ignored: an indented line is a code example, not a marker.
+			.map((line) => line.trimEnd())
 			.filter((line) => line !== "")
 			.at(-1) ?? "";
 	const fromAgent = (comment) => String(comment?.user?.login ?? "").toLowerCase() === String(config.agentLogin).toLowerCase();
@@ -209,7 +210,8 @@ export function createAskAndMerge({ gateway, config, log, journal, github, pulls
 	// What Night Shift's marker line says about a comment: { ask: { pr, sha } } for an ask, { answers } for a note that
 	// answers a command, or null for any other comment.
 	function markerOf(comment) {
-		if (!fromAgent(comment)) return null;
+		// A comment whose first line is a command is a command, whatever its last line holds.
+		if (!fromAgent(comment) || parseCommentCommand(comment?.body)) return null;
 		const found = /^<!-- night-shift:(ask|note) (\{.*\}) -->$/.exec(lastLine(comment));
 		if (!found) return null;
 		try {

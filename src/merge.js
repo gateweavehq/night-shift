@@ -5,7 +5,6 @@ import { isFinal, marker, readLedger } from "./ledger.js";
 import { withRetry } from "./github.js";
 import { redactKeyShapes } from "./log.js";
 
-export const NIGHT_SHIFT_MARKER = /<!--\s*night-shift:/i;
 const VIA = "comment";
 
 // Every note Night Shift leaves on a pull request for a command it could not carry out ends with this line. It names
@@ -33,11 +32,16 @@ function reasonOf(text, restOfFirstLine) {
 }
 
 /**
- * Reads a pull request comment. Only `/merge` and `/close` count, on the first line.
+ * Reads a pull request comment. Only `/merge` and `/close` count, on the first line. The first line decides, and
+ * whatever else the comment holds (a quoted marker, a code block) changes nothing: a command is never a note.
+ *
+ * The agent posts as the owner's own account, so its comments are told apart from the owner's commands by their first
+ * line, which therefore must never parse as a command. Every text Night Shift writes on a pull request starts with
+ * something else: the ask with a mention (`@owner`), every note with "Not merged:", "Not closed:" or "Closed this
+ * pull request". Keep it so.
  * Returns { action: "merge" | "close", reason } or null.
  */
 export function parseCommentCommand(body) {
-	if (NIGHT_SHIFT_MARKER.test(String(body ?? ""))) return null;
 	const match = /^\/(merge|close)(?=\s|$)(.*)$/i.exec(firstLine(body));
 	if (!match) return null;
 	const action = match[1].toLowerCase();

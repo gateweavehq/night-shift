@@ -154,8 +154,12 @@ redacts the given secrets and anything shaped like a key (`sk-`, `ghp_`, `gho_`,
   used again, and a command posted while another was being answered is not hidden by that one's note. The newest
   command above the threshold is carried out.
   - A comment is Night Shift's (an ask or a note) only if it is by the agent's login and its last non-empty line is
-    exactly such a marker line. A marker quoted elsewhere in a comment is not one.
-  - The comments are read from the last page backwards (`Link` `last`, then `prev`, 100 a page), as far back as the ask
+    exactly such a marker line (only trailing whitespace is ignored, so an indented example is not one). A marker quoted
+    elsewhere in a comment is not one. A command is never a note: a comment whose first line is `/merge` or `/close` is
+    a command whatever else it holds. So every text Night Shift writes on a pull request starts with something that is
+    not a command (`@owner`, "Not merged:", "Not closed:", "Closed this pull request").
+  - The comments are read from the last page backwards (`Link` `last`, then `prev`, 100 a page; a header with `next` and
+    no `last` is followed forward to the end first), as far back as the ask
     comment and the threshold need. A comment deleted between two page reads then shows an item twice and never hides
     one. A comment added during the read is picked up by its own webhook hint.
   - A listing that fails is retried when the failure is transient (5xx, network). If every try fails, nothing is
