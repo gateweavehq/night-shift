@@ -105,9 +105,10 @@ test("NO by email closes the pull request, deletes its branch and records a less
 	assert.deepEqual(gateway.state.deletedRefs, ["night-shift/issue-7"]);
 	assert.equal(gateway.state.merges.length, 0);
 	const declined = readLedger(gateway.commentsOn(5), { login: "owner" }).find((e) => e.step === "declined");
-	assert.equal(declined.lesson, "The owner declined the pull request for issue #5: the tests are too thin.");
+	// The reply was private: the public ledger gets a generic lesson, the journal the reason.
+	assert.equal(declined.lesson, "The owner declined the pull request for issue #5.");
 	assert.equal(lessons.length, 1);
-	assert.equal(lessons[0].lesson, declined.lesson);
+	assert.equal(lessons[0].lesson, "The owner declined the pull request for issue #5: the tests are too thin.");
 	assert.equal(lessons[0].step, "declined");
 });
 
@@ -169,6 +170,118 @@ test("a merge that went through but was not recorded is recorded on the next ans
 	assert.equal((await build().onIssueComment(commentEvent("/merge"))).result, "already-merged");
 	assert.deepEqual(steps(gateway), ["asked", "merged"]);
 	assert.equal(gateway.state.merges.length, 0);
+});
+
+test("a reply AgentMail did not authenticate, or from more than one mailbox, does nothing", async () => {
+	const { gateway, build } = await asked();
+	gateway.reply("thread-1", address("owner"), `YES ${codeOf()}`, { authenticated: false });
+	gateway.reply("thread-1", `Owner <${address("owner")}>, Other <${address("other")}>`, `YES ${codeOf()}`);
+	gateway.reply("thread-1", `"${address("owner")}" <${address("stranger")}>`, `YES ${codeOf()}`);
+	// The label alone is enough to refuse, even with a passing verdict next to it.
+	gateway.state.threads.get("thread-1").push({
+		message_id: "r-label",
+		from: address("owner"),
+		text: `YES ${codeOf()}`,
+		labels: ["received", "unauthenticated"],
+		authentication_results: { dmarc: "pass" },
+	});
+	// And a message with no verdicts at all is not vouched for.
+	gateway.state.threads.get("thread-1").push({ message_id: "r-bare", from: address("owner"), text: `YES ${codeOf()}`, labels: ["received"] });
+	assert.deepEqual(await build().pollMail(), { checked: 1, answers: [] });
+	assert.equal(gateway.state.merges.length, 0);
+	gateway.reply("thread-1", address("owner"), `YES ${codeOf()}`);
+	assert.deepEqual((await build().pollMail()).answers.map((a) => a.result), ["merged"]);
+});
+
+test("a refused YES is reported once and a later NO still takes effect", async () => {
+	const { gateway, build } = await asked();
+	gateway.state.mergeStatus = 405;
+	gateway.reply("thread-1", address("owner"), `YES ${codeOf()}`);
+	const refusals = () => gateway.commentsOn(7).filter((c) => /refused the merge/.test(c.body));
+	assert.deepEqual((await build().pollMail()).answers.map((a) => a.result), ["refused"]);
+	// Every later poll leaves the same reply alone: no second request, no second comment.
+	for (let i = 0; i < 3; i++) assert.deepEqual(await build().pollMail(), { checked: 1, answers: [] });
+	assert.equal(refusals().length, 1);
+	assert.equal(gateway.state.merges.length, 1);
+	// The owner changes their mind: the newer reply is read.
+	gateway.reply("thread-1", address("owner"), "NO");
+	assert.deepEqual((await build().pollMail()).answers.map((a) => a.result), ["closed"]);
+	assert.deepEqual(gateway.state.closed, [7]);
+	assert.equal(gateway.state.merges.length, 1);
+});
+
+test("with a YES and a NO waiting, the newer one wins", async () => {
+	const { gateway, build } = await asked();
+	gateway.reply("thread-1", address("owner"), `YES ${codeOf()}`);
+	gateway.reply("thread-1", address("owner"), "NO");
+	assert.deepEqual((await build().pollMail()).answers.map((a) => a.result), ["closed"]);
+	assert.equal(gateway.state.merges.length, 0);
+});
+
+test("a reply is also marked as answered when the head had moved", async () => {
+	const { gateway, build } = await asked();
+	gateway.moveHead(7, "c".repeat(40));
+	gateway.reply("thread-1", address("owner"), `YES ${codeOf()}`);
+	await build().pollMail();
+	const marked = gateway.commentsOn(7).filter((c) => /night-shift:mail/.test(c.body));
+	assert.equal(marked.length, 1);
+	assert.deepEqual(await build().pollMail(), { checked: 1, answers: [] });
+});
+
+test("only the agent's own comments mark a reply as answered", async () => {
+	const { gateway, build } = await asked();
+	gateway.state.mergeStatus = 405;
+	gateway.reply("thread-1", address("owner"), `YES ${codeOf()}`);
+	const id = gateway.state.threads.get("thread-1").at(-1).message_id;
+	gateway.comment(7, "someone-else", `x\n\n<!-- night-shift:mail {"message":"${id}"} -->`);
+	assert.deepEqual((await build().pollMail()).answers.map((a) => a.result), ["refused"]);
+});
+
+test("a branch that cannot be deleted keeps the decline open until it is gone", async () => {
+	const { gateway, build } = await asked();
+	gateway.state.deleteStatus = 422;
+	gateway.reply("thread-1", address("owner"), "NO");
+	const out = await build().pollMail();
+	assert.deepEqual(out.answers.map((a) => a.result), ["cleanup-pending"]);
+	assert.deepEqual(steps(gateway), ["asked"]);
+	assert.deepEqual(gateway.state.closed, [7]);
+	const notes = () => gateway.commentsOn(7).filter((c) => /could not be deleted/.test(c.body));
+	assert.equal(notes().length, 1);
+	// The next poll tries again, without a second note.
+	assert.deepEqual((await build().pollMail()).answers.map((a) => a.result), ["cleanup-pending"]);
+	assert.equal(notes().length, 1);
+	gateway.state.deleteStatus = null;
+	assert.deepEqual((await build().pollMail()).answers.map((a) => a.result), ["closed"]);
+	assert.deepEqual(gateway.state.deletedRefs, ["night-shift/issue-7"]);
+	assert.deepEqual(steps(gateway), ["asked", "declined"]);
+});
+
+test("a 422 for a branch that is already gone counts as deleted", async () => {
+	const { gateway, build } = await asked({ mail: false });
+	gateway.state.refs.clear();
+	assert.equal((await build().onIssueComment(commentEvent("/close"))).result, "closed");
+	assert.deepEqual(steps(gateway), ["asked", "declined"]);
+});
+
+test("another failure to delete the branch is an error and records no decline", async () => {
+	const { gateway, build } = await asked({ mail: false });
+	gateway.state.deleteStatus = 403;
+	await assert.rejects(build().onIssueComment(commentEvent("/close")), /status 403/);
+	assert.deepEqual(steps(gateway), ["asked"]);
+});
+
+test("a decline by email keeps its reason and signature off GitHub and in the journal", async () => {
+	const lessons = [];
+	const { gateway, build } = await asked();
+	gateway.reply("thread-1", address("owner"), `NO, too risky for the billing code\n\nBest,\nA. Owner\n+00 000 000 000`);
+	await build({ journal: { append: async (e) => lessons.push(e) } }).pollMail();
+	const declined = readLedger(gateway.commentsOn(5), { login: "owner" }).find((e) => e.step === "declined");
+	assert.equal(declined.lesson, "The owner declined the pull request for issue #5.");
+	for (const text of gateway.commentsOn(5).map((c) => c.body).concat(gateway.commentsOn(7).map((c) => c.body))) {
+		assert.equal(/too risky|Owner|000/.test(text), false);
+	}
+	assert.equal(lessons.length, 1);
+	assert.equal(lessons[0].lesson, "The owner declined the pull request for issue #5: too risky for the billing code.");
 });
 
 test("pollMail with no mail configured does nothing", async () => {

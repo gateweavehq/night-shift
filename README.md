@@ -68,19 +68,23 @@ Then check from the Sprite that another repository and `/repos/OWNER/REPO/hooks`
 On the Sprite, in a checkout of this repository:
 
 ```
-node bin/night-shift.js setup --repo OWNER/REPO --owner-login YOUR_LOGIN \
+node src/setup.js --repo OWNER/REPO --owner-login YOUR_LOGIN \
   --owner-email YOUR_ADDRESS --mail-inbox YOUR_AGENTMAIL_INBOX --url https://YOUR_SPRITE_URL
 ```
 
-Leave out `--owner-email` and `--mail-inbox` to ask by pull request comment instead. `setup`:
+`node src/setup.js --help` lists every option. Leave out `--owner-email` and `--mail-inbox` to ask by
+pull request comment instead. `setup`:
 
-- makes `~/.night-shift/webhook-secret`: 32 random bytes as hex, mode 600. It is never printed, and a
-  second run keeps it.
+- makes `~/.night-shift/webhook-secret`: 32 random bytes as hex, mode 600, with no trailing newline.
+  It is never printed, and a second run keeps it.
 - writes `~/.night-shift/config.json`. It holds no secret.
 - creates the service with `sprite-env services create night-shift ... --http-port 8080`.
 - prints the webhook URL and a command that gives GitHub the secret over a pipe, so it never shows on
-  screen. Make the Sprite's URL public: GitHub cannot send a Sprites token, so the signature check is
-  the gate. Subscribe the webhook to the `issues` and `issue_comment` events.
+  screen. The command runs on your machine: `sprite exec` makes the Sprite's own shell read the secret
+  file by its absolute path and strip any whitespace, so `gh` receives exactly the hex that the
+  signature check uses. It leaves `active` out, because a webhook is active by default.
+  Make the Sprite's URL public: GitHub cannot send a Sprites token, so the signature check is the
+  gate. The command subscribes the webhook to the `issues` and `issue_comment` events.
 
 Give the coder and the reader their models with `--coder-model` and `--reader-model`. Pick two
 different families.
@@ -96,8 +100,12 @@ Then label an issue.
 
 ## How the ask works
 
-Night Shift asks once for each pull request head. The ledger comes first: an `asked` marker on the
-issue is checked before anything is sent, so a restart or a second wake sends nothing more.
+Night Shift asks once for each pull request, whatever its head is by then. The ledger comes first: an
+`asked` marker on the issue is checked before anything is sent, so a restart or a second wake sends
+nothing more. If the Sprite dies after the ask went out but before its marker was written, the retry
+finds the delivery that already happened. The email carries a stable idempotency key, so AgentMail
+answers with the first send. The comment carries a hidden line, which Night Shift looks for first.
+A push after the ask does not trigger a second ask. Only an explicit re-ask for the new head does.
 
 The ask says:
 
@@ -113,9 +121,12 @@ Answer in one of these ways:
 - Comment `/merge` on the pull request. Night Shift squash-merges it, pinned to the head it asked
   about.
 - Reply `YES <code>` in the ask's thread, from your own address. The code is the first 4 characters of
-  HMAC(webhook secret, `issue|pull request|head SHA`), so nothing has to be stored to check it.
-- Reply `NO`, or comment `/close`. Night Shift closes the pull request, deletes its branch and records a
-  lesson that the next run reads.
+  HMAC(webhook secret, `issue|pull request|head SHA`), so nothing has to be stored to check it. The
+  secret is read from `~/.night-shift/webhook-secret` when the first email goes out; it is never in
+  the config.
+- Reply `NO`, or comment `/close`. Night Shift closes the pull request and deletes its branch. It
+  records the decline only after it has checked that the branch is gone. If GitHub refuses and the
+  branch stays, Night Shift says so once and tries again on the next poll or the next answer.
 
 If the head moved after the ask, nothing is merged. Night Shift comments that a new ask is needed.
 
@@ -126,6 +137,19 @@ A few rules follow from sharing your login:
 - GitHub does not notify you about your own comments, so the mention in the no-mail ask is not a
   notification. Use mail, or watch the pull request.
 - A wrong code, a wrong thread or a wrong sender does nothing.
+
+An email reply counts only when AgentMail vouches for it: the message must not carry the
+`unauthenticated` label, it must report a passing SPF, DKIM or DMARC verdict for the sender's domain,
+and its From header must name exactly one mailbox, yours. Your mail provider has to sign your
+mail for that to hold.
+
+Each reply is read once. A refused `YES` is reported in one comment, marked with a hidden line, and
+not tried again; a newer reply is read as your later word, and the newest reply wins.
+
+Your email stays private. A `NO` by mail puts only "The owner declined the pull request" on the issue.
+The rest of the first line, if you wrote one, goes into the journal on the Sprite, where the next run
+reads it as a lesson. Anything below the first line is dropped, so signatures never leave the mailbox.
+A reason you type in a `/close` comment is already public, so it goes on the issue.
 
 Replies arrive by polling: a sleeping Sprite does not poll, so mail is checked on every wake and while
 Night Shift holds the Sprite awake after an ask.

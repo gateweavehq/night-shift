@@ -4,7 +4,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { parseConfig } from "../src/config.js";
-import { parseSetupArgs, setup } from "../src/setup.js";
+import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import { main, parseSetupArgs, secretPipe, setup } from "../src/setup.js";
 
 function sink() {
 	let text = "";
@@ -110,4 +112,58 @@ test("setup writes the mail and model settings it is given, and checks its input
 	await assert.rejects(setup({ repo: "a/b", ownerLogin: "o", mailInbox: "i" }, { stdout: sink() }), /owner-email/);
 	assert.throws(() => parseSetupArgs(["--nope", "x"]), /unexpected/);
 	assert.throws(() => parseSetupArgs(["--repo"]), /unexpected/);
+});
+
+test("the secret on disk is exactly the 64 hex characters the signature check uses", async () => {
+	await inTemp(async (dir) => {
+		await setup(options, { env: { NIGHT_SHIFT_CONFIG: join(dir, "config.json") }, run: ok, stdout: sink(), randomBytes: (n) => Buffer.alloc(n, 0xcd) });
+		assert.equal(readFileSync(join(dir, "webhook-secret"), "utf8"), "cd".repeat(32));
+	});
+});
+
+test("the webhook command reads the secret on the Sprite, sends it without a newline and leaves active out", async () => {
+	await inTemp(async (dir) => {
+		const out = sink();
+		const secretFile = "/home/sprite/.night-shift/webhook-secret";
+		const env = { NIGHT_SHIFT_CONFIG: join(dir, "config.json"), NIGHT_SHIFT_WEBHOOK_SECRET_FILE: secretFile };
+		const fs = { mkdir: async () => {}, chmod: async () => {}, writeFile: async () => {} };
+		await setup({ ...options, url: "https://sprite.test" }, { env, fs, run: ok, stdout: out });
+		const text = out.text();
+		// The Sprite's own shell opens an absolute path: nothing is expanded on the caller's machine.
+		const commandLines = text.split(/\r?\n/).filter((line) => /sprite exec|gh api/.test(line));
+		assert.equal(commandLines.some((line) => line.includes("~")), false);
+		assert.ok(text.includes(`sprite exec -s <sprite> -- sh -c 'tr -d "[:space:]" < "${secretFile}"' | gh api repos/acme/widgets/hooks`));
+		assert.equal(text.includes("active="), false);
+		assert.match(text, /-F "config\[secret\]=@-"/);
+	});
+});
+
+test("secretPipe quotes a path for both shells", () => {
+	// The single quote ends the quoted text, is written as \' and starts it again. $ is escaped for the inner shell.
+	assert.equal(secretPipe("/a b/it's$HOME", "box"), String.raw`sprite exec -s box -- sh -c 'tr -d "[:space:]" < "/a b/it'\''s\$HOME"'`);
+});
+
+test("the command line sets up, reports bad input and offers help", async () => {
+	await inTemp(async (dir) => {
+		const out = sink();
+		const err = sink();
+		const env = { NIGHT_SHIFT_CONFIG: join(dir, "config.json") };
+		assert.equal(await main(["--repo", "acme/widgets", "--owner-login", "owner"], { env, run: ok, stdout: out, stderr: err }), 0);
+		assert.match(out.text(), /Webhook URL/);
+		assert.equal(await main(["--help"], { stdout: out, stderr: err }), 0);
+		assert.equal(await main(["--nope", "x"], { stdout: out, stderr: err }), 2);
+		assert.match(err.text(), /usage: node src\/setup\.js/);
+		assert.equal(await main(["--repo", "bad", "--owner-login", "o"], { env, stdout: out, stderr: err }), 1);
+	});
+});
+
+test("node src/setup.js is an entry point that runs", () => {
+	const script = fileURLToPath(new URL("../src/setup.js", import.meta.url));
+	const help = spawnSync(process.execPath, [script, "--help"], { encoding: "utf8" });
+	assert.equal(help.status, 0);
+	assert.match(help.stdout, /--owner-login/);
+	// Bad input stops before anything is written or run.
+	const bad = spawnSync(process.execPath, [script, "--repo", "nope", "--owner-login", "o"], { encoding: "utf8" });
+	assert.equal(bad.status, 1);
+	assert.match(bad.stderr, /owner\/name/);
 });

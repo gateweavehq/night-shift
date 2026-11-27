@@ -3,7 +3,7 @@ import { createHmac } from "node:crypto";
 import { test } from "node:test";
 import { createAskAndMerge, renderAsk } from "../src/ask.js";
 import { readLedger } from "../src/ledger.js";
-import { address } from "./fakes/fake-ask-gateway.js";
+import { address, createFakeAskGateway } from "./fakes/fake-ask-gateway.js";
 import { SECRET, SHA, world } from "./fakes/ask-world.js";
 
 const quiet = { info() {}, warn() {}, error() {} };
@@ -76,18 +76,65 @@ test("two calls at the same time send one ask", async () => {
 	assert.equal(gateway.state.sent.length, 1);
 });
 
-test("a new head gets a new ask, and a failed send records nothing", async () => {
+test("a head that changed is not asked about again, unless the caller says so", async () => {
 	const { gateway, build } = world();
 	await build().afterPullRequest({ issue: 5, pullRequest: 7, headSha: SHA });
 	const next = "b".repeat(40);
-	assert.equal((await build().afterPullRequest({ issue: 5, pullRequest: 7, headSha: next })).asked, true);
+	// The ordinary hook runs again after a push: still one ask for this pull request.
+	assert.deepEqual(await build().afterPullRequest({ issue: 5, pullRequest: 7, headSha: next }), { asked: false, reason: "already asked" });
+	assert.equal(gateway.state.sent.length, 1);
+	// A deliberate re-ask for the new head is a separate ask, and it is sent once.
+	assert.equal((await build().afterPullRequest({ issue: 5, pullRequest: 7, headSha: next, reask: true })).asked, true);
+	assert.equal((await build().afterPullRequest({ issue: 5, pullRequest: 7, headSha: next, reask: true })).asked, false);
 	assert.equal(gateway.state.sent.length, 2);
+	assert.notEqual(gateway.state.sent[0].key, gateway.state.sent[1].key);
+});
 
+test("a failed send records nothing", async () => {
 	const failing = world();
 	const call = failing.gateway.call;
 	failing.gateway.call = async (provider, ...rest) => (provider === "agentmail" ? { status: 503, data: "down" } : call(provider, ...rest));
 	await assert.rejects(failing.build().afterPullRequest({ issue: 5, pullRequest: 7, headSha: SHA }), /status 503/);
 	assert.equal(failing.gateway.commentsOn(5).length, 0);
+});
+
+test("an email that went out before its record was written is not sent again after a restart", async () => {
+	const { gateway, build } = world();
+	gateway.state.failIssueComments = 1;
+	await assert.rejects(build().afterPullRequest({ issue: 5, pullRequest: 7, headSha: SHA }), /status 422/);
+	assert.equal(gateway.state.sent.length, 1);
+	assert.equal(readLedger(gateway.commentsOn(5), { login: "owner" }).length, 0);
+	// A restart: the same send key gets the first answer, so the owner has one email and the record is made.
+	assert.equal((await build().afterPullRequest({ issue: 5, pullRequest: 7, headSha: SHA })).asked, true);
+	assert.equal(gateway.state.sent.length, 1);
+	assert.equal(readLedger(gateway.commentsOn(5), { login: "owner" })[0].thread, "thread-1");
+	assert.equal((await build().afterPullRequest({ issue: 5, pullRequest: 7, headSha: SHA })).asked, false);
+});
+
+test("an email whose answer was lost is not sent twice either", async () => {
+	const { gateway, build } = world();
+	gateway.state.lostReplies = 1;
+	await assert.rejects(build().afterPullRequest({ issue: 5, pullRequest: 7, headSha: SHA }), /status 503/);
+	await build().afterPullRequest({ issue: 5, pullRequest: 7, headSha: SHA });
+	assert.equal(gateway.state.sent.length, 1);
+});
+
+test("a pull request comment that went out before its record was written is not posted again", async () => {
+	const { gateway, build } = world({ mail: false });
+	gateway.state.failIssueComments = 1;
+	await assert.rejects(build().afterPullRequest({ issue: 5, pullRequest: 7, headSha: SHA }), /status 422/);
+	assert.equal(gateway.commentsOn(7).length, 1);
+	assert.equal((await build().afterPullRequest({ issue: 5, pullRequest: 7, headSha: SHA })).asked, true);
+	assert.equal(gateway.commentsOn(7).length, 1);
+	assert.equal(readLedger(gateway.commentsOn(5), { login: "owner" }).length, 1);
+	assert.equal((await build().afterPullRequest({ issue: 5, pullRequest: 7, headSha: SHA })).asked, false);
+});
+
+test("a comment that looks like an ask but is from another login does not stand in for the ask", async () => {
+	const { gateway, build } = world({ mail: false });
+	gateway.comment(7, "someone-else", `fake\n\n<!-- night-shift:ask {"pr":7,"sha":"${SHA}"} -->`);
+	assert.equal((await build().afterPullRequest({ issue: 5, pullRequest: 7, headSha: SHA })).asked, true);
+	assert.equal(gateway.commentsOn(7).length, 2);
 });
 
 test("nothing is asked once the issue is finished", async () => {
@@ -116,9 +163,36 @@ test("renderAsk always says it is not an approval and how to answer", () => {
 	}
 });
 
+test("the four-dependency call works without mail and without a secret argument", async () => {
+	const gateway = createFakeAskGateway({ agentLogin: "owner" });
+	gateway.addIssue(5);
+	gateway.addPull(7, { sha: SHA });
+	const config = { repo: "acme/widgets", label: "night-shift", agentLogin: "owner", ownerLogin: "owner" };
+	const ask = createAskAndMerge({ gateway, config, log: quiet, mail: null });
+	assert.deepEqual(await ask.afterPullRequest({ issue: 5, pullRequest: 7, headSha: SHA }), { asked: true, channel: "comment" });
+	assert.deepEqual(await ask.pollMail(), { checked: 0, answers: [] });
+});
+
+test("with mail, the signing secret comes from the argument or else from the Sprite's secret file", async () => {
+	const code = createHmac("sha256", SECRET).update(`5|7|${SHA}`).digest("hex").slice(0, 4);
+	const { gateway, build } = world();
+	let reads = 0;
+	const readSecret = async () => (reads++, `${SECRET}
+`);
+	await build({ webhookSecret: undefined, readSecret }).afterPullRequest({ issue: 5, pullRequest: 7, headSha: SHA });
+	assert.equal(reads, 1);
+	assert.match(gateway.state.sent[0].text, new RegExp(`Reply YES ${code} to merge`));
+	// An empty file is an error that names the cause, and nothing is sent.
+	const w = world();
+	const broken = w.build({ webhookSecret: undefined, readSecret: async () => "  " });
+	await assert.rejects(broken.afterPullRequest({ issue: 5, pullRequest: 7, headSha: SHA }), /webhook secret.*empty/);
+	assert.equal(w.gateway.state.sent.length, 0);
+});
+
 test("the hook arguments are checked", async () => {
 	const { build } = world();
 	await assert.rejects(build().afterPullRequest({ issue: 5, pullRequest: 7, headSha: "nope" }), /commit SHA/);
 	assert.throws(() => build().afterPullRequest({ issue: 5 }), /pullRequest/);
-	assert.throws(() => createAskAndMerge({ gateway: {}, config: { repo: "a/b", ownerLogin: "o" }, log: quiet }), /secret/);
+	assert.throws(() => createAskAndMerge({ gateway: {}, config: { repo: "a/b" }, log: quiet }), /ownerLogin/);
+	assert.throws(() => createAskAndMerge({ gateway: {}, config: { repo: "a/b", ownerLogin: "o" }, log: quiet, mail: {} }), /ownerEmail/);
 });

@@ -1,6 +1,8 @@
 // The ask: after the pull request is open, Night Shift asks its owner exactly once. The answer comes
 // back as a /merge comment or an email reply, and src/merge.js carries it out.
 
+import { readFile as nodeReadFile } from "node:fs/promises";
+import { configPaths } from "./config.js";
 import { createGithub, withRetry } from "./github.js";
 import { isFinal, marker, readLedger } from "./ledger.js";
 import { redactKeyShapes } from "./log.js";
@@ -9,6 +11,7 @@ import {
 	createAskStore,
 	createMerger,
 	createPulls,
+	handledIds,
 	isOwnerAddress,
 	parseCommentCommand,
 	parseMailReply,
@@ -98,6 +101,38 @@ export function renderAsk({ channel, issue, pullRequest, url, title, stats, run,
 	return { subject: `Night Shift asks once: merge PR #${pullRequest} (issue #${issue})?`, body };
 }
 
+// The hidden last line of an ask posted as a comment. It lets a restart find an ask that went out
+// before its record on the issue was written.
+function askLine(pullRequest, headSha) {
+	return `<!-- night-shift:ask ${JSON.stringify({ pr: pullRequest, sha: headSha })} -->`;
+}
+
+function findAskComment(comments, login, pullRequest, headSha, sameHead) {
+	const trusted = String(login ?? "").toLowerCase();
+	return (comments ?? []).find((comment) => {
+		if (String(comment?.user?.login ?? "").toLowerCase() !== trusted) return false;
+		const last = String(comment.body ?? "").trimEnd().split(/\r?\n/).at(-1).trim();
+		const found = /^<!-- night-shift:ask (\{.*\}) -->$/.exec(last);
+		if (!found) return false;
+		try {
+			const data = JSON.parse(found[1]);
+			return data.pr === pullRequest && (!sameHead || data.sha === headSha);
+		} catch {
+			return false;
+		}
+	});
+}
+
+// The same ask sent again gets the same key, so AgentMail answers with the first send. A deliberate
+// re-ask for a new head has its own key.
+function idempotencyKey(repo, pullRequest, headSha, reask) {
+	return `night-shift-ask-${String(repo).replace(/[^A-Za-z0-9._~-]/g, "-")}-pr${pullRequest}${reask ? `-${headSha.slice(0, 12)}` : ""}`;
+}
+
+async function readSecretFile(env = process.env) {
+	return (await nodeReadFile(configPaths({ env }).secretPath, "utf8")).trim();
+}
+
 function numberOf(value, name) {
 	const number = typeof value === "object" && value !== null ? value.number : value;
 	if (!Number.isInteger(number) || number < 1) throw new Error(`${name} must be a number or an object with a number`);
@@ -110,11 +145,13 @@ function numberOf(value, name) {
  * @param {object} deps.config parsed config; ownerLogin is needed, ownerEmail when mail is used
  * @param {object} deps.log
  * @param {{ send: Function, readThread: Function } | null} [deps.mail] the AgentMail adapter, or none
- * @param {string} deps.webhookSecret the secret the ask code is made from
+ * @param {string} [deps.webhookSecret] the secret the ask code is made from. Only the mail path needs
+ *   it. When it is not given, it is read from the Sprite's secret file the first time it is used, so
+ *   it never has to be in the config.
+ * @param {() => Promise<string>} [deps.readSecret] how to read that file (for tests)
  * @param {{ append: Function }} [deps.journal] optional: where a lesson is also written at once
  */
-export function createAskAndMerge({ gateway, config, log, mail = null, webhookSecret, journal, github, pulls }) {
-	if (!webhookSecret) throw new Error("ask: the webhook secret is required");
+export function createAskAndMerge({ gateway, config, log, mail = null, webhookSecret, readSecret = readSecretFile, journal, github, pulls }) {
 	if (!config?.ownerLogin) throw new Error('ask: config needs "ownerLogin"');
 	if (mail && !config.ownerEmail) throw new Error('ask: config needs "ownerEmail" when mail is used');
 
@@ -125,15 +162,33 @@ export function createAskAndMerge({ gateway, config, log, mail = null, webhookSe
 	const owner = String(config.ownerLogin).toLowerCase();
 	const asking = new Map(); // pull request -> promise, so two calls cannot both send
 
-	async function ask({ issue, pullRequest, headSha, run, reader }) {
+	let secret = null;
+	async function signingSecret() {
+		if (webhookSecret) return webhookSecret;
+		secret ??= Promise.resolve()
+			.then(readSecret)
+			.then((value) => {
+				if (typeof value !== "string" || value.trim() === "") throw new Error("the webhook secret file is empty");
+				return value.trim();
+			})
+			.catch((error) => {
+				secret = null; // try again next time
+				throw new Error(`ask: the email code needs the webhook secret, which could not be read: ${error.message}`);
+			});
+		return secret;
+	}
+
+	async function ask({ issue, pullRequest, headSha, run, reader, reask = false }) {
 		const issueNumber = numberOf(issue, "issue");
 		const prNumber = numberOf(pullRequest, "pullRequest");
 		if (typeof headSha !== "string" || !/^[0-9a-f]{7,64}$/i.test(headSha)) throw new Error("headSha must be a commit SHA");
 
-		// The ledger first. A restart, a retried call or a second wake all stop here.
+		// The ledger first. A restart, a retried call or a second wake all stop here. One ask goes out
+		// for each pull request, whatever its head is by then. Only an explicit `reask` asks again
+		// about a head that has no ask yet: the owner answers for the head they saw.
 		const entries = readLedger(await github.listComments(issueNumber), { login: config.agentLogin });
 		if (isFinal(entries)) return { asked: false, reason: "finished" };
-		if (entries.some((entry) => entry.step === "asked" && entry.pr === prNumber && entry.sha === headSha)) {
+		if (entries.some((entry) => entry.step === "asked" && entry.pr === prNumber && (!reask || entry.sha === headSha))) {
 			return { asked: false, reason: "already asked" };
 		}
 
@@ -153,22 +208,30 @@ export function createAskAndMerge({ gateway, config, log, mail = null, webhookSe
 			run,
 			entries,
 			reader: reader ?? entries.findLast((entry) => entry.step === "review"),
-			code: askCode(webhookSecret, issueNumber, prNumber, headSha),
+			code: mail ? askCode(await signingSecret(), issueNumber, prNumber, headSha) : undefined,
 		});
 
-		// The ask goes out before its record, so a crash between the two can send it twice but never
-		// leaves the owner unasked. The record is retried; a failed send records nothing.
+		// The ask goes out before its record, so a crash between the two never leaves the owner
+		// unasked. It must not go out twice either, so a retry first finds the delivery that already
+		// happened: the mail by its idempotency key, the comment by its hidden line.
 		const record = { pr: prNumber, issue: issueNumber, sha: headSha, channel };
 		let note;
 		if (mail) {
-			const sent = await mail.send({ subject: text.subject, text: text.body });
+			const sent = await mail.send({
+				subject: text.subject,
+				text: text.body,
+				idempotencyKey: idempotencyKey(config.repo, prNumber, headSha, reask),
+			});
 			record.thread = sent.threadId;
 			note = `Asked the owner by email whether to merge pull request #${prNumber}. Waiting for the answer.`;
 		} else {
-			await withRetry(() => github.createComment(prNumber, `@${config.ownerLogin}\n\n${text.subject}\n\n${text.body}`), {
-				log,
-				what: `ask on pull request ${prNumber}`,
-			});
+			const posted = findAskComment(await github.listComments(prNumber), config.agentLogin, prNumber, headSha, reask);
+			if (!posted) {
+				await withRetry(
+					() => github.createComment(prNumber, `@${config.ownerLogin}\n\n${text.subject}\n\n${text.body}\n\n${askLine(prNumber, headSha)}`),
+					{ log, what: `ask on pull request ${prNumber}` },
+				);
+			}
 			note = `Asked the owner on pull request #${prNumber} whether to merge it. Waiting for the answer.`;
 		}
 		await withRetry(() => github.createComment(issueNumber, `${note}\n\n${marker("asked", record)}`), {
@@ -213,14 +276,21 @@ export function createAskAndMerge({ gateway, config, log, mail = null, webhookSe
 			const asks = (await store.pending()).filter(({ ask }) => ask.channel === "mail" && typeof ask.thread === "string");
 			const answers = [];
 			for (const found of asks) {
-				const code = askCode(webhookSecret, found.issue, found.ask.pr, found.ask.sha);
-				for (const message of await mail.readThread(found.ask.thread)) {
-					if (!isOwnerAddress(message.from, config.ownerEmail)) continue;
+				const code = askCode(await signingSecret(), found.issue, found.ask.pr, found.ask.sha);
+				const messages = await mail.readThread(found.ask.thread);
+				// A reply Night Shift has answered is not looked at again, and neither is anything before
+				// it: a newer reply is the owner's later word.
+				const answered = handledIds(await github.listComments(found.ask.pr), config.agentLogin);
+				const from = messages.findLastIndex((message) => message.id && answered.has(message.id)) + 1;
+				// Newest first. Only a message AgentMail authenticated, from exactly the owner's mailbox.
+				for (const message of messages.slice(from).reverse()) {
+					if (!message.id || !message.authenticated || !isOwnerAddress(message.from, config.ownerEmail)) continue;
 					const reply = parseMailReply(message.text);
 					if (!reply) continue;
 					if (reply.action === "merge" && !sameCode(reply.code, code)) continue;
 					log?.info("the owner answered by email", { pullRequest: found.ask.pr, action: reply.action });
-					answers.push(await merger.answer({ ...found, action: reply.action, via: "mail", reason: reply.reason }));
+					const answer = await merger.answer({ ...found, action: reply.action, via: "mail", reason: reply.reason, messageId: message.id });
+					answers.push(answer);
 					break;
 				}
 			}

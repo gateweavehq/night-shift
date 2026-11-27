@@ -13,9 +13,14 @@ export function createFakeAskGateway({ repo = "acme/widgets", agentLogin = "nigh
 		merges: [], // { number, body }
 		closed: [],
 		deletedRefs: [],
-		sent: [], // { inbox, to, subject, text }
-		threads: new Map(), // thread id -> [{ message_id, from, text, labels }]
+		refs: new Set(), // branches that exist
+		deleteStatus: null, // when set, every branch delete answers with this status
+		sent: [], // { inbox, key, to, subject, text }
+		idempotent: new Map(), // Idempotency-Key -> the first answer to that send
+		lostReplies: 0, // the next sends are delivered, but their answer is a 503
+		threads: new Map(), // thread id -> [{ message_id, from, text, labels, authentication_results }]
 		mergeStatus: 200,
+		failIssueComments: 0, // the next comment posts on an issue fail with a 422, which is not retried
 		nextId: 1,
 	};
 	const root = `/repos/${repo}`;
@@ -26,7 +31,7 @@ export function createFakeAskGateway({ repo = "acme/widgets", agentLogin = "nigh
 		return comment;
 	}
 
-	async function call(provider, method, path, body) {
+	async function call(provider, method, path, body, options) {
 		const url = new URL(path, "http://fake");
 		const route = url.pathname;
 		if (provider === "github") {
@@ -42,7 +47,13 @@ export function createFakeAskGateway({ repo = "acme/widgets", agentLogin = "nigh
 				if (method === "GET") {
 					return { status: 200, data: Number(url.searchParams.get("page") ?? 1) === 1 ? (state.comments.get(number) ?? []) : [] };
 				}
-				if (method === "POST") return { status: 201, data: addComment(number, agentLogin, body.body) };
+				if (method === "POST") {
+					if (state.failIssueComments > 0 && state.issues.some((issue) => issue.number === number)) {
+						state.failIssueComments--;
+						return { status: 422, data: { message: "Validation failed" } };
+					}
+					return { status: 201, data: addComment(number, agentLogin, body.body) };
+				}
 			}
 			match = /^\/pulls\/(\d+)$/.exec(rest);
 			if (match) {
@@ -67,18 +78,38 @@ export function createFakeAskGateway({ repo = "acme/widgets", agentLogin = "nigh
 			}
 			match = /^\/git\/refs\/heads\/(.+)$/.exec(rest);
 			if (match && method === "DELETE") {
-				state.deletedRefs.push(decodeURIComponent(match[1]));
+				const branch = decodeURIComponent(match[1]);
+				if (state.deleteStatus) return { status: state.deleteStatus, data: { message: "Reference cannot be deleted" } };
+				// GitHub answers 422 for a ref that does not exist.
+				if (!state.refs.has(branch)) return { status: 422, data: { message: "Reference does not exist" } };
+				state.refs.delete(branch);
+				state.deletedRefs.push(branch);
 				return { status: 204, data: "" };
+			}
+			match = /^\/git\/ref\/heads\/(.+)$/.exec(rest);
+			if (match && method === "GET") {
+				const branch = decodeURIComponent(match[1]);
+				return state.refs.has(branch) ? { status: 200, data: { ref: `refs/heads/${branch}` } } : { status: 404, data: { message: "Not Found" } };
 			}
 			return { status: 404, data: { message: "not found" } };
 		}
 		if (provider === "agentmail") {
 			let match = /^\/v0\/inboxes\/([^/]+)\/messages\/send$/.exec(route);
 			if (match && method === "POST") {
-				const thread = `thread-${state.sent.length + 1}`;
-				state.sent.push({ inbox: decodeURIComponent(match[1]), ...body });
-				state.threads.set(thread, [{ message_id: `m-${thread}`, from: "sender", text: body.text, labels: ["sent"] }]);
-				return { status: 200, data: { message_id: `m-${thread}`, thread_id: thread } };
+				const key = options?.headers?.["Idempotency-Key"];
+				let answer = key ? state.idempotent.get(key) : undefined;
+				if (!answer) {
+					const thread = `thread-${state.sent.length + 1}`;
+					state.sent.push({ inbox: decodeURIComponent(match[1]), key, ...body });
+					state.threads.set(thread, [{ message_id: `m-${thread}`, from: "sender", text: body.text, labels: ["sent"] }]);
+					answer = { status: 200, data: { message_id: `m-${thread}`, thread_id: thread } };
+					if (key) state.idempotent.set(key, answer);
+				}
+				if (state.lostReplies > 0) {
+					state.lostReplies--;
+					return { status: 503, data: "lost reply" };
+				}
+				return answer;
 			}
 			match = /^\/v0\/inboxes\/([^/]+)\/threads\/([^/]+)$/.exec(route);
 			if (match && method === "GET") {
@@ -98,6 +129,7 @@ export function createFakeAskGateway({ repo = "acme/widgets", agentLogin = "nigh
 			state.issues.push({ number, state: "open", labels: labelled ? [{ name: "night-shift" }] : [] });
 		},
 		addPull(number, { sha = "a".repeat(40), branch = `night-shift/issue-${number}`, headRepo = repo } = {}) {
+			state.refs.add(branch);
 			state.pulls.set(number, {
 				number,
 				state: "open",
@@ -116,8 +148,16 @@ export function createFakeAskGateway({ repo = "acme/widgets", agentLogin = "nigh
 		},
 		comment: addComment,
 		commentsOn: (number) => state.comments.get(number) ?? [],
-		reply(thread, from, text) {
-			state.threads.get(thread).push({ message_id: `r-${state.nextId++}`, from, text, labels: ["received"] });
+		// A reply as AgentMail delivers it. It is authenticated unless a test says otherwise: then it
+		// carries the label and a verdict with no pass.
+		reply(thread, from, text, { authenticated = true } = {}) {
+			state.threads.get(thread).push({
+				message_id: `r-${state.nextId++}`,
+				from,
+				text,
+				labels: authenticated ? ["received"] : ["received", "unauthenticated"],
+				authentication_results: authenticated ? { spf: "pass", dkim: "pass", dmarc: "pass" } : { spf: "none", dkim: "none", dmarc: "none" },
+			});
 		},
 	};
 }
