@@ -56,8 +56,15 @@ export function defaultSocket({ method, path, body }, { socketPath = "/.sprite/a
 	});
 }
 
+// A BigInt, so ids past 2^53 still compare exactly.
 function idNumber(id) {
-	return Number(String(id).slice(1));
+	return BigInt(String(id).slice(1));
+}
+
+function compareIds(a, b) {
+	const x = idNumber(a);
+	const y = idNumber(b);
+	return x < y ? -1 : x > y ? 1 : 0;
 }
 
 function describe(result) {
@@ -94,8 +101,13 @@ export function createSpriteEnv({ run = defaultRun, socket = defaultSocket, comm
 		}
 		return data
 			.filter((row) => ID.test(row.id))
-			.map((row) => ({ id: row.id, comment: String(row.comment ?? ""), createdAt: String(row.create_time ?? "") }))
-			.sort((a, b) => idNumber(a.id) - idNumber(b.id));
+			// A comment that is not a string is kept as "", so it can never match a tagged comment.
+			.map((row) => ({
+				id: row.id,
+				comment: typeof row.comment === "string" ? row.comment : "",
+				createdAt: typeof row.create_time === "string" ? row.create_time : "",
+			}))
+			.sort((a, b) => compareIds(a.id, b.id));
 	}
 
 	async function checkpoint(comment) {
@@ -114,7 +126,7 @@ export function createSpriteEnv({ run = defaultRun, socket = defaultSocket, comm
 			const output = `${created.stdout}${created.stderr}`.trim().slice(0, 500);
 			throw new SpriteEnvError(`the checkpoint was created but its id could not be found in the list. Create output: ${output}`);
 		}
-		return matches.reduce((best, row) => (idNumber(row.id) > idNumber(best.id) ? row : best)).id;
+		return matches.reduce((best, row) => (compareIds(row.id, best.id) > 0 ? row : best)).id;
 	}
 
 	async function restore(id) {

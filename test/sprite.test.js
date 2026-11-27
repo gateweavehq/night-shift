@@ -81,6 +81,23 @@ test("among exact matches the highest v number wins, even when it is listed firs
 	assert.equal(await env.checkpoint("mine"), "v10", "v10 is newer than v9 although it sorts lower as text");
 });
 
+test("ids past 2^53 still compare exactly, whatever the list order", async () => {
+	const { env } = checkpointEnv({
+		rows: (tagged) => [row("v9007199254740992", tagged), row("v9007199254740993", tagged)],
+	});
+	assert.equal(await env.checkpoint("big"), "v9007199254740993");
+});
+
+test("a comment that is not a string never matches, even an array holding the tagged string", async () => {
+	const { env } = checkpointEnv({ rows: (tagged) => [row("v1", tagged), row("v2", [tagged])] });
+	assert.equal(await env.checkpoint("array"), "v1");
+	const listed = await checkpointEnv({ rows: () => [row("v3", ["x"]), row("v4", 7)] }).env.listCheckpoints();
+	assert.deepEqual(
+		listed.map((r) => r.comment),
+		["", ""],
+	);
+});
+
 test("near matches are never chosen, not even a newer one", async () => {
 	const { env } = checkpointEnv({
 		rows: (tagged) => [
