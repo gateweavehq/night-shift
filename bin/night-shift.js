@@ -5,7 +5,7 @@ import { existsSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { loadConfig } from "../src/config.js";
+import { configPaths, loadConfig } from "../src/config.js";
 import { createGateway } from "../src/gateway.js";
 import { createLog, hasKeyShape } from "../src/log.js";
 import { createApp } from "../src/server.js";
@@ -40,7 +40,13 @@ export function doctor({ env = process.env, claudeDir, codexDir, home = homedir(
 async function serve({ env, stdout }) {
 	const { config, webhookSecret } = await loadConfig({ env });
 	const log = createLog({ secrets: [webhookSecret] });
-	const app = createApp({ config, webhookSecret, gateway: createGateway(), log });
+	const app = createApp({
+		config,
+		webhookSecret,
+		gateway: createGateway(),
+		log,
+		deliveriesPath: configPaths({ env }).deliveriesPath,
+	});
 	const port = Number(env.PORT ?? config.port ?? 8080);
 	await app.listen(port);
 	log.info("listening", { port, repo: config.repo, label: config.label });

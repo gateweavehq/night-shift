@@ -22,6 +22,13 @@ function entriesOf(data) {
 	return [];
 }
 
+// Media types are case-insensitive: "Application/JSON; charset=utf-8" is JSON too, and so is any
+// "+json" type such as application/vnd.github+json.
+function isJson(contentType) {
+	const type = String(contentType ?? "").split(";")[0].trim().toLowerCase();
+	return type === "application/json" || type === "text/json" || type.endsWith("+json");
+}
+
 export function createGateway({ listUrl = DEFAULT_LIST_URL, fetch: fetchFn = globalThis.fetch, timeoutMs = 30_000 } = {}) {
 	let bases = null;
 
@@ -69,7 +76,7 @@ export function createGateway({ listUrl = DEFAULT_LIST_URL, fetch: fetchFn = glo
 		});
 		const text = await res.text();
 		let data = text;
-		if ((res.headers.get("content-type") ?? "").includes("json")) {
+		if (isJson(res.headers.get("content-type"))) {
 			try {
 				data = text === "" ? null : JSON.parse(text);
 			} catch {

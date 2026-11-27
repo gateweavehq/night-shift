@@ -1,6 +1,8 @@
 // The ledger: every state change is posted to the issue first, as a comment whose last line is
 // a hidden marker. GitHub outlives a Sprite restore, so the issue thread is the source of truth.
 
+import { withRetry } from "./github.js";
+
 export const STEPS = [
 	"claimed",
 	"checkpoint",
@@ -61,10 +63,18 @@ export function claimBody() {
 	return `Night Shift picked this up.\n\n${marker("claimed", { attempt: 1 })}`;
 }
 
-// Posts the "picked up" comment unless the ledger already shows this issue was claimed.
-export async function claimIssue({ github, login, number }) {
-	const entries = readLedger(await github.listComments(number), { login });
-	if (entries.some((entry) => entry.step === "claimed")) return { posted: false, entries };
-	await github.createComment(number, claimBody());
-	return { posted: true, entries };
+// Posts the "picked up" comment unless the ledger already shows this issue was finished or
+// claimed. The ledger is read again on every attempt: a failed post may still have gone through,
+// and a second claim comment would break the one-claim rule.
+export async function claimIssue({ github, login, number, retry }) {
+	return withRetry(
+		async () => {
+			const entries = readLedger(await github.listComments(number), { login });
+			if (isFinal(entries)) return { posted: false, entries };
+			if (entries.some((entry) => entry.step === "claimed")) return { posted: false, entries };
+			await github.createComment(number, claimBody());
+			return { posted: true, entries };
+		},
+		{ what: `claim issue ${number}`, ...retry },
+	);
 }

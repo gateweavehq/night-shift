@@ -41,3 +41,8 @@ test("configPaths defaults to ~/.night-shift", () => {
 	assert.equal(paths.configPath, join("home", ".night-shift", "config.json"));
 	assert.equal(paths.secretPath, join("home", ".night-shift", "webhook-secret"));
 });
+
+test("configPaths keeps the handled delivery ids beside the config, and the path can be overridden", () => {
+	assert.equal(configPaths({ env: {}, homedir: () => "home" }).deliveriesPath, join("home", ".night-shift", "deliveries.jsonl"));
+	assert.equal(configPaths({ env: { NIGHT_SHIFT_DELIVERIES_FILE: "x.jsonl" } }).deliveriesPath, "x.jsonl");
+});

@@ -104,3 +104,108 @@ test("the queue runs one job at a time and does not queue an issue twice", async
 	await queue.idle();
 	assert.deepEqual(order, [1, 2, 1]);
 });
+
+const fastRetry = { delays: [0, 0, 0], sleep: async () => {} };
+const many = (count, make) => Array.from({ length: count }, (_, i) => make(i + 1));
+
+test("a failed lookup is retried per issue, and the scan carries on past a bad issue", async () => {
+	const fake = await startFakeGateway({
+		issues: [
+			{ number: 1, labels: label },
+			{ number: 2, labels: label },
+			{ number: 3, labels: label },
+			{ number: 4, labels: label },
+		],
+		comments: { 2: [note(20, bot, "merged")], 4: [note(40, bot, "merged")] },
+	});
+	try {
+		const github = createGithub({ gateway: createGateway({ listUrl: fake.listUrl }), repo: "acme/widgets" });
+		const lines = [];
+		const log = createLog({ write: (line) => lines.push(line) });
+		const queue = createQueue({ process: async () => {}, log: quiet });
+		fake.fail("GET", /^\/issues\/2\/comments$/, 503, { times: 2 }); // passes on the third try
+		fake.fail("GET", /^\/issues\/3\/comments$/, 503, { times: 100 }); // never passes
+		const queued = await reconcile({ github, queue, label: "night-shift", login: bot, log, retry: fastRetry });
+		await queue.idle();
+		// 1 has no marker; 2 is final once its lookup passes; 3 could not be read, so its job decides.
+		assert.deepEqual(queued, [1, 3]);
+		assert.ok(lines.some((line) => line.includes("reconcile could not read an issue")));
+	} finally {
+		await fake.close();
+	}
+});
+
+test("a failed list of open issues is retried at start-up", async () => {
+	const fake = await startFakeGateway({ issues: [{ number: 1, labels: label }] });
+	try {
+		const github = createGithub({ gateway: createGateway({ listUrl: fake.listUrl }), repo: "acme/widgets" });
+		const queue = createQueue({ process: async () => {}, log: quiet });
+		fake.fail("GET", /^\/issues$/, 503, { times: 2 });
+		const queued = await reconcile({ github, queue, label: "night-shift", login: bot, log: quiet, retry: fastRetry });
+		assert.deepEqual(queued, [1]);
+	} finally {
+		await fake.close();
+	}
+});
+
+test("start-up reads every page of issues and comments before it decides", async () => {
+	// Page size 2, so 45 issues are 23 pages: more than the old limit of 20.
+	const issues = many(45, (number) => ({ number, labels: label }));
+	const fake = await startFakeGateway({
+		issues,
+		comments: {
+			44: [...many(44, (id) => note(id, "other-user", "claimed")), note(500, bot, "merged")],
+			43: many(41, (id) => ({ id: 1000 + id, user: { login: bot }, body: "chatter" })),
+		},
+	});
+	try {
+		const github = createGithub({ gateway: createGateway({ listUrl: fake.listUrl }), repo: "acme/widgets", perPage: 2 });
+		const queue = createQueue({ process: async () => {}, log: quiet });
+		const queued = await reconcile({ github, queue, label: "night-shift", login: bot, log: quiet, retry: fastRetry });
+		assert.equal(queued.includes(45), true, "issue on page 23 is queued");
+		assert.equal(queued.includes(44), false, "the final marker on page 23 of its comments is seen");
+		assert.equal(queued.includes(43), true);
+		assert.equal(queued.length, 44);
+	} finally {
+		await fake.close();
+	}
+});
+
+test("a claim or a final marker beyond page 20 of the comments is seen", async () => {
+	const filler = (from) => many(2050, (i) => ({ id: from + i, user: { login: "someone" }, body: "chatter" }));
+	const fake = await startFakeGateway({
+		issues: [
+			{ number: 1, labels: label },
+			{ number: 2, labels: label },
+		],
+		comments: {
+			1: [...filler(0), note(9001, bot, "claimed")],
+			2: [...filler(10_000), note(9002, bot, "merged")],
+		},
+	});
+	try {
+		const app = createApp({
+			config: { repo: "acme/widgets", label: "night-shift", agentLogin: bot, limits: {} },
+			webhookSecret: "whsec-test",
+			gateway: createGateway({ listUrl: fake.listUrl }),
+			log: quiet,
+			onIssue: async ({ number }) => void worked.push(number),
+		});
+		const worked = [];
+		await app.reconcile();
+		await app.queue.idle();
+		assert.deepEqual(worked, [1]); // 1 is claimed already, 2 is finished
+		assert.equal(fake.state.requests.some((r) => r.method === "POST"), false);
+	} finally {
+		await fake.close();
+	}
+});
+
+test("a list that never ends is an error, not a short list", async () => {
+	let calls = 0;
+	const gateway = {
+		call: async () => ({ status: 200, data: [{ number: ++calls }], headers: {} }),
+	};
+	const github = createGithub({ gateway, repo: "acme/widgets", perPage: 1 });
+	await assert.rejects(github.listComments(1), /more than/);
+});

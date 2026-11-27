@@ -1,6 +1,7 @@
 // One job at a time, in order. An issue that is already waiting or running is not queued twice.
 // The queue lives in memory: after a restart it is rebuilt from the ledger by reconcile().
 
+import { withRetry } from "./github.js";
 import { isFinal, readLedger } from "./ledger.js";
 
 export function createQueue({ process: work, log }) {
@@ -48,15 +49,29 @@ export function createQueue({ process: work, log }) {
 	};
 }
 
-// Start-up: queue every open labelled issue that has no final marker yet.
-export async function reconcile({ github, queue, label, login, log }) {
-	const issues = await github.listOpenLabeledIssues(label);
+// Start-up: queue every open labelled issue that has no final marker yet. Each lookup is retried
+// with backoff on its own. An issue whose ledger still cannot be read is queued anyway, so the
+// job (which reads the ledger again before it claims) decides; one bad issue never stops the scan.
+export async function reconcile({ github, queue, label, login, log, retry }) {
+	const issues = await withRetry(() => github.listOpenLabeledIssues(label), { what: "list open issues", log, ...retry });
 	const queued = [];
+	let unread = 0;
 	for (const issue of issues) {
-		const entries = readLedger(await github.listComments(issue.number), { login });
-		if (isFinal(entries)) continue;
+		let finished = false;
+		try {
+			const comments = await withRetry(() => github.listComments(issue.number), {
+				what: `read comments of issue ${issue.number}`,
+				log,
+				...retry,
+			});
+			finished = isFinal(readLedger(comments, { login }));
+		} catch (error) {
+			unread++;
+			log.error("reconcile could not read an issue", { issue: issue.number, error });
+		}
+		if (finished) continue;
 		if (queue.enqueue(issue.number)) queued.push(issue.number);
 	}
-	log.info("reconciled", { open: issues.length, queued: queued.length });
+	log.info("reconciled", { open: issues.length, queued: queued.length, unread });
 	return queued;
 }

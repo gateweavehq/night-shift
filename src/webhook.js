@@ -2,8 +2,71 @@
 // fast and leaves the work to the queue, because GitHub gives up on a slow delivery.
 
 import { createHmac, timingSafeEqual } from "node:crypto";
+import { appendFileSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { dirname } from "node:path";
 
-const MAX_SEEN = 2048;
+// GitHub only lets a delivery be redelivered for a few days. Ids are kept well past that, by age
+// and not by count, so a burst of other deliveries cannot push an id out early.
+const RETENTION_MS = 14 * 24 * 60 * 60 * 1000;
+
+// The delivery ids already handled. With a path they are also kept in a file (one JSON line per
+// id), so a restart does not forget them. A file that cannot be read or written costs only the
+// memory of the restart: the store keeps working in memory and reports the problem through onError.
+export function createDeliveryStore({ path, now = () => Date.now(), retentionMs = RETENTION_MS, onError = () => {} } = {}) {
+	const seen = new Map(); // id -> time; insertion order is time order
+
+	function prune() {
+		const cutoff = now() - retentionMs;
+		let pruned = false;
+		for (const [id, time] of seen) {
+			if (time >= cutoff) break;
+			seen.delete(id);
+			pruned = true;
+		}
+		return pruned;
+	}
+
+	if (path) {
+		try {
+			for (const line of readFileSync(path, "utf8").split("\n")) {
+				try {
+					const { id, time } = JSON.parse(line);
+					if (typeof id === "string" && Number.isFinite(time)) seen.set(id, time);
+				} catch {
+					// A torn or blank line, for example from a crash in the middle of a write.
+				}
+			}
+			if (prune()) {
+				const lines = [...seen].map(([id, time]) => JSON.stringify({ id, time }));
+				writeFileSync(`${path}.tmp`, lines.length ? `${lines.join("\n")}\n` : "");
+				renameSync(`${path}.tmp`, path);
+			}
+		} catch (error) {
+			if (error?.code !== "ENOENT") onError(error);
+		}
+	}
+
+	return {
+		has(id) {
+			const time = seen.get(id);
+			return time !== undefined && time >= now() - retentionMs;
+		},
+		add(id) {
+			const time = now();
+			seen.delete(id);
+			seen.set(id, time);
+			prune();
+			if (!path) return;
+			try {
+				mkdirSync(dirname(path), { recursive: true });
+				appendFileSync(path, `${JSON.stringify({ id, time })}\n`);
+			} catch (error) {
+				onError(error);
+			}
+		},
+		size: () => seen.size,
+	};
+}
 
 export function sign(secret, rawBody) {
 	return `sha256=${createHmac("sha256", secret).update(rawBody).digest("hex")}`;
@@ -21,15 +84,13 @@ function first(value) {
 	return Array.isArray(value) ? value[0] : value;
 }
 
-export function createWebhookHandler({ secret, label, queue, onComment = async () => {}, log }) {
+export function createWebhookHandler({ secret, label, repo, queue, onComment = async () => {}, log, deliveries }) {
 	if (!secret) throw new Error("a webhook secret is required");
+	if (!repo) throw new Error("the repository is required");
 	const wanted = String(label).toLowerCase();
-	const seen = new Set();
-
-	function remember(id) {
-		seen.add(id);
-		if (seen.size > MAX_SEEN) seen.delete(seen.values().next().value);
-	}
+	const wantedRepo = String(repo).toLowerCase();
+	const seen =
+		deliveries ?? createDeliveryStore({ onError: (error) => log.warn("delivery ids could not be saved", { error }) });
 
 	// headers: lower-case names, as node:http gives them. rawBody: the Buffer as it arrived.
 	function handle({ headers, rawBody }) {
@@ -40,21 +101,31 @@ export function createWebhookHandler({ secret, label, queue, onComment = async (
 		const event = first(headers["x-github-event"]);
 		const deliveryId = first(headers["x-github-delivery"]);
 
-		if (event === "ping") return { status: 200, body: { ok: true, pong: true } };
-
+		// Before any event is dispatched, a ping included: a redelivery must never do the work twice.
 		if (deliveryId) {
 			if (seen.has(deliveryId)) {
 				log.info("webhook ignored: repeated delivery", { delivery: deliveryId });
 				return { status: 202, body: { ignored: "repeated delivery" } };
 			}
-			remember(deliveryId);
+			seen.add(deliveryId);
 		}
+
+		if (event === "ping") return { status: 200, body: { ok: true, pong: true } };
 
 		let payload;
 		try {
 			payload = JSON.parse(rawBody.toString("utf8"));
 		} catch {
 			return { status: 400, body: { error: "body is not JSON" } };
+		}
+
+		// Issue numbers repeat across repositories, so only this service's own repository counts.
+		if (event === "issues" || event === "issue_comment") {
+			const from = String(payload?.repository?.full_name ?? "").toLowerCase();
+			if (from !== wantedRepo) {
+				log.warn("webhook ignored: other repository", { event, delivery: deliveryId, repository: from });
+				return { status: 202, body: { ignored: "other repository" } };
+			}
 		}
 
 		if (event === "issues" && payload.action === "labeled") {

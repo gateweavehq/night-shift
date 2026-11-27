@@ -31,3 +31,27 @@ test("log leaves ordinary text and the placeholder alone", () => {
 	assert.equal(hasKeyShape("sprites-gateway"), false);
 	assert.equal(hasKeyShape("sk-test-not-a-key"), true);
 });
+
+test("log redacts a key that follows a newline or other escaped character", () => {
+	const { log, lines } = capture([]);
+	const key = "sk-test-not-a-key";
+	log.info(`first line\n${key}`, {
+		tab: `a\t${key}`,
+		quote: `"${key}"`,
+		nested: { deep: [{ text: `x\r\n${key}` }] },
+		error: new Error(`failed\n${key}`, { cause: new Error(`cause\n${key}`) }),
+		[`name\n${key}`]: 1,
+	});
+	assert.equal(lines.length, 1);
+	assert.equal(lines[0].includes("not-a-key"), false, lines[0]);
+	assert.equal(JSON.parse(lines[0]).message, "first line\n[redacted]");
+	assert.equal(JSON.parse(lines[0]).error.message, "failed\n[redacted]");
+});
+
+test("log redacts a secret that follows a newline, and a caller cannot overwrite the level", () => {
+	const secret = "whsec-test-secret-value-1234";
+	const { log, lines } = capture([secret]);
+	log.warn(`a\n${secret}`, { level: "debug", error: new Error(`b\n${secret}`) });
+	assert.equal(lines[0].includes("secret-value"), false);
+	assert.equal(JSON.parse(lines[0]).level, "warn");
+});

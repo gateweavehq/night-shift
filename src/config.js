@@ -29,7 +29,9 @@ export function parseConfig(raw) {
 export function configPaths({ env = process.env, homedir = nodeHomedir } = {}) {
 	const configPath = env.NIGHT_SHIFT_CONFIG || join(homedir(), ".night-shift", "config.json");
 	const secretPath = env.NIGHT_SHIFT_WEBHOOK_SECRET_FILE || join(dirname(configPath), "webhook-secret");
-	return { configPath, secretPath };
+	// Delivery ids already handled, kept so a restart does not run a redelivery again.
+	const deliveriesPath = env.NIGHT_SHIFT_DELIVERIES_FILE || join(dirname(configPath), "deliveries.jsonl");
+	return { configPath, secretPath, deliveriesPath };
 }
 
 export async function loadConfig({ env = process.env, homedir = nodeHomedir, readFile = nodeReadFile } = {}) {

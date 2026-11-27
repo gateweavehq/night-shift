@@ -37,13 +37,27 @@ test("gateway sends a JSON body and never an Authorization header", async () => 
 	}
 });
 
-test("gateway returns the text when the response is not JSON, and the status when it fails", async () => {
+test("gateway returns the parsed body and the status when a request fails", async () => {
 	const fake = await startFakeGateway();
 	try {
 		const gateway = createGateway({ listUrl: fake.listUrl });
 		const res = await gateway.call("github", "GET", "/repos/acme/widgets/nothing");
 		assert.equal(res.status, 404);
 		assert.deepEqual(res.data, { message: "not found" });
+	} finally {
+		await fake.close();
+	}
+});
+
+test("gateway parses a JSON media type in any case, and returns the text of a plain-text response", async () => {
+	const fake = await startFakeGateway();
+	try {
+		const gateway = createGateway({ listUrl: fake.listUrl });
+		const json = await gateway.call("github", "GET", "/repos/acme/widgets/mixed-case-json");
+		assert.deepEqual(json.data, { ok: true });
+		const text = await gateway.call("github", "GET", "/repos/acme/widgets/plain-text");
+		assert.equal(text.status, 200);
+		assert.equal(text.data, "just text");
 	} finally {
 		await fake.close();
 	}

@@ -8,6 +8,9 @@ export async function startFakeGateway({ repo = "acme/widgets", agentLogin = "ni
 		issues: issues.map((issue) => ({ state: "open", labels: [], ...issue })),
 		comments: new Map(Object.entries(comments).map(([number, list]) => [Number(number), [...list]])),
 		requests: [],
+		// Injected faults: { method, path (RegExp), status, times, commit }. A fault with commit set
+		// still stores the posted comment, then answers with the error: a post that went through.
+		failures: [],
 		nextCommentId: 1000,
 	};
 	let base = "";
@@ -37,6 +40,24 @@ export async function startFakeGateway({ repo = "acme/widgets", agentLogin = "ni
 		const root = `/v1/gateway/github/conn_fake/repos/${repo}`;
 		if (!url.pathname.startsWith(`${root}/`)) return json(res, 404, { message: "not found" });
 		const rest = url.pathname.slice(root.length);
+		const fault = state.failures.find((f) => f.times > 0 && f.method === req.method && f.path.test(rest));
+		if (fault) {
+			fault.times--;
+			if (fault.commit) {
+				const posted = /^\/issues\/(\d+)\/comments$/.exec(rest);
+				const comment = { id: state.nextCommentId++, user: { login: agentLogin }, body: JSON.parse(text).body };
+				state.comments.set(Number(posted[1]), [...(state.comments.get(Number(posted[1])) ?? []), comment]);
+			}
+			return json(res, fault.status, { message: "injected failure" });
+		}
+		if (req.method === "GET" && rest === "/mixed-case-json") {
+			res.writeHead(200, { "content-type": "Application/JSON; Charset=UTF-8" });
+			return res.end(JSON.stringify({ ok: true }));
+		}
+		if (req.method === "GET" && rest === "/plain-text") {
+			res.writeHead(200, { "content-type": "text/plain" });
+			return res.end("just text");
+		}
 		const page = Number(url.searchParams.get("page") ?? 1);
 		const perPage = Number(url.searchParams.get("per_page") ?? 30);
 		const paginate = (list) => list.slice((page - 1) * perPage, page * perPage);
@@ -66,6 +87,10 @@ export async function startFakeGateway({ repo = "acme/widgets", agentLogin = "ni
 
 	return {
 		base,
+		// Makes the next `times` requests that match answer with `status`.
+		fail(method, path, status = 503, { times = 1, commit = false } = {}) {
+			state.failures.push({ method, path, status, times, commit });
+		},
 		listUrl: `${base}/v1/gateway/list`,
 		state,
 		commentsOn: (number) => state.comments.get(number) ?? [],
