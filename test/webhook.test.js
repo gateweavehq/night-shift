@@ -259,13 +259,13 @@ test("a repeated ping is ignored like any repeated delivery", async () => {
 	}
 });
 
-test("delivery ids are not forgotten when many others arrive", () => {
+test("delivery ids are not forgotten when many others arrive", async () => {
 	const queued = [];
 	const handler = createWebhookHandler({
 		secret: SECRET,
 		label: "night-shift",
 		repo: "acme/widgets",
-		queue: { enqueue: (n) => (queued.push(n), true) },
+		queue: { enqueue: (n) => (queued.push(n), true), idle: async () => {} },
 		log: createLog({ write: () => {} }),
 	});
 	const deliver = (delivery, number) => {
@@ -273,9 +273,9 @@ test("delivery ids are not forgotten when many others arrive", () => {
 		const headers = { "x-github-event": "issues", "x-github-delivery": delivery, "x-hub-signature-256": sign(SECRET, rawBody) };
 		return handler.handle({ headers, rawBody });
 	};
-	assert.equal(deliver("first", 1).status, 202);
-	for (let i = 0; i < 5000; i++) deliver(`other-${i}`, 2);
-	assert.deepEqual(deliver("first", 1).body, { ignored: "repeated delivery" });
+	assert.equal((await deliver("first", 1)).status, 202);
+	for (let i = 0; i < 5000; i++) await deliver(`other-${i}`, 2);
+	assert.deepEqual((await deliver("first", 1)).body, { ignored: "repeated delivery" });
 	assert.equal(queued.filter((n) => n === 1).length, 1);
 });
 

@@ -499,6 +499,43 @@ test("a /merge posted while the service was down merges after the restart, pinne
 	}
 });
 
+test("the start-up keep-awake hold is taken before any GitHub read and covers the reconcile and the scan", async () => {
+	const github = createFakeGithub({ agentLogin: OWNER, hexShas: true });
+	const first = await startService({ github });
+	first.issue(1);
+	await first.label(1);
+	await until(() => first.steps(1).includes("asked"), "the ask");
+	await first.stop();
+	github.addComment(101, "/merge", OWNER);
+
+	// Only the start-up task is recorded; the runner's own heartbeat has a name of its own.
+	const events = [];
+	const requestsBefore = github.state.requests.length;
+	const record = (op) => async (name) => {
+		if (name !== "night-shift-wake") return;
+		events.push({ op, requests: github.state.requests.length, merges: github.state.merges.length });
+	};
+	const spriteEnv = {
+		checkpoint: async () => "v0",
+		restore: async () => {},
+		listCheckpoints: async () => [],
+		task: { start: record("start"), refresh: async () => {}, end: record("end") },
+	};
+	const second = await startService({ github, deps: { spriteEnv } });
+	try {
+		await until(() => events.some((e) => e.op === "end"), "the end of the start-up task");
+		assert.deepEqual(events.map((e) => e.op), ["start", "end"]);
+		// Started before the recovery or the reconcile read anything from GitHub.
+		assert.equal(events[0].requests, requestsBefore);
+		// Ended after the scan carried out the /merge, and after every GitHub call of the start-up.
+		assert.equal(events[1].merges, 1);
+		assert.equal(events[1].requests, github.state.requests.length);
+		assert.equal(second.steps(1).includes("merged"), true);
+	} finally {
+		await second.stop();
+	}
+});
+
 test("a /merge that was turned away with a 503 while the service restarted merges once it is back", async () => {
 	const github = createFakeGithub({ agentLogin: OWNER, hexShas: true });
 	const first = await startService({ github });

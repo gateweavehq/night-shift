@@ -32,7 +32,7 @@ export function createServer({ handler, log, maxBodyBytes = MAX_BODY_BYTES }) {
 				}
 				chunks.push(chunk);
 			}
-			const { status, body } = handler.handle({ headers: req.headers, rawBody: Buffer.concat(chunks) });
+			const { status, body } = await handler.handle({ headers: req.headers, rawBody: Buffer.concat(chunks) });
 			reply(res, status, body);
 		} catch (error) {
 			log.error("request failed", { error });
@@ -45,7 +45,8 @@ export function createServer({ handler, log, maxBodyBytes = MAX_BODY_BYTES }) {
 // deliveriesPath keeps handled delivery ids across restarts. retry ({ delays, sleep }) tunes backoff.
 // halted() says a checkpoint was restored: no job starts and no delivery is taken until the restart.
 // afterReconcile runs after every reconcile (start-up included), for work that GitHub will not send again.
-export function createApp({ config, webhookSecret, gateway, log, onIssue = async () => {}, onComment, deliveriesPath, retry, halted = () => false, afterReconcile }) {
+// wake (src/wake.js) keeps the Sprite awake from a webhook's answer to the end of the work it starts.
+export function createApp({ config, webhookSecret, gateway, log, onIssue = async () => {}, onComment, deliveriesPath, retry, halted = () => false, afterReconcile, wake }) {
 	const github = createGithub({ gateway, repo: config.repo });
 	const wanted = String(config.label).toLowerCase();
 
@@ -89,6 +90,7 @@ export function createApp({ config, webhookSecret, gateway, log, onIssue = async
 		log,
 		deliveries,
 		halted,
+		wake,
 	});
 	const server = createServer({ handler, log });
 
