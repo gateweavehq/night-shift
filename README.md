@@ -59,14 +59,12 @@ the tests pass. When an attempt fails, it posts the lesson to the issue first, t
 
 A restore rolls back the Sprite's disk: the working copy, the saved change, Night Shift's local journal and
 anything else the coder wrote there. It also restarts the environment, so every process ends. It does not
-undo GitHub. The lessons in the issue thread survive, and the next attempt reads them. On our Sprite a
-checkpoint took about 0.2 s, and the Sprite answered again about 1.4 s after a restore.
+undo GitHub. The lessons in the issue thread survive, and the next attempt reads them.
 
 ### The service
 
 `setup` creates the service with `sprite-env services create night-shift --cmd node --args <path>/bin/night-shift.js,serve --http-port 8080`.
-Sprites runs `night-shift serve` and sends the Sprite's URL to port 8080. On our Sprite the service was
-running again about 1.4 s after a restore. While an issue is worked, Night Shift holds a Sprites task, so
+Sprites runs `night-shift serve` and sends the Sprite's URL to port 8080. While an issue is worked, Night Shift holds a Sprites task, so
 the Sprite stays awake; it ends the task before a restore. A Sprite sleeps when no request is open, so Night
 Shift takes a keep-awake task before it answers a webhook and ends it when the work is done.
 
@@ -93,7 +91,7 @@ The Sprite's URL is public, because GitHub cannot send a Sprites token. The sign
 delivery needs a valid `X-Hub-Signature-256`, an HMAC-SHA256 of the raw body with the webhook secret,
 compared in constant time. Anything else gets `401`. Delivery ids are kept on the Sprite's disk, so a
 restore forgets the ids recorded after its checkpoint. A repeated delivery is still harmless, because
-Night Shift reads GitHub again before it acts. On our Sprite, requests were answered in 0.3 to 0.4 s, also after nine idle minutes.
+Night Shift reads GitHub again before it acts.
 
 ## Run your own
 
