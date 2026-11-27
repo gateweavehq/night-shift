@@ -21,3 +21,7 @@ jobs:
         with:
           node-version: ${{ matrix.node }}
       - run: npm test
+      # The real sandbox: it creates a user and namespaces with sudo, so it runs only here, never in npm test.
+      - name: sandbox integration test (Linux)
+        if: runner.os == 'Linux'
+        run: npm run test:sandbox

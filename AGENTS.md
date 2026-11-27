@@ -129,7 +129,8 @@ There is no verdict field. The reader lists problems and never approves.
 
 `~/.night-shift/config.json`, with the path overridable:
 `{ repo, label, agentLogin, ownerLogin, coder: { kind, model, family },
-reader: { model, family }, limits: { maxAttempts, coderMinutes, testMinutes } }`.
+reader: { model, family }, limits: { maxAttempts, coderMinutes, testMinutes }, sandbox }`. `sandbox` is true or false; see the
+threat model.
 The webhook secret is the one secret on the Sprite, in `~/.night-shift/webhook-secret` (mode 600).
 
 ### `log` (src/log.js)
@@ -141,17 +142,59 @@ redacts the given secrets and anything shaped like a key (`sk-`, `ghp_`, `gho_`,
 
 - `night-shift serve` runs the service. Without `hooks` it wires `createAskAndMerge` from src/ask.js into the runner:
   `afterPullRequest` asks the owner once, and `issue_comment` webhooks reach `onIssueComment`. Mail is not part of v1.
-- `night-shift doctor` checks that no key or signed-in coding agent is on the Sprite.
+- `night-shift doctor` checks that no key or signed-in coding agent is on the Sprite, and prints the sandbox self-test (see
+  the threat model).
 - `night-shift setup` is `node src/setup.js` (`setup` and `parseSetupArgs` from src/setup.js): both make the webhook secret,
-  write the config and create the service. `node src/setup.js` keeps working.
+  write the config and create the service. On Linux they also do the sandbox's one-time work with sudo.
+  `node src/setup.js` keeps working.
 - `main(argv, { env, stdout, stderr, hooks, deps })`: `deps` is for tests (`gateway`, `spriteEnv`, `coder`, `reader`,
-  `runnerOptions`, `retry`, `logWrite`, `onListening`).
+  `runnerOptions`, `retry`, `logWrite`, `onListening`, `platform`, `sandbox`, `createProxy`, and `doctor` for doctor's own).
 
 ### Threat model
 
-- The coder runs as the same user as Night Shift, so a hostile issue can make it read `~/.night-shift/webhook-secret` and
-  leak it in a form no exact-match redaction catches. Anyone holding the secret can forge signed webhook events.
-- So a webhook body is a hint and GitHub is the truth. No decision rests on what a signed body claims when GitHub can
+- The coder's tests are code it may change, so the coder can run any code. On the service's own user that code could
+  call the GitHub connector as the owner (the merge endpoint included), read the webhook secret and use the Sprite's
+  management socket. So everything that runs workspace code goes through one launcher in src/sandbox.js: the coder
+  (Claude Code, or Codex) and every test run. Nothing else runs workspace code. The service's own git commands read
+  the working copy, and its `.git` stays the service's (below).
+- The launcher is `sudo -n unshare --net --mount --fork -- /bin/sh -c <LAUNCH_SCRIPT> night-shift-sandbox <uid> <gid>
+  env -i HOME=... PATH=... <passed vars> <absolute command> <args>`. As root, the script brings `lo` up, runs
+  `mount --make-rprivate /`, binds `/dev/null` over `/.sprite/api.sock`, mounts a fresh tmpfs on `/run`,
+  `/.sprite/checkpoints`, `/.sprite/logs`, `/.sprite/policy` and `/.sprite/tmp` where they exist, then runs
+  `setpriv --reuid --regid --clear-groups --no-new-privs`. The user is `night-shift-coder`. `PATH` is the copied coder
+  binaries (`/opt/night-shift/bin`), `/.sprite/bin`, node's directory and the system's. Commands are absolute, because
+  sudo's `secure_path` lacks `/.sprite/bin`. `HOME` and `PATH` cannot be overridden by what a caller passes; the tests
+  get `env: {}`.
+- Working copies live in `/var/lib/night-shift/workspaces/issue-<n>` (`workspaceRoot` of the runner). Before each
+  sandboxed run, `sandbox.enter(dir)` gives the service's files in it to the coder user, except the top-level `.git`,
+  and leaves the directory itself the service's, with the coder's group and mode 1770: the sticky bit stops the coder
+  from replacing `.git`, where a hook, `core.fsmonitor` or a filter would run as the service. After it,
+  `sandbox.leave(dir)` kills every process of the coder user and gives back what the coder owns, never following a
+  link. Both run in `finally`, around the coder and around the tests. Saved changes, the rollback marker and the
+  journal stay in `~/.night-shift`, out of the coder's reach.
+- The model is reached only through src/model-proxy.js, served by `serve` on `/var/lib/night-shift/model.sock`. Inside
+  the sandbox, src/bridge.js listens on `127.0.0.1:8765` and pipes to that socket; its source is passed to `node -e`,
+  because the coder user cannot read this checkout. The coder's base URL is the bridge. The proxy forwards only to
+  paths under the model connector's base URL (`modelBaseUrl`). It refuses dot segments, encoded dots, slashes and
+  backslashes, absolute-form and authority-form targets, `CONNECT` and upgrades, drops `Authorization` and
+  `x-api-key`, and passes streaming answers through. Test runs get no bridge.
+- Fail closed: before it listens, `serve` runs a self-test through the launcher and the bridge, and refuses to start,
+  with a log line naming each failed check, unless all hold: it runs as `night-shift-coder`; reading the webhook secret
+  and the config fails; a TCP connect to `api.sprites.dev:443` fails; a request to the management socket fails;
+  `sudo -n true` fails; a request through the bridge reaches the proxy (`/night-shift-proxy/ping`, answered by the
+  proxy itself). `doctor` prints each check and whether the copied coder binary is older than the service user's; it
+  uses a proxy socket of its own.
+- `setup` does the one-time work with sudo, and every step can be repeated: the system user with a nologin shell and
+  its own home, a git config that lets it run `git diff` on a copy the service owns, the workspace root, and a copy of
+  the configured coder family's binary (`readlink -f`, then `install`) with its version recorded in
+  `~/.night-shift/sandbox.json`.
+- The `sandbox` setting is on by default on Linux and may not be false there. Elsewhere it cannot run, so it is off,
+  for development only, and `serve` logs a warning.
+- `npm test` stays fakes only. `npm run test:sandbox` (test/integration/sandbox.linux.js) runs the real launcher on
+  Linux with passwordless sudo, in its own CI step: the real self-test, the hand-over, the test runner, and a break
+  check for each guard. Without sudo or the tools it is skipped, and says why.
+- The webhook secret is still the one secret on the Sprite. If it ever leaked, anyone holding it could forge signed
+  webhook events, so a webhook body is a hint and GitHub is the truth. No decision rests on what a signed body claims when GitHub can
   confirm it through the connector, which acts as the owner:
   - Before an issue is claimed, it is read again (`GET /repos/{repo}/issues/{n}`). It must be open, carry the label now
     and not be a pull request.
@@ -183,7 +226,9 @@ redacts the given secrets and anything shaped like a key (`sk-`, `ghp_`, `gho_`,
 - The first filters on the signed body stay. A merge still needs the head the owner was asked about.
 - Nothing posted to GitHub can carry the exact secret (the choke point above), and the Sprite holds no other secret.
 - Limits: a secret changed beyond exact matching (split, encoded) is not caught, and a forger with the secret can still
-  make Night Shift look at a real labelled issue.
+  make Night Shift look at a real labelled issue. The coder can still spend the model budget through the proxy. The
+  change itself is untrusted, so the second reader and the owner review it. A kernel escape is out of scope. Off
+  Linux there is no sandbox.
 
 ### Runner hooks (src/runner.js)
 

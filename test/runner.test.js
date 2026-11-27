@@ -1315,3 +1315,48 @@ test("a 503 after GitHub saved the green comment is retried with the default del
 		assert.equal(lines.filter((l) => l.message === "ledger: green").length, 1);
 	});
 });
+
+// ---- the sandbox ----
+
+/** A sandbox that only records what the runner asks of it. */
+function recordingSandbox(world) {
+	const spawns = {};
+	return {
+		spawns,
+		spawnFor: ({ bridge }) => (spawns[bridge ? "bridge" : "plain"] = Object.assign(() => assert.fail("not spawned here"), { bridge })),
+		killTree: async () => ({ confirmed: true }),
+		enter: async (dir) => void world.events.push(`enter ${path.basename(dir)}`),
+		leave: async (dir) => void world.events.push(`leave ${path.basename(dir)}`),
+	};
+}
+
+test("with the sandbox, the coder and the tests each run while the coder user holds the working copy, outside the data directory", async () => {
+	await withWorld({}, async (world) => {
+		const sandbox = recordingSandbox(world);
+		const workspaceRoot = path.join(world.root, "workspaces");
+		const result = await world.boot({ sandbox, workspaceRoot }).run({ number: 1 });
+		assert.equal(result.status, "pull-request");
+		const around = quietEvents(world).filter((e) => /^(enter|leave|coder|tests|build|commit)/.test(e));
+		assert.deepEqual(around, ["leave issue-1", "build", "enter issue-1", "coder", "leave issue-1", "enter issue-1", "tests", "leave issue-1", "commit", "leave issue-1"]);
+		assert.equal(world.coderCalls[0].workdir, path.join(workspaceRoot, "issue-1"));
+		// The tests get the sandbox's spawn and kill, no bridge, and nothing of the service's environment.
+		const [tests] = world.testCalls;
+		assert.equal(tests.spawn, sandbox.spawns.plain);
+		assert.deepEqual(tests.env, {});
+		assert.equal(typeof tests.killTree, "function");
+		assert.equal(existsSync(path.join(workspaceRoot, "issue-1")), false, "the working copy is removed after the pull request");
+	});
+});
+
+test("with the sandbox, the working copy is taken back even when the coder throws", async () => {
+	await withWorld({}, async (world) => {
+		const sandbox = recordingSandbox(world);
+		world.script.coder.push(async () => {
+			throw new Error("the coder crashed");
+		});
+		await assert.rejects(world.boot({ sandbox, workspaceRoot: path.join(world.root, "workspaces") }).run({ number: 1 }), ProcessRestarted);
+		const around = quietEvents(world).filter((e) => /^(enter|leave|coder)/.test(e));
+		assert.deepEqual(around.slice(0, 4), ["leave issue-1", "enter issue-1", "coder", "leave issue-1"]);
+		assert.equal(world.ledger(1).find((e) => e.step === "attempt-failed").lesson.includes("the coder crashed"), true);
+	});
+});

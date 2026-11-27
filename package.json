@@ -13,6 +13,7 @@
 		"node": ">=22"
 	},
 	"scripts": {
-		"test": "node --test \"test/**/*.test.js\""
+		"test": "node --test \"test/**/*.test.js\"",
+		"test:sandbox": "node --test test/integration/sandbox.linux.js"
 	}
 }

@@ -9,10 +9,13 @@ import { realpathSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { configPaths } from "./config.js";
+import { setupSandbox } from "./sandbox.js";
 import { defaultRun } from "./sprite.js";
 
 export const SERVICE_NAME = "night-shift";
 export const HTTP_PORT = 8080;
+/** Which coder binary setup copied into the sandbox, and its version. Next to the config. */
+export const SANDBOX_RECORD = "sandbox.json";
 
 const OPTIONS = {
 	"--repo": "repo",
@@ -84,6 +87,8 @@ export function secretPipe(secretPath, sprite = "<sprite>") {
  * @param {{mkdir: Function, writeFile: Function, chmod: Function}} [deps.fs]
  * @param {{write: (text: string) => void}} [deps.stdout]
  * @param {string} [deps.bin] the command the service runs
+ * @param {Function|null} [deps.sandboxSetup] the sandbox's one-time work with sudo (`setupSandbox` from src/sandbox.js); it
+ *   runs on Linux only, and null skips it
  */
 export async function setup(
 	options,
@@ -95,6 +100,8 @@ export async function setup(
 		fs = { mkdir: nodeMkdir, writeFile: nodeWriteFile, chmod: nodeChmod },
 		stdout = process.stdout,
 		bin = BIN,
+		platform = process.platform,
+		sandboxSetup = platform === "linux" ? setupSandbox : null,
 	} = {},
 ) {
 	const config = buildConfig(options);
@@ -136,6 +143,11 @@ export async function setup(
 		newService = false;
 	}
 
+	// The coder and the tests run as their own user, so that user, its binary and the workspaces are made here.
+	const sandboxLines = sandboxSetup
+		? await sandboxSetup({ coderKind: config.coder?.kind, recordPath: resolve(dir, SANDBOX_RECORD), run, env, home: homedir(), writeFile: fs.writeFile })
+		: [`night-shift: sandbox setup skipped on ${platform}; the sandbox needs Linux`];
+
 	const base = String(options.url ?? env.NIGHT_SHIFT_PUBLIC_URL ?? "").replace(/\/+$/, "");
 	const webhookUrl = `${base || "https://<your-sprite-url>"}/webhook`;
 	stdout.write(
@@ -143,6 +155,7 @@ export async function setup(
 			`night-shift: config written to ${configPath}`,
 			newSecret ? `night-shift: webhook secret created at ${secretPath} (not shown)` : `night-shift: webhook secret kept at ${secretPath} (not shown)`,
 			newService ? `night-shift: service "${SERVICE_NAME}" created on port ${HTTP_PORT}` : `night-shift: service "${SERVICE_NAME}" already exists, left as it is`,
+			...sandboxLines.map((line) => (line.startsWith("night-shift:") ? line : `night-shift: ${line}`)),
 			"",
 			`Webhook URL: ${webhookUrl}`,
 			base ? "" : "The Sprite's URL is the one `sprite info` shows. It must be public: GitHub sends no Sprites token.",

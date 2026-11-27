@@ -260,6 +260,10 @@ const startedCommand = (result) => result.started === true;
  * @param {object} [deps.retry] `{ delays, sleep }` for GitHub calls
  * @param {number} [deps.heartbeatMs]
  * @param {string} [deps.heartbeatExpire]
+ * @param {object} [deps.sandbox] from src/sandbox.js. With it, the coder and every test run go through the sandbox:
+ *   the working copy is handed to the coder user before each run and taken back after it.
+ * @param {string} [deps.workspaceRoot] where the working copies live, outside the service user's home. Without it,
+ *   each lives in `dataDir`.
  * The rest are for tests: `runTests`, `createWorkspace`, `openWorkspace` and `commitAndOpenPullRequest`
  * default to the real ones.
  */
@@ -277,6 +281,8 @@ export function createRunner({
 	retry,
 	heartbeatMs = 60_000,
 	heartbeatExpire = "5m",
+	sandbox = null,
+	workspaceRoot,
 	runTests = defaultRunTests,
 	createWorkspace = defaultCreateWorkspace,
 	openWorkspace = defaultOpenWorkspace,
@@ -337,6 +343,31 @@ export function createRunner({
 
 	const issueDir = (number) => path.join(dataDir, `issue-${number}`);
 	const snapshotDir = (number, round) => path.join(issueDir(number), `change-${round}`);
+	// The working copy. The saved changes and the rollback marker stay in `dataDir`, out of the coder's reach.
+	const workDirOf = (number) => (workspaceRoot ? path.join(workspaceRoot, `issue-${number}`) : path.join(issueDir(number), "work"));
+
+	// Removes an issue's files. A working copy the sandbox may still hold is taken back first, so it can be removed.
+	async function removeIssue(number) {
+		if (workspaceRoot) {
+			if (sandbox) await sandbox.leave(workDirOf(number));
+			await rm(workDirOf(number), { recursive: true, force: true });
+		}
+		await rm(issueDir(number), { recursive: true, force: true });
+	}
+
+	// Runs `fn` while the coder user holds the working copy. It is taken back even when `fn` fails, and before any
+	// git command of the service reads it again.
+	async function sandboxed(dir, fn) {
+		if (!sandbox) return fn();
+		await sandbox.enter(dir);
+		try {
+			return await fn();
+		} finally {
+			await sandbox.leave(dir);
+		}
+	}
+	// The tests get no bridge and no variable of the service's.
+	const testOptions = sandbox ? { spawn: sandbox.spawnFor({ bridge: false }), killTree: (child) => sandbox.killTree(child), env: {} } : {};
 
 	// The rollback marker lives on the disk a checkpoint covers. It is written after the checkpoint it names
 	// was taken, so restoring that checkpoint removes it. It is what a restore that never finished leaves.
@@ -437,7 +468,7 @@ export function createRunner({
 				{ reason: why },
 				[`Night Shift gave up: ${why}`, ...(lessons.length > 0 ? ["", "What it learned:", "", ...lessons] : [])].join("\n"),
 			);
-			await rm(issueDir(number), { recursive: true, force: true });
+			await removeIssue(number);
 			return { status: "gave-up" };
 		}
 
@@ -523,7 +554,7 @@ export function createRunner({
 				{ attempt: current.attempt, number: result.pullNumber, url: result.pullUrl, branch: result.branch, headSha: result.commitSha, commits },
 				`Night Shift opened pull request #${result.pullNumber}: ${result.pullUrl}`,
 			);
-			await rm(issueDir(number), { recursive: true, force: true });
+			await removeIssue(number);
 			// The heartbeat stays until the hook has returned: the caller of the run ends it.
 			const pullRequest = { number: result.pullNumber, url: result.pullUrl, branch: result.branch };
 			await resolvedHooks.afterPullRequest({ issue, pullRequest, headSha: result.commitSha });
@@ -533,7 +564,8 @@ export function createRunner({
 		async function runCoder(workspace, command, task) {
 			await heartbeat.beat();
 			try {
-				return await coder.run({ ...task, lessons: await journal.lessons(), testCommand: command, workdir: workspace.dir });
+				const lessons = await journal.lessons();
+				return await sandboxed(workspace.dir, () => coder.run({ ...task, lessons, testCommand: command, workdir: workspace.dir }));
 			} catch (error) {
 				return { ok: false, error: `the coding agent could not run: ${error.message}` };
 			}
@@ -543,7 +575,7 @@ export function createRunner({
 		// `before` is the verified change. Whatever is saved and reviewed afterwards is that list, not a new read.
 		async function testChange(workspace, command, before) {
 			await heartbeat.beat();
-			const result = await runTests({ dir: workspace.dir, command, timeoutMs: testTimeoutMs, redact });
+			const result = await sandboxed(workspace.dir, () => runTests({ dir: workspace.dir, command, timeoutMs: testTimeoutMs, redact, ...testOptions }));
 			await heartbeat.beat();
 			const touched = result.exitCode === 0 ? changedPaths(before, await workspace.changedFiles()) : [];
 			return { ...result, command, touched };
@@ -628,7 +660,7 @@ export function createRunner({
 			let why = "its working copy could not be opened again";
 			if (snapshot?.workspaceBase) {
 				try {
-					const opened = await openWorkspace({ dir: path.join(issueDir(number), "work"), baseSha: snapshot.workspaceBase, commitSha: snapshot.baseSha, redact });
+					const opened = await openWorkspace({ dir: workDirOf(number), baseSha: snapshot.workspaceBase, commitSha: snapshot.baseSha, redact });
 					if (changedPaths(snapshot.files, await opened.changedFiles()).length === 0) workspace = opened;
 					else why = "its working copy no longer matched the saved change";
 				} catch (error) {
@@ -685,8 +717,8 @@ export function createRunner({
 		const startId = await spriteEnv.checkpoint(`night-shift issue ${number} attempt ${attempt}`);
 		await post(number, "checkpoint", { attempt, id: startId }, `Night Shift took checkpoint ${startId} before attempt ${attempt}.`);
 
-		await rm(issueDir(number), { recursive: true, force: true });
-		const workDir = path.join(issueDir(number), "work");
+		await removeIssue(number);
+		const workDir = workDirOf(number);
 		await mkdir(issueDir(number), { recursive: true });
 		await heartbeat.beat();
 		const workspace = await createWorkspace({ gateway, repo: config.repo, dir: workDir, branch: base, redact });

@@ -248,15 +248,31 @@ export function tail(text, max = 2000) {
  * @param {{ coder: { kind: string, model: string } }} config
  * @param {object} [deps] `baseUrl` is the model gateway's base URL for Claude Code; `models` is the
  *   client from src/models.js for the edit loop; `redact` cleans every summary and failure detail before it is cut to length
- *   (the webhook secret and key shapes; it defaults to key shapes only); `spawn`, `parentEnv`, `wallClockMs`, `platform` and `taskkill` are for tests.
+ *   (the webhook secret and key shapes; it defaults to key shapes only); `sandbox` (from src/sandbox.js) runs the coder in
+ *   the sandbox, behind the bridge, and `baseUrl` is then the bridge's; `spawn`, `kill`, `parentEnv`, `wallClockMs`,
+ *   `platform` and `taskkill` are for tests.
  * @returns {{ kind: string, family: string, run: (task: object) => Promise<object> }}
  */
 export function createCoder(config, deps = {}) {
 	const { kind, model, family } = config.coder;
-	const options = { model, wallClockMs: deps.wallClockMs, spawn: deps.spawn, parentEnv: deps.parentEnv, platform: deps.platform, taskkill: deps.taskkill, maxOutputBytes: deps.maxOutputBytes, redact: deps.redact ?? redactKeyShapes };
+	// In the sandbox the coder starts behind the bridge, as the coder user, and only root can end it.
+	const sandbox = deps.sandbox ?? null;
+	const options = {
+		model,
+		wallClockMs: deps.wallClockMs,
+		spawn: sandbox ? sandbox.spawnFor({ bridge: true }) : deps.spawn,
+		kill: sandbox ? (child) => sandbox.stop(child) : deps.kill,
+		parentEnv: deps.parentEnv,
+		platform: deps.platform,
+		taskkill: deps.taskkill,
+		maxOutputBytes: deps.maxOutputBytes,
+		redact: deps.redact ?? redactKeyShapes,
+	};
+	// The sandbox runs absolute paths only: the binaries setup copied.
+	const binary = (name) => deps.command ?? (sandbox ? `${sandbox.paths.binDir}/${name}` : name);
 	let adapter;
-	if (kind === "claude-code") adapter = createClaudeCodeCoder({ ...options, baseUrl: deps.baseUrl, maxTurns: deps.maxTurns, command: deps.command });
-	else if (kind === "codex") adapter = createCodexCoder({ ...options, env: deps.env, command: deps.command });
+	if (kind === "claude-code") adapter = createClaudeCodeCoder({ ...options, baseUrl: deps.baseUrl, maxTurns: deps.maxTurns, command: binary("claude"), sandboxed: Boolean(sandbox) });
+	else if (kind === "codex") adapter = createCodexCoder({ ...options, env: deps.env, command: binary("codex"), baseUrl: sandbox ? deps.baseUrl : undefined, sandbox });
 	else if (kind === "edit-loop") adapter = createEditLoopCoder({ models: deps.models, model, redact: options.redact });
 	else throw new Error(`unknown coder kind "${kind}"`);
 	return {

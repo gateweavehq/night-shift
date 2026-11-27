@@ -253,14 +253,40 @@ answer. Today the comment is the only way to ask, and `/merge` and `/close` are 
 ## Safety model
 
 - The webhook secret is the only secret on the Sprite. Every key stays in a Sprites connector.
-- The coder runs as the same user as Night Shift, so a hostile issue could make it read that secret.
-- So GitHub, not the webhook, decides what is claimed and what is merged.
-- Limit: the coder can run code, because the tests it runs are code it may change. That code runs as the
-  same user on the same Sprite, so it can do what Night Shift can do: call the GitHub connector as you
-  (including the merge endpoint) and use the Sprite's management socket. The connector policy keeps
-  that to one repository's issues, pull requests and Git data, with no direct write to `main`. Label
-  only issues whose full text you have read.
+- The coder can run any code, because the tests it runs are code it may change. So the coder and every
+  test run go through one sandbox. It runs them as the dedicated user `night-shift-coder`, in new
+  network and mount namespaces:
+  - **Network:** loopback only. The model is reached through a proxy that Night Shift holds. A small
+    bridge inside the sandbox listens on `127.0.0.1` and pipes to the proxy's Unix socket. The proxy
+    forwards only to the model connector's base URL. It refuses any other path, absolute-form targets
+    and `CONNECT`, and drops the coder's `Authorization` header, because the gateway adds the key.
+    Test runs get no bridge.
+  - **Files:** the coder cannot read the webhook secret or the config. Working copies live outside the
+    service user's home, in `/var/lib/night-shift/workspaces`. The coder writes there, but `.git` stays
+    Night Shift's, so the coder cannot plant a hook or a setting that git would run as Night Shift.
+  - **The Sprite:** the management socket `/.sprite/api.sock` is masked with `/dev/null`, and `/run` and
+    the Sprite's other mounts get a fresh tmpfs.
+  - **Privileges:** no supplementary groups and no new privileges, so `sudo` fails. The environment is
+    built from nothing: the coder's `HOME`, a `PATH`, and only the variables Night Shift passes on purpose.
+- So the coder cannot call the GitHub connector, the merge endpoint included, cannot read the webhook
+  secret, and cannot use the management socket. Night Shift merges only on your `/merge`.
+- `setup` does the one-time work with sudo, and can be run again. It creates the user, copies the
+  configured coder's binary (`claude` or `codex`) into `/opt/night-shift/bin` and creates the workspace
+  root. Run it again after you update that binary: `doctor` says when the copy is older.
+- It fails closed. At start-up `serve` runs a self-test through the sandbox, and refuses to start unless
+  every check holds: the secret and the config cannot be read, `api.sprites.dev:443` cannot be reached,
+  the management socket does not answer, `sudo -n true` fails, and a request through the bridge reaches
+  the proxy. `doctor` prints each check with its result.
+- The `sandbox` setting is on by default on Linux and cannot be turned off there. On other platforms the
+  sandbox cannot run, so it is off, for development only, and `serve` logs a warning.
+- GitHub, not the webhook, still decides what is claimed and what is merged.
 - Comments, titles, bodies and commit messages are cleaned of the secret and key-shaped values. File content and paths are never rewritten; one that holds the exact secret is refused. This only guards against accidental leaks.
+- What is left:
+  - the coder can still spend the model budget through the proxy;
+  - the change itself is untrusted, so the second reader and you review it before your `/merge`;
+  - a kernel escape is out of scope.
+- `npm test` uses fakes only. `npm run test:sandbox` runs the real sandbox on Linux with passwordless
+  sudo; CI runs it on its Ubuntu runner.
 - The full threat model is in [`AGENTS.md`](AGENTS.md#threat-model).
 
 ## Development
