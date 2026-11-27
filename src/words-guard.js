@@ -1,16 +1,22 @@
 // The second reader lists problems and never approves. Its output must not sound like an approval,
 // so these phrases are asked for again once and then stripped.
 
+// Words inside a phrase may be split by any run of whitespace, including a line break or a
+// zero-width character, so "looks\ngood" is the same phrase as "looks good".
+const GAP = "[\\s\\u200b-\\u200d\\u2060\\ufeff]+";
+const phrase = (...words) => words.join(GAP);
+
 // A fresh regex per call: a shared /g regex keeps state between .test() calls.
-const pattern = () => /\bapprov(?:e|es|ed|ing)\b|\blgtm\b|\blooks good\b|\bready to merge\b/gi;
+const pattern = () =>
+	new RegExp(`\\bapprov(?:e|es|ed|ing)\\b|\\blgtm\\b|\\b${phrase("looks", "good")}\\b|\\b${phrase("ready", "to", "merge")}\\b`, "gi");
 
 export const REMOVED = "[removed]";
 
-/** True when any string inside `value` (a string, array or plain object) holds a banned phrase. */
+/** True when any string inside `value` (a string, array or plain object, keys included) holds a banned phrase. */
 export function hasBannedWords(value) {
 	if (typeof value === "string") return pattern().test(value);
 	if (Array.isArray(value)) return value.some(hasBannedWords);
-	if (value && typeof value === "object") return Object.values(value).some(hasBannedWords);
+	if (value && typeof value === "object") return Object.entries(value).some(([key, inner]) => hasBannedWords(key) || hasBannedWords(inner));
 	return false;
 }
 
@@ -19,7 +25,7 @@ export function stripBannedWords(value) {
 	if (typeof value === "string") return value.replace(pattern(), REMOVED);
 	if (Array.isArray(value)) return value.map(stripBannedWords);
 	if (value && typeof value === "object") {
-		return Object.fromEntries(Object.entries(value).map(([key, inner]) => [key, stripBannedWords(inner)]));
+		return Object.fromEntries(Object.entries(value).map(([key, inner]) => [stripBannedWords(key), stripBannedWords(inner)]));
 	}
 	return value;
 }

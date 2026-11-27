@@ -57,17 +57,86 @@ export function buildEnv(parentEnv, extra = {}) {
 	return { HOME: find("HOME") ?? homedir(), PATH: find("PATH") ?? "", ...extra };
 }
 
+const isWindows = process.platform === "win32";
+const STOP_WAIT_MS = 5000;
+
+function alive(pid) {
+	try {
+		process.kill(pid, 0);
+		return true;
+	} catch (error) {
+		// EPERM means it exists and is not ours to signal.
+		return error.code === "EPERM";
+	}
+}
+
+async function allGone(pids, waitMs) {
+	const deadline = Date.now() + waitMs;
+	for (;;) {
+		if (!pids.some(alive)) return true;
+		if (Date.now() >= deadline) return false;
+		await new Promise((resolve) => setTimeout(resolve, 25));
+	}
+}
+
+// taskkill walks the whole tree from the root and names every process it ended.
+function taskkill(pid) {
+	return new Promise((resolve) => {
+		let out = "";
+		try {
+			const killer = nodeSpawn("taskkill", ["/PID", String(pid), "/T", "/F"], { windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
+			killer.stdout.on("data", (chunk) => (out += chunk));
+			killer.stderr.on("data", (chunk) => (out += chunk));
+			killer.on("error", () => resolve(out));
+			killer.on("close", () => resolve(out));
+		} catch {
+			resolve(out);
+		}
+	});
+}
+
 /**
- * Runs a process with stdin closed and stops it at the wall-clock limit.
+ * Ends a child and everything it started, then waits until none of it is left. On Windows that is
+ * `taskkill /T`; elsewhere the child leads its own process group (see `spawn` below), so one signal
+ * reaches the group.
+ * @returns {Promise<boolean>} false when something was still running after the wait
+ */
+export async function killTree(child, waitMs = STOP_WAIT_MS) {
+	const pid = child.pid;
+	if (pid === undefined) return true;
+	if (isWindows) {
+		const out = await taskkill(pid);
+		const pids = new Set([pid]);
+		// Each line names the ended process first and its parent after it: "PID 12 (child process of PID 7)".
+		for (const row of out.split(/\r?\n/)) {
+			const match = /\bPID\s+(\d+)/i.exec(row);
+			if (match && Number(match[1]) !== process.pid) pids.add(Number(match[1]));
+		}
+		child.kill("SIGKILL");
+		return allGone([...pids], waitMs);
+	}
+	try {
+		process.kill(-pid, "SIGKILL");
+	} catch {
+		child.kill("SIGKILL");
+	}
+	return allGone([-pid], waitMs);
+}
+
+/**
+ * Runs a process with stdin closed and stops it at the wall-clock limit. At the limit the whole
+ * process tree is ended, and the result is only returned once it has exited. If some of it cannot be
+ * ended, `error` says so.
  * @returns {Promise<{ exitCode: number|null, signal: string|null, timedOut: boolean, durationMs: number, stdout: string, stderr: string, error?: string }>}
  */
-export function runProcess({ command, args, cwd, env, spawn = nodeSpawn, wallClockMs = DEFAULT_WALL_CLOCK_MS, maxOutputBytes = 1_000_000 }) {
+export function runProcess({ command, args, cwd, env, spawn = nodeSpawn, wallClockMs = DEFAULT_WALL_CLOCK_MS, maxOutputBytes = 1_000_000, kill = killTree }) {
 	return new Promise((resolve) => {
 		const started = Date.now();
 		let stdout = "";
 		let stderr = "";
 		let settled = false;
 		let timedOut = false;
+		let exit = {};
 		let timer;
 		let child;
 
@@ -80,22 +149,31 @@ export function runProcess({ command, args, cwd, env, spawn = nodeSpawn, wallClo
 		const keep = (current, chunk) => (current.length < maxOutputBytes ? current + chunk : current);
 
 		try {
-			child = spawn(command, args, { cwd, env, stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
+			// Off Windows the child gets its own process group, so the group can be ended as one.
+			child = spawn(command, args, { cwd, env, stdio: ["ignore", "pipe", "pipe"], windowsHide: true, detached: !isWindows });
 		} catch (error) {
 			finish({ error: error.message });
 			return;
 		}
 		child.stdout.on("data", (chunk) => (stdout = keep(stdout, chunk)));
 		child.stderr.on("data", (chunk) => (stderr = keep(stderr, chunk)));
-		child.on("error", (error) => finish({ error: error.message }));
-		child.on("close", (exitCode, signal) => finish({ exitCode, signal }));
-		timer = setTimeout(() => {
+		child.on("error", (error) => !timedOut && finish({ error: error.message }));
+		child.on("close", (exitCode, signal) => {
+			exit = { exitCode, signal };
+			if (!timedOut) finish(exit);
+		});
+		timer = setTimeout(async () => {
 			timedOut = true;
-			child.kill("SIGKILL");
 			// A grandchild may hold the pipes open, so do not wait for "close".
 			child.stdout.destroy();
 			child.stderr.destroy();
-			finish({});
+			let stopped = false;
+			try {
+				stopped = await kill(child);
+			} catch {
+				stopped = false;
+			}
+			finish(stopped ? exit : { ...exit, error: "the coding agent's processes could not be stopped at the time limit" });
 		}, wallClockMs);
 	});
 }

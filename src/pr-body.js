@@ -2,10 +2,43 @@
 import { stripBannedWords } from "./words-guard.js";
 
 const MAX_TEXT = 1000;
+const SEVERITIES = new Set(["blocking", "should-fix", "nit"]);
 
-function clip(value) {
-	const text = stripBannedWords(String(value ?? "")).replace(/\s+/g, " ").trim();
-	return text.length > MAX_TEXT ? `${text.slice(0, MAX_TEXT)}...` : text;
+/**
+ * One line of safe text. Every field that reaches the body goes through here: line breaks and
+ * control characters are collapsed first, then the text is cut, then banned phrases are removed from
+ * what is left. Filtering last means collapsing cannot build a phrase, and the cut cannot leave a
+ * half word that matches one.
+ */
+function line(value, max = MAX_TEXT) {
+	const flat = String(value ?? "")
+		.replace(/[\u0000-\u001f\u007f\u0085]/g, " ")
+		.replace(/\s+/g, " ")
+		.trim();
+	let text = flat.length > max ? flat.slice(0, max) : flat;
+	for (let pass = 0; pass < 3; pass++) {
+		const next = stripBannedWords(text);
+		if (next === text) break;
+		text = next;
+	}
+	return flat.length > max ? `${text}...` : text;
+}
+
+/**
+ * Free text for a paragraph or list item. It cannot open a heading, list, quote, rule or code fence
+ * at the start of a line, and it cannot open an HTML comment (a forged ledger marker would be one).
+ */
+function plain(value, max) {
+	return line(value, max)
+		.replace(/^(?=[#>+\-*=|~]|\d+[.)]|`{3})/, "\\")
+		.replaceAll("<", "&lt;");
+}
+
+// Free text could hold backticks, which would end the code span early.
+function code(value) {
+	// A comment opener is neutralised even inside the span, so no raw scan of the body finds a forged marker.
+	const text = line(value, 300).replaceAll("`", "'").replaceAll("<!", "&lt;!");
+	return `\`${text === "" ? "(empty)" : text}\``;
 }
 
 /** 12000 -> "12 s", 65000 -> "1 min 5 s". */
@@ -16,15 +49,14 @@ export function formatDuration(ms) {
 	return `${minutes} min ${seconds % 60} s`;
 }
 
-// Free text could hold backticks, which would end the code span early.
-const code = (value) => `\`${String(value).replaceAll("`", "'")}\``;
-
 function renderFinding(finding) {
 	const where = finding.file ? ` ${code(finding.line ? `${finding.file}:${finding.line}` : finding.file)}` : "";
-	const state = finding.status ? ` (${finding.status})` : "";
-	const lines = [`${finding.rank}. **${finding.severity}**${state}${where}: ${clip(finding.claim)}`];
-	if (finding.evidence) lines.push(`   - Evidence: ${clip(finding.evidence)}`);
-	if (finding.fix) lines.push(`   - Suggested fix: ${clip(finding.fix)}`);
+	const severity = SEVERITIES.has(finding.severity) ? finding.severity : line(finding.severity, 40).replaceAll("*", "") || "unknown";
+	const state = finding.status ? ` (${line(finding.status, 40).replace(/[()*]/g, "")})` : "";
+	const rank = Number.isFinite(finding.rank) ? finding.rank : line(finding.rank, 10).replace(/\D/g, "");
+	const lines = [`${rank}. **${severity}**${state}${where}: ${plain(finding.claim)}`];
+	if (finding.evidence) lines.push(`   - Evidence: ${plain(finding.evidence)}`);
+	if (finding.fix) lines.push(`   - Suggested fix: ${plain(finding.fix)}`);
 	return lines.join("\n");
 }
 
@@ -37,23 +69,25 @@ function renderFinding(finding) {
  * @param {{ findings: object[], notChecked: string }} input.reader findings as src/reader.js returns them
  */
 export function renderPullRequestBody({ issueNumber, summary, files, run, reader }) {
-	const changed = files.map((file) => `- ${file.status} ${code(file.path)}`);
+	const changed = files.map((file) => `- ${line(file.status, 40)} ${code(file.path)}`);
 	const checkpoints = run.checkpoints?.length ? run.checkpoints.map(code).join(", ") : "none";
 	const findings = reader.findings.length > 0 ? reader.findings.map(renderFinding) : ["The second reader listed no problems."];
+	const summaryText = plain(summary);
+	const notChecked = plain(reader.notChecked);
 	return [
 		"## What changed",
 		"",
-		summary ? clip(summary) : "The coding agent did not describe its change.",
+		summaryText || "The coding agent did not describe its change.",
 		"",
 		...changed,
-		...(issueNumber === undefined ? [] : ["", `Closes #${issueNumber}.`]),
+		...(Number.isInteger(issueNumber) ? ["", `Closes #${issueNumber}.`] : []),
 		"",
 		"## What ran",
 		"",
 		`- Command: ${code(run.command)}`,
 		`- Result: ${run.passed ? "passed" : "failed"}`,
 		`- Duration: ${formatDuration(run.durationMs)}`,
-		`- Attempts: ${run.attempts}`,
+		`- Attempts: ${Number.isInteger(run.attempts) ? run.attempts : line(run.attempts, 10)}`,
 		`- Checkpoints: ${checkpoints}`,
 		"",
 		"## Second reader's findings (not an approval)",
@@ -62,7 +96,7 @@ export function renderPullRequestBody({ issueNumber, summary, files, run, reader
 		"",
 		...findings,
 		"",
-		`Not checked: ${reader.notChecked ? clip(reader.notChecked) : "nothing stated."}`,
+		`Not checked: ${notChecked || "nothing stated."}`,
 		"",
 	].join("\n");
 }

@@ -5,7 +5,7 @@ import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promis
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { after, before, test } from "node:test";
-import { buildEnv, buildPrompt, createCoder } from "../src/coder/index.js";
+import { buildEnv, buildPrompt, createCoder, runProcess } from "../src/coder/index.js";
 import { resolveInside } from "../src/coder/edit-loop.js";
 import { createModelClient } from "../src/models.js";
 import { chatReply, createScriptedGateway } from "./fakes/scripted-gateway.js";
@@ -14,12 +14,18 @@ import { chatReply, createScriptedGateway } from "./fakes/scripted-gateway.js";
 // there, change a file, and print what the real tools print.
 const FAKE_CLAUDE = `
 import { readFileSync, writeFileSync } from "node:fs";
+import { spawn } from "node:child_process";
 const args = process.argv.slice(2);
 writeFileSync(".fake-env.json", JSON.stringify(process.env));
 writeFileSync(".fake-args.json", JSON.stringify(args));
 writeFileSync(".fake-pid", String(process.pid));
 const prompt = args[args.indexOf("-p") + 1];
-if (prompt.includes("HANG-FOREVER")) setInterval(() => {}, 1000);
+if (prompt.includes("SPAWN-GRANDCHILD")) {
+	// A helper that holds the same pipes and outlives its parent, like a dev server the agent started.
+	const helper = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "inherit" });
+	writeFileSync(".fake-grandchild-pid", String(helper.pid));
+	setInterval(() => {}, 1000);
+} else if (prompt.includes("HANG-FOREVER")) setInterval(() => {}, 1000);
 else if (prompt.includes("FAIL-NOW")) { console.error("boom"); process.exit(1); }
 else {
 	writeFileSync("hello.txt", "changed by claude\\n");
@@ -322,6 +328,91 @@ test("the edit loop reports a model that changed nothing", async () => {
 		const result = await coder.run({ issue, workdir: dir });
 		assert.equal(result.ok, false);
 		assert.match(result.summary, /no files/);
+	} finally {
+		await rm(dir, { recursive: true, force: true });
+	}
+});
+
+const isAlive = (pid) => {
+	try {
+		process.kill(pid, 0);
+		return true;
+	} catch (error) {
+		return error.code === "EPERM";
+	}
+};
+
+test("at the wall-clock limit the whole process tree is gone before the run returns", async () => {
+	const dir = await workdir();
+	let grandchild;
+	try {
+		const coder = createCoder(claudeConfig, { baseUrl, parentEnv: parentEnv(), spawn: spawnFromPath, wallClockMs: 4000 });
+		const result = await coder.run({ issue: { ...issue, title: "SPAWN-GRANDCHILD" }, workdir: dir });
+
+		assert.equal(result.ok, false);
+		assert.equal(result.timedOut, true);
+		grandchild = Number(await readFile(join(dir, ".fake-grandchild-pid"), "utf8"));
+		const parent = Number(await readFile(join(dir, ".fake-pid"), "utf8"));
+		// No waiting here: the run must not return while either is still running.
+		assert.equal(isAlive(parent), false, "the coder process should be gone");
+		assert.equal(isAlive(grandchild), false, "the process the coder started should be gone");
+	} finally {
+		if (grandchild && isAlive(grandchild)) process.kill(grandchild, "SIGKILL");
+		await rm(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+	}
+});
+
+test("a process tree that cannot be stopped is reported, not hidden", async () => {
+	const dir = await workdir();
+	try {
+		const coder = createCoder(claudeConfig, { baseUrl, parentEnv: parentEnv(), spawn: spawnFromPath, wallClockMs: 1500 });
+		const run = await runProcess({
+			command: process.execPath,
+			args: ["-e", "setInterval(() => {}, 1000)"],
+			cwd: dir,
+			env: parentEnv(),
+			wallClockMs: 300,
+			kill: async (child) => {
+				child.kill("SIGKILL");
+				return false;
+			},
+		});
+		assert.equal(run.timedOut, true);
+		assert.match(run.error, /could not be stopped/);
+		assert.ok(coder);
+	} finally {
+		await rm(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+	}
+});
+
+test("a link inside the repository to Git metadata is refused for reads and writes, and nothing is written", async (t) => {
+	const dir = await workdir();
+	try {
+		await mkdir(join(dir, ".git", "hooks"), { recursive: true });
+		await mkdir(join(dir, "sub"));
+		try {
+			await symlink(join(dir, ".git"), join(dir, "gitlink"), "junction");
+			await symlink(join(dir, ".git"), join(dir, "sub", "deeper"), "junction");
+		} catch {
+			t.skip("this system does not allow links");
+			return;
+		}
+		for (const path of ["gitlink/config", "gitlink/hooks/pre-commit", "sub/deeper/HEAD", "gitlink"]) {
+			await assert.rejects(resolveInside(dir, path), /\.git/, path);
+		}
+		await mkdir(join(dir, "real"));
+		await assert.doesNotReject(resolveInside(dir, "real/fine.txt"));
+
+		// Through the whole loop: the model asks to read the config and to write a hook.
+		await writeFile(join(dir, ".git", "config"), "[core]\nsecret-looking = no\n");
+		const { gateway, coder } = editLoopSetup([
+			chatReply({ files: ["gitlink/config"] }),
+			chatReply({ files: [{ path: "hello.txt", content: "changed\n" }, { path: "gitlink/hooks/pre-commit", content: "evil" }] }),
+		]);
+		await assert.rejects(coder.run({ issue, workdir: dir }), /\.git/);
+		assert.doesNotMatch(gateway.calls[1].body.messages[3].content, /secret-looking/);
+		assert.equal(existsSync(join(dir, ".git", "hooks", "pre-commit")), false);
+		assert.equal(await readFile(join(dir, "hello.txt"), "utf8"), "original\n");
 	} finally {
 		await rm(dir, { recursive: true, force: true });
 	}

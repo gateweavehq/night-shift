@@ -11,13 +11,35 @@ export class CommitError extends Error {
 
 const MODES = new Set(["100644", "100755"]);
 
+// Git on Windows and macOS also reaches .git through a trailing dot or space and through GIT~1.
+function isGitName(part) {
+	const name = part.toLowerCase().replace(/[. ]+$/, "");
+	return name === ".git" || /^git~\d+$/.test(name);
+}
+
+/**
+ * The path exactly as Git spells it. A backslash is a legal character in a Linux file name, so it
+ * stays one. What the Git Data API cannot represent is refused here, before anything is uploaded.
+ */
 function treePath(path) {
-	const clean = String(path).replaceAll("\\", "/");
-	const parts = clean.split("/");
-	if (clean === "" || clean.startsWith("/") || parts.some((part) => part === ".." || part === "" || part.toLowerCase() === ".git")) {
-		throw new CommitError(`refusing to commit the path "${path}"`);
-	}
-	return clean;
+	const name = typeof path === "string" ? path : "";
+	const parts = name.split("/");
+	const bad =
+		name === "" ||
+		name.includes("\0") ||
+		!name.isWellFormed() ||
+		parts.some((part) => part === "" || part === "." || part === ".." || isGitName(part));
+	if (bad) throw new CommitError(`refusing to commit the path ${JSON.stringify(path)}`);
+	return name;
+}
+
+function describe(res) {
+	const message = typeof res.data?.message === "string" ? res.data.message : "";
+	const errors = Array.isArray(res.data?.errors)
+		? res.data.errors.map((error) => (typeof error === "string" ? error : (error?.message ?? error?.code ?? ""))).filter(Boolean)
+		: [];
+	const text = [message, ...errors].join("; ").slice(0, 300);
+	return text ? `: ${text}` : "";
 }
 
 /**
@@ -46,8 +68,7 @@ export async function commitAndOpenPullRequest({ gateway, repo, issueNumber, bas
 	async function github(method, path, payload, expected = [200, 201]) {
 		const res = await gateway.call("github", method, `${root}${path}`, payload);
 		if (!expected.includes(res.status)) {
-			const detail = typeof res.data?.message === "string" ? `: ${res.data.message.slice(0, 200)}` : "";
-			throw new CommitError(`GitHub ${method} ${path} failed with status ${res.status}${detail}`, { status: res.status });
+			throw new CommitError(`GitHub ${method} ${path} failed with status ${res.status}${describe(res)}`, { status: res.status });
 		}
 		return res.data;
 	}
@@ -59,6 +80,8 @@ export async function commitAndOpenPullRequest({ gateway, repo, issueNumber, bas
 		if (file.status !== "deleted" && file.content == null) throw new CommitError(`"${file.path}" has no content`);
 		return { path: treePath(file.path), mode, deleted: file.status === "deleted", content: file.content };
 	});
+
+	if (new Set(prepared.map((file) => file.path)).size !== prepared.length) throw new CommitError("the same path is listed twice");
 
 	const treeSha = baseTree ?? (await github("GET", `/git/commits/${baseSha}`)).tree.sha;
 
@@ -81,12 +104,33 @@ export async function commitAndOpenPullRequest({ gateway, repo, issueNumber, bas
 		parents: [baseSha],
 	});
 
-	// A restore can end a run after the branch exists, so a second run must not fail on it.
+	// A restore can end a run after the branch exists, so a second run must not fail on it. A 422 only
+	// means "refused": it is a reused branch only when the branch exists and is ours.
+	const owner = repo.split("/")[0];
+	const listOpen = async () => {
+		const open = await github("GET", `/pulls?head=${encodeURIComponent(`${owner}:${branch}`)}&state=open`);
+		return Array.isArray(open) ? open : [];
+	};
+	// The exact head and base: a pull request from a fork, or into another branch, is not ours to edit.
+	const isOurs = (pull) => pull?.head?.ref === branch && pull.head.repo?.full_name?.toLowerCase() === repo.toLowerCase() && pull.base?.ref === base;
+
 	const ref = await gateway.call("github", "POST", `${root}/git/refs`, { ref: `refs/heads/${branch}`, sha: commit.sha });
 	if (ref.status === 422) {
+		const current = await github("GET", `/git/ref/heads/${branch}`, undefined, [200]).catch((error) => {
+			if (error.status === 404) throw new CommitError(`GitHub refused to create the branch ${branch}, and it does not exist${describe(ref)}`, { status: 422 });
+			throw error;
+		});
+		const headSha = current?.object?.type === "commit" ? current.object.sha : undefined;
+		if (!headSha) throw new CommitError(`the branch ${branch} does not point at a commit`);
+		// Ownership: a branch left by an earlier run holds a commit built on the same base.
+		const head = await github("GET", `/git/commits/${headSha}`);
+		const fromEarlierRun = Array.isArray(head?.parents) && head.parents.length === 1 && head.parents[0].sha === baseSha;
+		if (!fromEarlierRun) throw new CommitError(`the branch ${branch} already exists and was not made from ${baseSha}, so it is not replaced`);
+		// Do not move the branch under a pull request that targets something else.
+		if ((await listOpen()).some((pull) => !isOurs(pull))) throw new CommitError(`an open pull request for ${branch} does not target ${base}, so the branch is not replaced`);
 		await github("PATCH", `/git/refs/heads/${branch}`, { sha: commit.sha, force: true });
 	} else if (ref.status !== 201 && ref.status !== 200) {
-		throw new CommitError(`GitHub POST /git/refs failed with status ${ref.status}`, { status: ref.status });
+		throw new CommitError(`GitHub POST /git/refs failed with status ${ref.status}${describe(ref)}`, { status: ref.status });
 	}
 
 	const pull = await gateway.call("github", "POST", `${root}/pulls`, { title, head: branch, base, body });
@@ -94,13 +138,12 @@ export async function commitAndOpenPullRequest({ gateway, repo, issueNumber, bas
 		return { branch, commitSha: commit.sha, treeSha: tree.sha, pullNumber: pull.data.number, pullUrl: pull.data.html_url };
 	}
 	if (pull.status === 422) {
-		// The pull request for this branch is already open: the branch now holds the new commit, so update the text.
-		const owner = repo.split("/")[0];
-		const open = await github("GET", `/pulls?head=${encodeURIComponent(`${owner}:${branch}`)}&state=open`);
-		if (Array.isArray(open) && open.length > 0) {
-			const existing = await github("PATCH", `/pulls/${open[0].number}`, { title, body });
+		// The branch now holds the new commit, so an open pull request with this exact head and base only needs new text.
+		const ours = (await listOpen()).filter(isOurs);
+		if (ours.length === 1) {
+			const existing = await github("PATCH", `/pulls/${ours[0].number}`, { title, body });
 			return { branch, commitSha: commit.sha, treeSha: tree.sha, pullNumber: existing.number, pullUrl: existing.html_url };
 		}
 	}
-	throw new CommitError(`GitHub POST /pulls failed with status ${pull.status}`, { status: pull.status });
+	throw new CommitError(`GitHub POST /pulls failed with status ${pull.status}${describe(pull)}`, { status: pull.status });
 }

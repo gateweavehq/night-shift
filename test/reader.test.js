@@ -119,3 +119,35 @@ test("assertFamilies throws when the reader and the coder share a family", () =>
 	assert.doesNotThrow(() => assertFamilies(config("anthropic", "openai")));
 	assert.throws(() => assertFamilies({ coder: { family: "anthropic" } }), /family/);
 });
+
+test("an approval phrase in a field the shape drops is still asked for again", async () => {
+	const { gateway, reader } = setup([
+		{ ...chatReply({ findings: [finding(1)], not_checked: "", verdict: "LGTM" }) },
+		chatReply({ findings: [finding(1, { claim: "empty input crashes" })], not_checked: "" }),
+	]);
+	const result = await reader.review({ issue, diff: "d" });
+	assert.equal(gateway.calls.length, 2);
+	assert.equal(result.findings[0].claim, "empty input crashes");
+	assert.deepEqual(Object.keys(result).sort(), ["findings", "notChecked"]);
+
+	// A key can say it too.
+	const keyed = setup([chatReply({ findings: [], not_checked: "", "looks good": true }), chatReply({ findings: [], not_checked: "" })]);
+	await keyed.reader.review({ issue, diff: "d" });
+	assert.equal(keyed.gateway.calls.length, 2);
+});
+
+test("a phrase split by a line break or other whitespace is found, asked for again and stripped", async () => {
+	for (const split of ["looks\ngood", "looks \r\n good", "looks good", "looks​good", "ready\tto\nmerge", "Ready to\n\nmerge"]) {
+		assert.equal(hasBannedWords(split), true, JSON.stringify(split));
+		assert.equal(stripBannedWords(split), "[removed]", JSON.stringify(split));
+	}
+	const { gateway, reader } = setup([
+		chatReply({ findings: [finding(1, { claim: "it looks\ngood" })], not_checked: "" }),
+		chatReply({ findings: [finding(1, { claim: "ready to\nmerge", fix: "I approve" }), finding(2, { evidence: "LGTM" })], not_checked: "looks\r\ngood" }),
+	]);
+	const result = await reader.review({ issue, diff: "d" });
+	assert.equal(gateway.calls.length, 2);
+	assert.equal(hasBannedWords(result), false);
+	assert.equal(result.findings[0].claim, "[removed]");
+	assert.equal(result.notChecked, "[removed]");
+});

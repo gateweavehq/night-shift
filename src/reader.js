@@ -114,12 +114,14 @@ export function createReader({ models, model }) {
 		];
 		const ask = (turns) => models.chat({ model, messages: turns, schema: FINDINGS_SCHEMA, schemaName: "findings" });
 
-		let result = normalize((await ask(messages)).json);
-		if (hasBannedWords(result)) {
-			result = normalize((await ask([...messages, { role: "user", content: REASK }])).json);
-			if (hasBannedWords(result)) result = stripBannedWords(result);
+		// Check the raw reply: projecting it onto the findings shape first would drop an extra field
+		// that holds an approval phrase, and the phrase would never be asked for again.
+		let raw = (await ask(messages)).json;
+		if (hasBannedWords(raw)) {
+			raw = (await ask([...messages, { role: "user", content: REASK }])).json;
 		}
-		return result;
+		// A second hit is stripped, so nothing that sounds like an approval leaves this function.
+		return normalize(stripBannedWords(raw));
 	}
 
 	return { review };

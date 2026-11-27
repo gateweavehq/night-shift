@@ -40,21 +40,29 @@ function insideRoot(root, target) {
 	return rel !== "" && rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
 }
 
+// Windows ignores trailing dots and spaces in a name and also answers to the short name GIT~1, so
+// all of these reach the same Git metadata folder.
+function isGitName(part) {
+	const name = part.toLowerCase().replace(/[. ]+$/, "");
+	return name === ".git" || /^git~\d+$/.test(name);
+}
+
 /**
  * Resolves `path` against `root` and throws when it would leave the working copy, or touch .git.
- * Symbolic links are checked too, because the model can name a path that a link in the repository
- * points outside of.
+ * The check runs on the canonical destination, not only on the spelling: a link inside the
+ * repository can point outside it or at .git, and so can a link in any parent of a new file.
+ * Callers use it before they read a file and before they write one.
  * @returns {Promise<string>} the absolute path
  */
 export async function resolveInside(root, path) {
 	if (typeof path !== "string" || path === "" || path.includes("\0")) throw new Error("the model gave an empty or invalid path");
 	const clean = path.replaceAll("\\", "/");
 	if (clean.startsWith("/") || /^[A-Za-z]:/.test(clean)) throw new Error(`path "${path}" is absolute`);
-	if (clean.split("/").some((part) => part.toLowerCase() === ".git")) throw new Error(`path "${path}" is inside .git`);
+	if (clean.split("/").some(isGitName)) throw new Error(`path "${path}" is inside .git`);
 	const rootReal = await realpath(root);
 	const target = resolve(rootReal, clean);
 	if (!insideRoot(rootReal, target)) throw new Error(`path "${path}" is outside the working copy`);
-	// The deepest part that exists may be a link that leaves the working copy.
+	// The deepest part that exists may be a link. The rest does not exist yet, so it cannot be one.
 	let existing = target;
 	for (;;) {
 		try {
@@ -64,8 +72,18 @@ export async function resolveInside(root, path) {
 			existing = dirname(existing);
 		}
 	}
-	const existingReal = await realpath(existing);
+	let existingReal;
+	try {
+		existingReal = await realpath(existing);
+	} catch {
+		// A link that points at nothing: there is no destination to check, so do not follow it.
+		throw new Error(`path "${path}" goes through a link that cannot be resolved`);
+	}
 	if (existingReal !== rootReal && !insideRoot(rootReal, existingReal)) throw new Error(`path "${path}" leaves the working copy through a link`);
+	const canonical = resolve(existingReal, relative(existing, target));
+	if (canonical !== rootReal && relative(rootReal, canonical).split(sep).some(isGitName)) {
+		throw new Error(`path "${path}" reaches .git through a link`);
+	}
 	return target;
 }
 

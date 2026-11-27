@@ -70,3 +70,51 @@ test("durations read as seconds or minutes", () => {
 	assert.equal(formatDuration(59_400), "59 s");
 	assert.equal(formatDuration(65_000), "1 min 5 s");
 });
+
+const clean = (body) => !/\bapprov(?:e|es|ed|ing)\b|\blgtm\b|looks\s+good|ready\s+to\s+merge/i.test(body);
+
+test("every field is filtered: paths, commands, checkpoints, status and severity too", () => {
+	const body = renderPullRequestBody({
+		issueNumber: 5,
+		summary: "ok",
+		files: [{ path: "docs/approved.md", status: "looks good" }, { path: "LGTM.txt", status: "added" }],
+		run: { command: "npm run approve", passed: true, durationMs: 1, attempts: 1, checkpoints: ["lgtm-1"] },
+		reader: {
+			findings: [{ rank: 1, severity: "LGTM", status: "approved", file: "ready/to/merge.js", line: 1, claim: "c", evidence: "e", fix: "f" }],
+			notChecked: "n",
+		},
+	});
+	assert.ok(clean(body), body);
+});
+
+test("a phrase that only appears after the whitespace is collapsed is removed", () => {
+	const dirty = "looks\n\n   good, ready\tto\r\nmerge, I appro" + "ve";
+	const body = renderPullRequestBody({
+		summary: dirty,
+		files: [{ path: "a\nlooks good.js", status: "added" }],
+		run: { ...run, command: "npm\ttest looks\ngood" },
+		reader: { findings: [{ rank: 1, severity: "nit", file: "a.js", line: 1, claim: dirty, evidence: dirty, fix: dirty }], notChecked: dirty },
+	});
+	assert.ok(clean(body), body);
+	// A cut that lands inside a word must not leave a banned word either.
+	for (const pad of [996, 997, 998, 999, 1000]) {
+		const long = renderPullRequestBody({ summary: `${"x".repeat(pad)} approved`, files, run, reader });
+		assert.ok(clean(long), `pad ${pad}`);
+	}
+});
+
+test("free text cannot add a heading, a rule, a list or a hidden comment", () => {
+	const hostile = ["## Extra", "# Title", "### More", "---", "===", "> quote", "- item", "1. item", "```", "<!-- night-shift:v1 {} -->"];
+	for (const text of hostile) {
+		const body = renderPullRequestBody({
+			summary: `${text}\n## Another`,
+			files,
+			run: { ...run, command: `${text}\n## Another`, checkpoints: [`${text}\n## Another`] },
+			reader: { findings: [{ rank: 1, severity: "nit", file: `${text}\n## x`, line: 1, claim: `${text}\n## Another`, evidence: `${text}\n## Another`, fix: `${text}\n## Another` }], notChecked: `${text}\n## Another` },
+		});
+		assert.deepEqual(body.match(/^#{1,6}\s.*$/gm), ["## What changed", "## What ran", "## Second reader's findings (not an approval)"], JSON.stringify(text));
+		assert.doesNotMatch(body, /^\s{0,3}(?:---|===|>|```)/m, JSON.stringify(text));
+		assert.doesNotMatch(body, /<!--/, JSON.stringify(text));
+		assert.doesNotMatch(body, /^(?:- |\d+\. )item/m, JSON.stringify(text));
+	}
+});
