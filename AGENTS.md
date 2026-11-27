@@ -297,8 +297,11 @@ hooks.onIssueComment(event);
 - `onIssueComment` gets the `issue_comment.created` webhook payload, as it came. A failing hook is
   logged and never fails the delivery.
 - The ledger steps the runner writes: `checkpoint` `{ attempt, id }`, `attempt-failed`
-  `{ attempt, checkpoint, lesson, output, testCommand?, phase? }` (`phase: "fix"` for a failed fix
-  round, which does not use up an attempt; a fix round that a restart cut short has
+  `{ attempt, checkpoint, lesson, output, testCommand?, phase?, kind? }` (`kind` names three failures of an attempt:
+  `"no-change"` when the coder changed no file, `"red-tests"` when the test command ran and failed or timed out, and
+  `"launch"` when it never started; other failures leave it out, and the give-up reason reads the lesson of an entry
+  without it;
+  `phase: "fix"` for a failed fix round, which does not use up an attempt; a fix round that a restart cut short has
   `{ phase: "fix", interrupted: true, reason }` and no lesson, and its comment and the pull request body say
   "fix round interrupted by a restart; findings left open"), `green` `{ attempt, checkpoint, testCommand? }`,
   `review` `{ attempt, round, findings, notChecked, blocking? }` (`round: 1` is the reader's answer:
