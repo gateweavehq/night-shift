@@ -1621,3 +1621,201 @@ test("the edit loop's explicit no-edit result gets the shared no-change lesson a
 		assert.equal(failed.kind, "no-change");
 	});
 });
+
+// ---- the log lines around the coding agent and the restore ----
+
+// One timeline for the log and the fakes: a line is `log:<message>`, next to `comment:<step>`, `coder` and `restore <id>`.
+function watchLog(world, { drop = () => false } = {}) {
+	const lines = [];
+	const log = createLog({
+		write: (text) => {
+			const line = JSON.parse(text);
+			if (drop(line.message)) return;
+			lines.push(line);
+			world.events.push(`log:${line.message}`);
+		},
+	});
+	return { lines, log };
+}
+
+const PLAIN = new Set(["time", "level", "message"]);
+const fieldsOf = (line) => Object.fromEntries(Object.entries(line).filter(([key]) => !PLAIN.has(key)));
+const named = (lines, message) => lines.filter((l) => l.message === message);
+
+// Throws when the lines are not right: once per coder run, exactly the named fields, in order.
+// `rounds` lists each coder run as { attempt, phase?, ok, files, end } where `end` is the event that must follow it.
+function checkCoderLines({ lines, events }, rounds) {
+	const started = named(lines, "coding agent started");
+	const finished = named(lines, "coding agent finished");
+	assert.equal(started.length, rounds.length, "one started line per coder run");
+	assert.equal(finished.length, rounds.length, "one finished line per coder run");
+	rounds.forEach((round, i) => {
+		const where = { issue: 1, attempt: round.attempt, ...(round.phase ? { phase: round.phase } : {}) };
+		assert.deepEqual(fieldsOf(started[i]), { ...where, kind: "edit-loop" });
+		const { durationMs, ...rest } = fieldsOf(finished[i]);
+		assert.deepEqual(rest, { ...where, files: round.files, ok: round.ok });
+		assert.ok(Number.isInteger(durationMs) && durationMs >= 0);
+	});
+	// Order: started, then the coder, then finished, then the ledger line that follows.
+	let from = 0;
+	for (const round of rounds) {
+		const at = (needle, start) => {
+			const found = events.indexOf(needle, start);
+			assert.notEqual(found, -1, `${needle} after position ${start}`);
+			return found;
+		};
+		const s = at("log:coding agent started", from);
+		const c = at("coder", s);
+		const f = at("log:coding agent finished", c);
+		const e = at(round.end, f);
+		assert.ok(s < c && c < f && f < e, `order around ${round.end}`);
+		from = f + 1;
+	}
+}
+
+// One restoring line per restore, with the issue and the checkpoint, right before the restore call and (unless
+// there is no failed attempt in this process) after the attempt-failed line.
+function checkRestoreLines({ lines, events }, checkpoints, { afterLedger = true } = {}) {
+	const restoring = named(lines, "restoring checkpoint");
+	assert.deepEqual(restoring.map(fieldsOf), checkpoints.map((checkpoint) => ({ issue: 1, checkpoint })));
+	let from = 0;
+	for (const checkpoint of checkpoints) {
+		const logged = events.indexOf("log:restoring checkpoint", from);
+		const restored = events.indexOf(`restore ${checkpoint}`, from);
+		assert.ok(logged !== -1 && restored !== -1 && logged < restored, `the line comes before the restore call of ${checkpoint}`);
+		assert.equal(events[restored - 1], "log:restoring checkpoint", "nothing sits between the line and the restore call");
+		if (afterLedger) {
+			const failed = events.lastIndexOf("log:ledger: attempt-failed", logged);
+			assert.ok(failed !== -1, "the line comes after the attempt-failed line");
+		}
+		from = restored + 1;
+	}
+}
+
+test("a green run writes one started and one finished line around the coder, before ledger: green", async () => {
+	await withWorld({}, async (world) => {
+		const seen = watchLog(world);
+		await world.boot({ log: seen.log }).run({ number: 1 });
+		checkCoderLines({ ...seen, events: world.events }, [{ attempt: 1, ok: true, files: 1, end: "log:ledger: green" }]);
+		assert.equal(named(seen.lines, "restoring checkpoint").length, 0);
+	});
+});
+
+test("a failed attempt logs the coder, then ledger: attempt-failed, then the restoring line, then the restore call", async () => {
+	await withWorld({}, async (world) => {
+		const seen = watchLog(world);
+		world.script.tests.push(red("1 test failed"));
+		await assert.rejects(() => world.boot({ log: seen.log }).run({ number: 1 }), ProcessRestarted);
+		checkCoderLines({ ...seen, events: world.events }, [{ attempt: 1, ok: true, files: 1, end: "log:ledger: attempt-failed" }]);
+		checkRestoreLines({ ...seen, events: world.events }, ["v0"]);
+	});
+});
+
+test("a coder that times out or crashes logs finished with ok false and no detail", async () => {
+	await withWorld({}, async (world) => {
+		const seen = watchLog(world);
+		world.script.coder.push(async () => ({ ok: false, timedOut: true, detail: "private detail the coder printed" }));
+		await assert.rejects(() => world.boot({ log: seen.log }).run({ number: 1 }), ProcessRestarted);
+		world.script.coder.push(async () => {
+			throw new Error("the coder crashed with sk-test-not-a-key-12345");
+		});
+		await assert.rejects(() => world.boot({ log: seen.log }).run({ number: 1 }), ProcessRestarted);
+		checkCoderLines({ ...seen, events: world.events }, [
+			{ attempt: 1, ok: false, files: 0, end: "log:ledger: attempt-failed" },
+			{ attempt: 2, ok: false, files: 0, end: "log:ledger: attempt-failed" },
+		]);
+		checkRestoreLines({ ...seen, events: world.events }, ["v0", "v1"]);
+		const text = JSON.stringify(seen.lines);
+		for (const hidden of ["private detail", "crashed", "sk-test", "lesson", "summary"]) assert.equal(text.includes(hidden), false, hidden);
+	});
+});
+
+test("a fix round logs its own started and finished lines with phase fix", async () => {
+	await withWorld({}, async (world) => {
+		const seen = watchLog(world);
+		world.script.reviews.push(blocking);
+		world.script.coder.push(writes("export const value = 1.5;\n"), writes("export const value = 2;\n"));
+		await world.boot({ log: seen.log }).run({ number: 1 });
+		checkCoderLines({ ...seen, events: world.events }, [
+			{ attempt: 1, ok: true, files: 1, end: "log:ledger: green" },
+			{ attempt: 1, phase: "fix", ok: true, files: 1, end: "log:ledger: review" },
+		]);
+	});
+});
+
+test("a failed fix round logs finished before ledger: attempt-failed and restores the green checkpoint after it", async () => {
+	await withWorld({}, async (world) => {
+		const seen = watchLog(world);
+		world.script.reviews.push(blocking);
+		world.script.coder.push(writes("export const value = 1.5;\n"), async () => ({ ok: false, error: "gone" }));
+		await assert.rejects(() => world.boot({ log: seen.log }).run({ number: 1 }), ProcessRestarted);
+		checkCoderLines({ ...seen, events: world.events }, [
+			{ attempt: 1, ok: true, files: 1, end: "log:ledger: green" },
+			{ attempt: 1, phase: "fix", ok: false, files: 1, end: "log:ledger: attempt-failed" },
+		]);
+		checkRestoreLines({ ...seen, events: world.events }, ["v1"]);
+	});
+});
+
+test("a rollback marker found at start-up logs the restoring line before the restore, and starts no coder", async () => {
+	await withWorld({}, async (world) => {
+		world.script.tests.push(red("first failure"));
+		world.failRestores = 1;
+		await assert.rejects(() => world.boot().run({ number: 1 }), /restore interrupted/);
+		const seen = watchLog(world);
+		world.events.length = 0;
+		await assert.rejects(() => world.boot({ log: seen.log }).run({ number: 1 }), ProcessRestarted);
+		checkRestoreLines({ ...seen, events: world.events }, ["v0"], { afterLedger: false });
+		assert.equal(named(seen.lines, "coding agent started").length, 0);
+		assert.equal(named(seen.lines, "coding agent finished").length, 0);
+	});
+});
+
+test("a log that throws never fails the run", async () => {
+	await withWorld({}, async (world) => {
+		const log = {
+			info: () => {
+				throw new Error("log is down");
+			},
+			warn: () => {},
+			error: () => {},
+		};
+		const result = await world.boot({ log }).run({ number: 1 });
+		assert.equal(result.status, "pull-request");
+	});
+});
+
+// Break checks: each line, taken away alone, is caught by the checks above.
+for (const message of ["coding agent started", "coding agent finished"]) {
+	test(`break check: without the "${message}" line the coder checks fail`, async () => {
+		await withWorld({}, async (world) => {
+			const seen = watchLog(world, { drop: (m) => m === message });
+			await world.boot({ log: seen.log }).run({ number: 1 });
+			assert.throws(() => checkCoderLines({ ...seen, events: world.events }, [{ attempt: 1, ok: true, files: 1, end: "log:ledger: green" }]));
+		});
+	});
+}
+
+test('break check: without the "restoring checkpoint" line the restore checks fail', async () => {
+	await withWorld({}, async (world) => {
+		const seen = watchLog(world, { drop: (m) => m === "restoring checkpoint" });
+		world.script.tests.push(red());
+		await assert.rejects(() => world.boot({ log: seen.log }).run({ number: 1 }), ProcessRestarted);
+		assert.throws(() => checkRestoreLines({ ...seen, events: world.events }, ["v0"]));
+	});
+});
+
+test("break check: a doubled line, an extra field and a wrong order are caught", async () => {
+	await withWorld({}, async (world) => {
+		const seen = watchLog(world);
+		await world.boot({ log: seen.log }).run({ number: 1 });
+		const rounds = [{ attempt: 1, ok: true, files: 1, end: "log:ledger: green" }];
+		const good = { lines: seen.lines, events: world.events };
+		checkCoderLines(good, rounds);
+		assert.throws(() => checkCoderLines({ ...good, lines: [...seen.lines, named(seen.lines, "coding agent started")[0]] }, rounds));
+		const extra = seen.lines.map((l) => (l.message === "coding agent finished" ? { ...l, summary: "text" } : l));
+		assert.throws(() => checkCoderLines({ ...good, lines: extra }, rounds));
+		const swap = { "log:coding agent started": "log:coding agent finished", "log:coding agent finished": "log:coding agent started" };
+		assert.throws(() => checkCoderLines({ ...good, events: world.events.map((e) => swap[e] ?? e) }, rounds));
+	});
+});

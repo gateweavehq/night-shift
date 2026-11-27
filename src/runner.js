@@ -264,6 +264,15 @@ function changedPaths(before, after) {
 // signal, or timed out, has still run the command.
 const startedCommand = (result) => result.started === true;
 
+// A log line is never worth a failed run: a log that throws is ignored, as in src/ledger.js.
+function quietly(write) {
+	try {
+		write();
+	} catch {
+		// Nothing to do: logging is never retried.
+	}
+}
+
 /**
  * @param {object} deps
  * @param {object} deps.config the parsed config (repo, agentLogin, coder.family, reader.family, limits)
@@ -419,6 +428,7 @@ export function createRunner({
 		// The heartbeat ends before a restore: nothing may follow it.
 		async function restoreLast(id) {
 			await heartbeat.stop();
+			quietly(() => log.info("restoring checkpoint", { issue: number, checkpoint: id }));
 			await spriteEnv.restore(id);
 			restored = true;
 			return { status: "restored", checkpoint: id };
@@ -583,14 +593,28 @@ export function createRunner({
 			return { status: "pull-request", pullRequest, headSha: result.commitSha };
 		}
 
-		async function runCoder(workspace, command, task) {
+		// Two log lines frame the run, because the coder is silent for as long as it works. They carry only the short
+		// fields (no summary, no error, no model text): the ledger holds what the coder said.
+		async function runCoder(workspace, command, task, { attempt, phase }) {
 			await heartbeat.beat();
+			const where = { issue: number, attempt, ...(phase ? { phase } : {}) };
+			quietly(() => log.info("coding agent started", { ...where, kind: config.coder.kind }));
+			const startedAt = Date.now();
+			let result;
 			try {
 				const lessons = await journal.lessons();
-				return await sandboxed(workspace.dir, () => coder.run({ ...task, lessons, testCommand: command, workdir: workspace.dir }));
+				result = await sandboxed(workspace.dir, () => coder.run({ ...task, lessons, testCommand: command, workdir: workspace.dir }));
 			} catch (error) {
-				return { ok: false, error: `the coding agent could not run: ${error.message}` };
+				result = { ok: false, error: `the coding agent could not run: ${error.message}` };
 			}
+			let files = 0;
+			try {
+				files = (await workspace.changedFiles()).length;
+			} catch {
+				// The count is for the log only. The caller reads the files again and meets the same error there.
+			}
+			quietly(() => log.info("coding agent finished", { ...where, durationMs: Date.now() - startedAt, files, ok: result?.ok === true }));
+			return result;
 		}
 
 		// Runs the tests, then looks again at the change: a test that rewrites a file of it is reported in `touched`.
@@ -616,7 +640,7 @@ export function createRunner({
 				...issue,
 				body: `${issue.body}\n\nA reader found these blocking problems in your change. Fix them:\n${problems}`,
 			};
-			const fix = await runCoder(workspace, command, { issue: fixIssue });
+			const fix = await runCoder(workspace, command, { issue: fixIssue }, { attempt, phase: "fix" });
 			if (!fix.ok) {
 				return failAttempt({ attempt, checkpoint: greenId, phase: "fix", lesson: fixLesson(coderLesson(attempt, fix)) });
 			}
@@ -794,7 +818,7 @@ export function createRunner({
 		// A command with a key-shaped value stays off the ledger: it is chosen again from the repository next time.
 		const learned = chosen.source === "journal" || safe(chosen.command) !== chosen.command ? {} : { testCommand: chosen.command };
 
-		const first = await runCoder(workspace, chosen.command, { issue });
+		const first = await runCoder(workspace, chosen.command, { issue }, { attempt });
 		// A coder that says outright it made no edit (the edit loop: `ok: false`, `files: []`, no error) changed no file.
 		const noEdit = !first.ok && !first.timedOut && !first.error && Array.isArray(first.files) && first.files.length === 0;
 		if (!first.ok && !noEdit) return failAttempt({ attempt, checkpoint: startId, lesson: coderLesson(attempt, first) });
@@ -879,6 +903,7 @@ export function createRunner({
 		const pending = await readRollback();
 		if (pending) {
 			log.warn("an earlier restore did not finish, so it is done again first", { issue: pending.issue, checkpoint: pending.checkpoint });
+			quietly(() => log.info("restoring checkpoint", { issue: pending.issue, checkpoint: pending.checkpoint }));
 			await spriteEnv.restore(pending.checkpoint);
 			restored = true;
 			return { status: "restored", checkpoint: pending.checkpoint };
