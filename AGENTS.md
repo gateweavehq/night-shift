@@ -48,6 +48,11 @@ const { status, data, headers } = await gateway.call(provider, method, path, bod
 - The real gateway is `https://api.sprites.dev/v1/gateway/<provider>/<connection_id>`. Base URLs come
   from `GET https://api.sprites.dev/v1/gateway/list`. Never send an `Authorization` header: the
   gateway identifies the calling Sprite itself.
+- For `openrouter` the gateway maps `<base>/X` to `https://openrouter.ai/api/X`. Chat is
+  `POST /v1/chat/completions` (`/chat/completions` is a 404), and Claude Code's `ANTHROPIC_BASE_URL`
+  is the base itself, because Claude Code adds `/v1/messages`.
+- OpenRouter error bodies carry the account's `user_id`. Log or post only `error.message`, never a
+  raw error body.
 
 ### Ledger markers (src/ledger.js)
 
