@@ -5,6 +5,7 @@ import { readLedger } from "../src/ledger.js";
 import { createRedactor } from "../src/log.js";
 import { parseCommentCommand } from "../src/merge.js";
 import { SHA, commentEvent, world } from "./fakes/ask-world.js";
+import { HOSTILE, assertInert, assertNoMarker, withoutOwnMarker } from "./fakes/github-text.js";
 
 async function asked() {
 	const w = world();
@@ -656,5 +657,35 @@ test("a 503 after GitHub saved the merged or declined record is retried with the
 		await build({ log }).onIssueComment(commentEvent(command));
 		assert.deepEqual(steps(gateway), ["asked", step]);
 		assert.equal(lines.filter((l) => l.message === `ledger: ${step}`).length, 1);
+	}
+});
+
+test("< and @ in a merge note leave no live tag, comment, autolink or mention, and no marker", async () => {
+	for (const text of HOSTILE) {
+		const { gateway, build } = await asked();
+		const call = gateway.call;
+		gateway.call = async (provider, method, path, ...rest) =>
+			method === "PUT" && path.endsWith("/pulls/7/merge") ? { status: 405, data: { message: `Refused ${text}` } } : call(provider, method, path, ...rest);
+		assert.equal((await build().onIssueComment(commentEvent("/merge"))).result, "refused");
+		const note = gateway.commentsOn(7).at(-1).body;
+		assert.match(note, /^Not merged: GitHub refused the merge with status 405 \(Refused /);
+		const shown = withoutOwnMarker(note);
+		assertInert(shown, JSON.stringify(text));
+		assertNoMarker(shown, JSON.stringify(text));
+		assert.equal(shown.includes("&lt;"), false);
+	}
+});
+
+test("a /close reason is shown with word joiners, and the lesson in the ledger keeps its old form", async () => {
+	for (const text of HOSTILE) {
+		const { gateway, build } = await asked();
+		assert.equal((await build().onIssueComment(commentEvent(`/close because ${text}`))).result, "closed");
+		const comment = gateway.commentsOn(5).at(-1).body;
+		const shown = withoutOwnMarker(comment);
+		assert.match(shown, /^Closed on the owner's no \(comment\)\. Lesson recorded: The owner declined the pull request for issue #5: because /);
+		assertInert(shown, JSON.stringify(text));
+		assertNoMarker(shown, JSON.stringify(text));
+		const declined = readLedger(gateway.commentsOn(5), { login: "owner" }).find((e) => e.step === "declined");
+		assert.equal(declined.lesson, `The owner declined the pull request for issue #5: because ${text.replaceAll("<", "&lt;")}${/[.!?]$/.test(text) ? "" : "."}`);
 	}
 });

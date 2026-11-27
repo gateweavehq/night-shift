@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { formatDuration, renderPullRequestBody } from "../src/pr-body.js";
+import { HOSTILE, assertInert, assertNoMarker } from "./fakes/github-text.js";
 
 const run = { command: "npm test", passed: true, durationMs: 12_400, attempts: 2, checkpoints: ["v12", "v13"] };
 const files = [{ path: "src/slug.js", status: "modified" }, { path: "test/slug.test.js", status: "added" }];
@@ -115,8 +116,153 @@ test("free text cannot add a heading, a rule, a list or a hidden comment", () =>
 		assert.deepEqual(body.match(/^#{1,6}\s.*$/gm), ["## What changed", "## What ran", "## Second reader's findings (not an approval)"], JSON.stringify(text));
 		assert.doesNotMatch(body, /^\s{0,3}(?:---|===|>|```)/m, JSON.stringify(text));
 		assert.doesNotMatch(body, /<!--/, JSON.stringify(text));
-		assert.doesNotMatch(body, /^(?:- |\d+\. )item/m, JSON.stringify(text));
+		// A bullet line of the summary is shown as a bullet on purpose, in the summary and only there; no other field can start a list.
+		const summaryEnd = body.indexOf("\n\n## What ran");
+		const expected = /^(?:- |\d+\. )item/.test(text) ? ["- item"] : [];
+		assert.deepEqual(body.slice(0, summaryEnd).match(/^(?:- |\d+\. )item.*$/gm) ?? [], expected, JSON.stringify(text));
+		if (expected.length > 0) assert.ok(body.startsWith("## What changed\n\n- item\n\n"), JSON.stringify(text));
+		assert.equal(body.slice(summaryEnd).match(/^(?:- |\d+\. )item/gm), null, JSON.stringify(text));
 	}
+});
+
+// The "What changed" section, up to the list of files.
+const summaryOf = (summary) => {
+	const body = renderPullRequestBody({ summary, files: [], run, reader });
+	return body.slice(body.indexOf("## What changed\n\n") + "## What changed\n\n".length, body.indexOf("\n\n## What ran")).replace(/\n+$/, "");
+};
+
+test("the summary keeps its lines: bullets form one list, other lines are paragraphs of their own", () => {
+	const summary = "Keep digits in slugs.\n- **Check:** `npm test` passes, including the new tests.\n- **Unchanged:** the public API.\nNothing else moved.";
+	assert.equal(
+		summaryOf(summary),
+		"Keep digits in slugs.\n\n- **Check:** `npm test` passes, including the new tests.\n- **Unchanged:** the public API.\n\nNothing else moved.",
+	);
+	assert.equal(summaryOf("1. one\n2) two\n* three\n+ four\n  - five"), "- one\n- two\n- three\n- four\n- five");
+	// Two lines of prose never share a paragraph, so a code span cannot run from one into the next.
+	assert.equal(summaryOf("First `half\nsecond` half"), "First `half\n\nsecond` half");
+});
+
+test("a blank line in the summary only separates and is never repeated", () => {
+	assert.equal(summaryOf("a\n\n\n\nb\n \n\t\n- c\n\n\n- d"), "a\n\nb\n\n- c\n\n- d");
+	// Between bullets it keeps the groups apart, once; bullets with no blank line between them stay one tight list.
+	assert.equal(summaryOf("- first\n\n\n- second"), "- first\n\n- second");
+	assert.equal(summaryOf("- first\n- second\n \n+ third\n1. fourth"), "- first\n- second\n\n- third\n- fourth");
+	assert.equal(summaryOf("\n\n  \n"), "The coding agent did not describe its change.");
+});
+
+test("each summary line is escaped at its start, after the bullet too, and bold at the start stays bold", () => {
+	const cases = [
+		["# h", "\\# h"],
+		["> q", "\\> q"],
+		["___", "\\___"],
+		["***", "\\***"],
+		["_ _ _", "\\_ _ _"],
+		["```js", "\\```js"],
+		["~~~", "\\~~~"],
+		["===", "\\==="],
+		["---", "\\---"],
+		["| a | b |", "\\| a | b |"],
+		["[x]: https://example.com", "\\[x]: https://example.com"],
+		["1.", "1\\."],
+		["**Check:** passes", "**Check:** passes"],
+		["1.5 seconds", "1.5 seconds"],
+	];
+	for (const [text, shown] of cases) {
+		assert.equal(summaryOf(text), shown, JSON.stringify(text));
+		assert.equal(summaryOf(`- ${text}`), `- ${shown}`, JSON.stringify(`- ${text}`));
+	}
+	assert.equal(summaryOf("- 1. nested"), "- 1\\. nested");
+	assert.equal(summaryOf("- * nested"), "- \\* nested");
+	assert.equal(summaryOf("- + nested"), "- \\+ nested");
+});
+
+test("each summary line has its control characters and whitespace collapsed, then is filtered", () => {
+	assert.equal(summaryOf("a\u0001b \t  c\r\n- d\u007fe"), "a b c\n\n- d e");
+	assert.ok(clean(summaryOf("one\nI appro" + "ve this")));
+});
+
+test("a cut inside a summary line is filtered again, so it cannot leave a banned word whole", () => {
+	// "approvedly" is no banned word, so the guard over the whole summary and over each line finds nothing. The cut
+	// that fits leaves "approved" whole, and only the line's own filter after the cut removes it.
+	for (const [prefix, pad] of [["", 988], ["- ", 986]]) {
+		const shown = summaryOf(`${prefix}${"x".repeat(pad)} approvedly\nsecond`);
+		assert.ok(shown.length <= 1000, `${prefix}${pad}`);
+		assert.ok(shown.endsWith("..."), `${prefix}${pad}`);
+		assert.ok(clean(shown), shown.slice(-30));
+	}
+});
+
+test("a banned phrase split across lines of the summary is still caught", () => {
+	for (const text of ["looks\ngood", "looks\n- good", "looks\n+ good", "looks\n* good", "looks\n1. good", "looks\n2) good", "looks\n\n  good", "ready\nto\n- merge", "ready\n+ to\n1. merge", "looks\u0001\ngood", "looks\r\ngood"]) {
+		const shown = summaryOf(`Before.\n${text}\nAfter.`);
+		assert.doesNotMatch(shown.replace(/[\s\-\\]+/g, " "), /looks good|ready to merge/i, JSON.stringify(text));
+		assert.match(shown, /\[removed\]/, JSON.stringify(text));
+	}
+	// The lines around a match keep their places: the text after it stays on its own line, its bullet too.
+	assert.equal(summaryOf("Before.\nlooks\n+ good stuff\nAfter."), "Before.\n\n[removed]\n\n- stuff\n\nAfter.");
+	assert.equal(summaryOf("- one\nlooks\n1. good two\n- three"), "- one\n\n[removed]\n\n- two\n- three");
+	// A second phrase on the line where a split one ends stays on that line, with the text between them.
+	assert.equal(summaryOf("- first ready\n- to merge and LGTM here"), "- first [removed]\n- and [removed] here");
+	// Two split phrases that meet on one line: the text between them stays on that line.
+	assert.equal(summaryOf("- x looks\n- good and ready\n- to merge y"), "- x [removed]\n- and [removed]\n- y");
+	assert.equal(summaryOf("looks\ngood, ready\nto merge"), "[removed]\n\n, [removed]");
+});
+
+test("the summary keeps its cap: 20 lines and 1000 characters as written, cut at a whole line and marked", () => {
+	const many = Array.from({ length: 30 }, (_, i) => `line ${i + 1}`).join("\n");
+	const shownMany = summaryOf(many).split("\n\n");
+	assert.equal(shownMany.length, 20);
+	assert.equal(shownMany.at(-1), "line 20...");
+
+	// Paragraphs of 100 characters take 102 each after the first, with their blank line: nine fit, the tenth would not.
+	const long = Array.from({ length: 15 }, (_, i) => `${String(i).padStart(2, "0")}${"x".repeat(98)}`).join("\n");
+	const shownLong = summaryOf(long);
+	assert.ok(shownLong.length <= 1000);
+	assert.equal(shownLong.split("\n\n").length, 9);
+	assert.equal(shownLong.split("\n\n").at(-1), `08${"x".repeat(98)}...`);
+	assert.ok(shownLong.split("\n\n").slice(0, -1).every((block) => block.length === 100));
+
+	// Exactly at the cap nothing is cut, counting the blank line, the bullet's "- " and the line break between bullets.
+	assert.equal(summaryOf(`${"a".repeat(499)}\n${"b".repeat(499)}`), `${"a".repeat(499)}\n\n${"b".repeat(499)}`);
+	assert.equal(summaryOf(`- ${"a".repeat(497)}\n- ${"b".repeat(498)}`), `- ${"a".repeat(497)}\n- ${"b".repeat(498)}`);
+	assert.equal(summaryOf("z".repeat(1000)), "z".repeat(1000));
+	// One character more and the last whole line goes, with room for the mark.
+	assert.equal(summaryOf(`${"a".repeat(500)}\n${"b".repeat(499)}`), `${"a".repeat(500)}...`);
+	assert.equal(summaryOf(`${"a".repeat(500)}\n${"b".repeat(500)}`), `${"a".repeat(500)}...`);
+
+	// A first line that alone is too long is cut inside it, and the mark counts.
+	assert.equal(summaryOf("z".repeat(1001)), `${"z".repeat(997)}...`);
+	assert.equal(summaryOf(`${"y".repeat(1500)}\nsecond`), `${"y".repeat(997)}...`);
+	// A first line that fits only without the mark is cut inside too, when more follows.
+	assert.equal(summaryOf(`${"y".repeat(1000)}\nsecond`), `${"y".repeat(997)}...`);
+	assert.equal(summaryOf(`- ${"y".repeat(998)}\nsecond`), `- ${"y".repeat(995)}...`);
+	// Escapes and word joiners count too.
+	const lt = summaryOf(`${"<".repeat(600)}\nsecond`);
+	assert.ok(lt.length <= 1000 && lt.length >= 997, String(lt.length));
+	assert.ok(lt.endsWith("..."));
+});
+
+test("< and @ in the summary, a finding and the file list leave no live tag, comment, autolink or mention", () => {
+	for (const text of HOSTILE) {
+		const body = renderPullRequestBody({
+			summary: `Summary ${text}\n- bullet ${text}\n${text}`,
+			files: [{ path: `src/${text}.js`, status: text }],
+			run: { ...run, command: `npm test ${text}`, checkpoints: [text], attempts: text },
+			reader: {
+				findings: [{ rank: 1, severity: text, status: text, file: text, line: 1, claim: `claim ${text}`, evidence: text, fix: text }],
+				notChecked: text,
+			},
+		});
+		assertInert(body, JSON.stringify(text));
+		assertNoMarker(body, JSON.stringify(text));
+	}
+});
+
+test("a code span keeps a < that GitHub shows as it is, not as an entity", () => {
+	const body = renderPullRequestBody({ summary: "Fails with `got <value>` now.", files: [{ path: "a<b>.js", status: "added" }], run, reader });
+	assert.ok(body.includes("Fails with `got <\u2060value>` now."), body);
+	assert.ok(body.includes("`a<\u2060b>.js`"), body);
+	assert.equal(body.includes("&lt;"), false);
 });
 
 // What a reader sees once Markdown marks and soft characters are ignored.

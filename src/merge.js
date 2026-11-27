@@ -4,6 +4,7 @@
 import { isFinal, postStep, readLedger } from "./ledger.js";
 import { withRetry } from "./github.js";
 import { redactKeyShapes } from "./log.js";
+import { inert } from "./markdown.js";
 
 const VIA = "comment";
 
@@ -135,13 +136,22 @@ export function createAskStore({ github, config }) {
 }
 
 // The text is redacted whole before it is cut: a cut inside the webhook secret would leave a piece of it behind.
-function clipText(text, max, redact) {
-	const flat = redact(String(text ?? ""))
+function flatText(text, redact) {
+	return redact(String(text ?? ""))
 		.replace(/[\u0000-\u001f\u007f]/g, " ")
 		.replace(/\s+/g, " ")
-		.replaceAll("<", "&lt;")
 		.trim();
-	return flat.length > max ? `${flat.slice(0, max - 3)}...` : flat;
+}
+const cutText = (flat, max) => (flat.length > max ? `${flat.slice(0, max - 3)}...` : flat);
+
+// Text for a comment. The word joiners go in after the cut, so a cut cannot split one from its `<` or `@`.
+function clipText(text, max, redact) {
+	return inert(cutText(flatText(text, redact), max));
+}
+
+// The declined lesson in the ledger keeps the form it always had: the journal and later attempts read it.
+function ledgerText(text, max, redact) {
+	return cutText(flatText(text, redact).replaceAll("<", "&lt;"), max);
 }
 
 /**
@@ -226,10 +236,10 @@ export function createMerger({ github, pulls, config, log, journal, retry, redac
 			}
 		}
 		// A reason typed in a /close comment is already public, so the lesson may carry it.
-		const why = clip(reason, 200);
-		const lesson = `The owner declined the pull request for issue #${issue}${why ? `: ${why}` : " and gave no reason"}${/[.!?]$/.test(why) ? "" : "."}`;
+		const lessonOf = (why) => `The owner declined the pull request for issue #${issue}${why ? `: ${why}` : " and gave no reason"}${/[.!?]$/.test(why) ? "" : "."}`;
+		const lesson = lessonOf(ledgerText(reason, 200, redact));
 		const entry = { pr: ask.pr, sha: ask.sha, via: VIA, lesson };
-		const created = await postLedger(issue, "declined", entry, `Closed on the owner's no (${VIA}). Lesson recorded: ${lesson}`);
+		const created = await postLedger(issue, "declined", entry, `Closed on the owner's no (${VIA}). Lesson recorded: ${lessonOf(clip(reason, 200))}`);
 		if (journal && created?.id !== undefined) {
 			await journal
 				.append({ ...entry, step: "declined", commentId: created.id })
