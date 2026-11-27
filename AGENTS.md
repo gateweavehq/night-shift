@@ -76,8 +76,8 @@ await spriteEnv.task.end(name);
 ### Changed files (src/workspace.js)
 
 `workspace.changedFiles()` returns
-`[{ path, status: "added" | "modified" | "deleted", mode: "100644" | "100755", content }]`,
-where `content` is a Buffer, or null for a deleted file. `workspace.diff()` returns a unified diff.
+`[{ path, status: "added" | "modified" | "deleted", mode: "100644" | "100755" | "120000", content }]`,
+where `content` is a Buffer (the link target for mode 120000), or null for a deleted file. `workspace.diff()` returns a unified diff.
 
 ### Reader findings (src/reader.js)
 

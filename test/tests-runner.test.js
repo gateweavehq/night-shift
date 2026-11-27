@@ -1,0 +1,325 @@
+import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { test } from "node:test";
+import { chooseTestCommand, defaultKillTree, NoTestCommandError, OUTPUT_TAIL_BYTES, runTests } from "../src/tests-runner.js";
+
+async function withDir(files, fn) {
+	const dir = await mkdtemp(path.join(tmpdir(), "ns-tests-runner-"));
+	try {
+		for (const [name, content] of Object.entries(files)) {
+			await mkdir(path.dirname(path.join(dir, name)), { recursive: true });
+			await writeFile(path.join(dir, name), content);
+		}
+		await fn(dir);
+	} finally {
+		await rm(dir, { recursive: true, force: true });
+	}
+}
+
+const pkg = (scripts) => JSON.stringify({ name: "x", scripts });
+
+test("the journal comes first, then .night-shift.json, then detection", async () => {
+	await withDir({ "package.json": pkg({ test: "node t.js" }), ".night-shift.json": '{"test": "make check"}' }, async (dir) => {
+		const journal = { testCommand: async () => "  pytest -x  " };
+		assert.deepEqual(await chooseTestCommand({ dir, journal }), { command: "pytest -x", source: "journal" });
+		assert.deepEqual(await chooseTestCommand({ dir, journal: { testCommand: () => null } }), { command: "make check", source: "config" });
+		assert.deepEqual(await chooseTestCommand({ dir }), { command: "make check", source: "config" });
+	});
+	await withDir({ "package.json": pkg({ test: "node t.js" }) }, async (dir) => {
+		assert.deepEqual(await chooseTestCommand({ dir }), { command: "npm test", source: "detected" });
+	});
+});
+
+test("a declared test script selects npm test, whatever it says", async () => {
+	const scripts = [
+		'echo "Error: no test specified" && exit 1',
+		'node check.js --reason "no test specified for the stub, this one is real"',
+		"vitest run",
+	];
+	for (const script of scripts) {
+		await withDir({ "package.json": pkg({ test: script }), "go.mod": "", "pytest.ini": "" }, async (dir) => {
+			assert.deepEqual(await chooseTestCommand({ dir }), { command: "npm test", source: "detected" }, script);
+		});
+	}
+	// A blank declaration is still a declaration: npm runs it, and its answer is the repository's own.
+	for (const script of ["", "  "]) {
+		await withDir({ "package.json": pkg({ test: script }), "go.mod": "" }, async (dir) => {
+			assert.deepEqual(await chooseTestCommand({ dir }), { command: "npm test", source: "detected" }, JSON.stringify(script));
+		});
+	}
+	// Detection goes on only for a package that declares no test script (or a non-string one).
+	for (const scripts of [{ build: "tsc" }, undefined, { test: 5 }]) {
+		await withDir({ "package.json": pkg(scripts), "go.mod": "" }, async (dir) => {
+			assert.equal((await chooseTestCommand({ dir })).command, "go test ./...", JSON.stringify(scripts));
+		});
+	}
+});
+
+test("detection runs in the order npm, pytest, go, cargo", async () => {
+	const cases = [
+		[{ "package.json": pkg({ test: "x" }), "pytest.ini": "", "go.mod": "", "Cargo.toml": "" }, "npm test"],
+		[{ "package.json": pkg({ build: "x" }), "pytest.ini": "", "go.mod": "", "Cargo.toml": "" }, "pytest"],
+		[{ "package.json": pkg({ test: 'echo "Error: no test specified" && exit 1' }), "go.mod": "", "Cargo.toml": "" }, "npm test"],
+		[{ "tests/test_a.py": "" }, "pytest"],
+		[{ "go.mod": "", "Cargo.toml": "" }, "go test ./..."],
+		[{ "Cargo.toml": "" }, "cargo test"],
+		[{ "package.json": "{ not json", "Cargo.toml": "" }, "cargo test"],
+	];
+	for (const [files, expected] of cases) {
+		await withDir(files, async (dir) => {
+			assert.equal((await chooseTestCommand({ dir })).command, expected, JSON.stringify(Object.keys(files)));
+		});
+	}
+});
+
+test("with no command anywhere it throws, and a broken .night-shift.json is named", async () => {
+	await withDir({ "README.md": "" }, async (dir) => {
+		await assert.rejects(chooseTestCommand({ dir }), NoTestCommandError);
+	});
+	await withDir({ ".night-shift.json": "{oops" }, async (dir) => {
+		await assert.rejects(chooseTestCommand({ dir }), /\.night-shift\.json is not valid JSON/);
+	});
+});
+
+test("a passing run returns the exit code, the duration and the output", async () => {
+	await withDir({}, async (dir) => {
+		let clock = 1000;
+		const result = await runTests({
+			dir,
+			command: `node -e "console.log('all green')"`,
+			now: () => (clock += 250),
+		});
+		assert.equal(result.exitCode, 0);
+		assert.equal(result.timedOut, false);
+		assert.equal(result.durationMs, 250);
+		assert.match(result.output, /all green/);
+		assert.equal(result.source, "given");
+	});
+});
+
+test("a failing run returns its exit code and both streams", async () => {
+	await withDir({}, async (dir) => {
+		const result = await runTests({
+			dir,
+			command: `node -e "console.log('out'); console.error('err'); process.exit(3)"`,
+		});
+		assert.equal(result.exitCode, 3);
+		assert.match(result.output, /out/);
+		assert.match(result.output, /err/);
+	});
+});
+
+test("only the last 2 KB of a long output is kept", async () => {
+	await withDir({}, async (dir) => {
+		const result = await runTests({
+			dir,
+			command: `node -e "for (let i = 0; i < 3000; i++) console.log('line ' + i)"`,
+		});
+		assert.equal(result.exitCode, 0);
+		assert.ok(Buffer.byteLength(result.output) <= OUTPUT_TAIL_BYTES);
+		assert.match(result.output, /line 2999/);
+		assert.doesNotMatch(result.output, /line 1\n/);
+	});
+});
+
+test("the command is chosen from the journal and the directory when none is given", async () => {
+	await withDir({ "package.json": pkg({ test: "node -e \"console.log('from npm')\"" }) }, async (dir) => {
+		const result = await runTests({ dir, journal: { testCommand: () => `node -e "console.log('from journal')"` } });
+		assert.equal(result.source, "journal");
+		assert.match(result.output, /from journal/);
+	});
+});
+
+test("a timeout kills the whole process tree", async () => {
+	const childScript = `
+const { spawn } = require("node:child_process");
+const { writeFileSync } = require("node:fs");
+const grandchild = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+writeFileSync("grandchild.pid", String(grandchild.pid));
+console.log("started");
+setInterval(() => {}, 1000);
+`;
+	await withDir({ "child.cjs": childScript }, async (dir) => {
+		const result = await runTests({ dir, command: "node child.cjs", timeoutMs: 1500 });
+		assert.equal(result.timedOut, true);
+		assert.equal(result.exitCode, null);
+		assert.match(result.output, /timed out after 1500 ms/);
+		assert.deepEqual(result.cleanup, { confirmed: true });
+
+		const { readFile } = await import("node:fs/promises");
+		const pid = Number(await readFile(path.join(dir, "grandchild.pid"), "utf8"));
+		let alive = true;
+		for (let i = 0; i < 40 && alive; i++) {
+			try {
+				process.kill(pid, 0);
+				await new Promise((resolve) => setTimeout(resolve, 100));
+			} catch {
+				alive = false;
+			}
+		}
+		assert.equal(alive, false, "the grandchild must not outlive the timeout");
+	});
+});
+
+function stuckChild() {
+	const fake = new EventEmitter();
+	fake.pid = 1;
+	fake.stdout = new EventEmitter();
+	fake.stderr = new EventEmitter();
+	return fake;
+}
+
+test("a timeout still returns when a stuck child never closes its pipes, and says the cleanup is unconfirmed", async () => {
+	const fake = stuckChild();
+	let killed = 0;
+	const result = await runTests({
+		dir: ".",
+		command: "whatever",
+		timeoutMs: 20,
+		graceMs: 30,
+		spawn: () => {
+			setTimeout(() => fake.stdout.emit("data", Buffer.from("partial output")), 5);
+			return fake;
+		},
+		killTree: () => {
+			killed += 1;
+		},
+	});
+	assert.equal(killed, 1);
+	assert.equal(result.timedOut, true);
+	assert.equal(result.exitCode, null);
+	assert.equal(result.cleanup.confirmed, false);
+	assert.match(result.cleanup.detail, /still open 30 ms after the kill/);
+	assert.match(result.output, /partial output\ntimed out after 20 ms\ncould not confirm that the test processes ended/);
+});
+
+test("a timeout is confirmed once the kill is confirmed and the child closes", async () => {
+	const fake = stuckChild();
+	const result = await runTests({
+		dir: ".",
+		command: "whatever",
+		timeoutMs: 20,
+		spawn: () => fake,
+		killTree: async () => {
+			setTimeout(() => fake.emit("close", null, "SIGKILL"), 5);
+			return { confirmed: true };
+		},
+	});
+	assert.equal(result.timedOut, true);
+	assert.deepEqual(result.cleanup, { confirmed: true });
+	assert.doesNotMatch(result.output, /could not confirm/);
+});
+
+test("a kill that fails or throws is reported as a cleanup failure, even when the child closes", async () => {
+	for (const [kill, expected] of [
+		[async () => ({ confirmed: false, detail: "taskkill exited with code 1: Access denied" }), /code 1: Access denied/],
+		[async () => {
+			throw new Error("boom");
+		}, /the kill failed: boom/],
+	]) {
+		const fake = stuckChild();
+		const result = await runTests({
+			dir: ".",
+			command: "whatever",
+			timeoutMs: 20,
+			spawn: () => fake,
+			killTree: (child) => {
+				// The shell dies either way: the failure is about the rest of the tree.
+				setTimeout(() => child.emit("close", null, "SIGKILL"), 2);
+				return kill();
+			},
+		});
+		assert.equal(result.timedOut, true);
+		assert.equal(result.exitCode, null);
+		assert.equal(result.cleanup.confirmed, false);
+		assert.match(result.cleanup.detail, expected);
+		assert.match(result.output, expected);
+	}
+});
+
+test("a run that does not time out has no cleanup result", async () => {
+	await withDir({}, async (dir) => {
+		const result = await runTests({ dir, command: `node -e "process.exit(0)"` });
+		assert.equal(result.cleanup, null);
+	});
+});
+
+function fakeTaskkill({ code, stderr = "", stdout = "", error, never = false }) {
+	const calls = [];
+	const spawn = (file, args) => {
+		calls.push([file, ...args]);
+		if (error) throw error;
+		const killer = new EventEmitter();
+		killer.stdout = new EventEmitter();
+		killer.stderr = new EventEmitter();
+		killer.kill = () => {
+			killer.killed = true;
+		};
+		if (!never) {
+			setTimeout(() => {
+				if (stdout) killer.stdout.emit("data", Buffer.from(stdout));
+				if (stderr) killer.stderr.emit("data", Buffer.from(stderr));
+				killer.emit("close", code);
+			}, 1);
+		}
+		return killer;
+	};
+	return { spawn, calls };
+}
+
+function fakeShell() {
+	return { pid: 4242, killed: 0, kill() { this.killed += 1; } };
+}
+
+test("on Windows the kill is confirmed only by a taskkill that exits 0", async () => {
+	const ok = fakeTaskkill({ code: 0, stdout: "SUCCESS" });
+	const shell = fakeShell();
+	assert.deepEqual(await defaultKillTree(shell, { platform: "win32", spawn: ok.spawn }), { confirmed: true });
+	assert.deepEqual(ok.calls, [["taskkill", "/pid", "4242", "/T", "/F"]]);
+	assert.equal(shell.killed, 0);
+});
+
+test("on Windows a failed taskkill exit is reported, and the shell is still stopped", async () => {
+	const denied = fakeTaskkill({ code: 1, stderr: "ERROR: The process \"4242\" could not be terminated.\nReason: Access denied.\n" });
+	const shell = fakeShell();
+	const result = await defaultKillTree(shell, { platform: "win32", spawn: denied.spawn });
+	assert.equal(result.confirmed, false);
+	assert.match(result.detail, /taskkill exited with code 1: ERROR: The process "4242" could not be terminated\. Reason: Access denied\./);
+	assert.equal(shell.killed, 1);
+
+	// 128 is "no such process": the root is gone, so children it left behind cannot be found.
+	const missing = await defaultKillTree(fakeShell(), { platform: "win32", spawn: fakeTaskkill({ code: 128 }).spawn });
+	assert.equal(missing.confirmed, false);
+	assert.match(missing.detail, /code 128/);
+});
+
+test("on Windows a taskkill that cannot start or never finishes is reported", async () => {
+	const noStart = await defaultKillTree(fakeShell(), { platform: "win32", spawn: fakeTaskkill({ error: new Error("ENOENT") }).spawn });
+	assert.equal(noStart.confirmed, false);
+	assert.match(noStart.detail, /taskkill could not start: ENOENT/);
+
+	const hung = fakeTaskkill({ never: true });
+	const result = await defaultKillTree(fakeShell(), { platform: "win32", spawn: hung.spawn, taskkillTimeoutMs: 20 });
+	assert.equal(result.confirmed, false);
+	assert.match(result.detail, /did not finish within 20 ms/);
+});
+
+test("without a process id there is nothing to stop and that is said", async () => {
+	const result = await defaultKillTree({ kill() {} }, { platform: "win32" });
+	assert.equal(result.confirmed, false);
+	assert.match(result.detail, /never started/);
+});
+
+test("a command that cannot start is reported, not thrown", async () => {
+	const fake = new EventEmitter();
+	fake.stdout = new EventEmitter();
+	fake.stderr = new EventEmitter();
+	const promise = runTests({ dir: ".", command: "nope", spawn: () => fake });
+	fake.emit("error", new Error("spawn failed"));
+	const result = await promise;
+	assert.equal(result.exitCode, null);
+	assert.match(result.output, /spawn failed/);
+});
