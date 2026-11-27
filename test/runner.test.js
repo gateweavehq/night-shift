@@ -17,6 +17,7 @@ import { createLog, createRedactor, overlapFor } from "../src/log.js";
 import { runTests as realRunTests, OUTPUT_TAIL_BYTES } from "../src/tests-runner.js";
 import { blockingCount, createRunner, giveUpReason, planFromLedger } from "../src/runner.js";
 import { createFakeGithub } from "./fakes/fake-github.js";
+import { HOSTILE, assertInert, assertNoMarker, withoutOwnMarker } from "./fakes/github-text.js";
 import { createFakeSpriteEnv, createFakeSpriteStore, ProcessRestarted } from "./fakes/fake-sprite-env.js";
 import { chatReply, createScriptedGateway } from "./fakes/scripted-gateway.js";
 import { createFakeWorkspaceFactory } from "./fakes/fake-workspace.js";
@@ -1620,4 +1621,27 @@ test("the edit loop's explicit no-edit result gets the shared no-change lesson a
 		assert.equal(failed.lesson, "Attempt 1: the coding agent changed no file. It said: The model changed no files.");
 		assert.equal(failed.kind, "no-change");
 	});
+});
+
+test("< and @ in a lesson leave no live tag, comment, autolink or mention in its comment or the gave-up list, and the ledger keeps the words", async () => {
+	for (const text of HOSTILE) {
+		await withWorld({}, async (world) => {
+			world.script.coder.push(async () => ({ ok: true, summary: `It said ${text}` }), async () => ({ ok: true, summary: `Again ${text}` }));
+			for (let i = 0; i < 2; i++) await assert.rejects(() => world.boot().run({ number: 1 }), ProcessRestarted);
+			assert.equal((await world.boot().run({ number: 1 })).status, "gave-up");
+			const failed = world.ledger(1).filter((e) => e.step === "attempt-failed");
+			assert.deepEqual(
+				failed.map((e) => e.lesson),
+				[`Attempt 1: the coding agent changed no file. It said: It said ${text}`, `Attempt 2: the coding agent changed no file. It said: Again ${text}`],
+			);
+			const comments = world.github.commentsOn(1).filter((c) => /^(Attempt \d|Night Shift gave up)/.test(c.body));
+			assert.equal(comments.length, 3);
+			for (const comment of comments) {
+				const shown = withoutOwnMarker(comment.body);
+				assertInert(shown, JSON.stringify(text));
+				assertNoMarker(shown, JSON.stringify(text));
+			}
+			assert.match(comments.at(-1).body, /What it learned:\n\n- Attempt 1: [^\n]*\n- Attempt 2: /);
+		});
+	}
 });

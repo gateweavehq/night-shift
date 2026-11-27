@@ -4,21 +4,20 @@
 import { createGithub, withRetry } from "./github.js";
 import { isFinal, postStep, readLedger } from "./ledger.js";
 import { redactKeyShapes } from "./log.js";
+import { inert } from "./markdown.js";
 import { formatDuration } from "./pr-body.js";
 import { createAskStore, createMerger, createPulls, parseCommentCommand } from "./merge.js";
 
 const MAX_FINDINGS_SHOWN = 10;
 
 // Text from a model or a repository goes into a comment. One line, no mentions of other people, no
-// HTML, no key-shaped value.
+// HTML, no key-shaped value. The cut comes before the word joiners, so it cannot split one from its `<` or `@`.
 function clip(text, max = 300) {
 	const flat = redactKeyShapes(String(text ?? ""))
 		.replace(/[\u0000-\u001f\u007f]/g, " ")
 		.replace(/\s+/g, " ")
-		.replaceAll("<", "&lt;")
-		.replaceAll("@", "(at)")
 		.trim();
-	return flat.length > max ? `${flat.slice(0, max - 3)}...` : flat;
+	return inert(flat.length > max ? `${flat.slice(0, max - 3)}...` : flat);
 }
 
 function plural(count, word) {
@@ -50,10 +49,13 @@ function readerLines(reader) {
 			`The second reader, a model of another family, listed ${plural(findings.length, "finding")} ` +
 				`(${count("blocking")} blocking, ${count("should-fix")} should-fix, ${count("nit")} nit). This is not an approval.`,
 		);
-		findings.slice(0, MAX_FINDINGS_SHOWN).forEach((finding, index) => {
+		// The numbered list is one block, with a blank line before and after it, so the lines after it are not
+		// read as part of its last item.
+		const items = findings.slice(0, MAX_FINDINGS_SHOWN).map((finding, index) => {
 			const where = finding.file ? ` ${clip(finding.line ? `${finding.file}:${finding.line}` : finding.file, 120)}` : "";
-			lines.push(`${finding.rank ?? index + 1}. ${clip(finding.severity, 20) || "unknown"}${where}: ${clip(finding.claim)}`);
+			return `${Number.isInteger(finding.rank) ? finding.rank : index + 1}. ${clip(finding.severity, 20) || "unknown"}${where}: ${clip(finding.claim)}`;
 		});
+		lines.push(items.join("\n"));
 		if (findings.length > MAX_FINDINGS_SHOWN) {
 			lines.push(`...and ${findings.length - MAX_FINDINGS_SHOWN} more in the pull request description.`);
 		}
@@ -77,7 +79,7 @@ export function renderAsk({ issue, pullRequest, url, title, stats, run, entries 
 		`Please read the diff before you answer: ${url}`,
 		"Comment /merge on the pull request to merge it, or /close to close it.",
 		"Night Shift asks once and merges only the head it asked about.",
-	].join("\n");
+	].join("\n\n");
 	return { subject: `Night Shift asks once: merge PR #${pullRequest} (issue #${issue})?`, body };
 }
 

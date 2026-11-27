@@ -3,6 +3,7 @@ import { test } from "node:test";
 import { createAskAndMerge, renderAsk } from "../src/ask.js";
 import { readLedger } from "../src/ledger.js";
 import { SHA, commentEvent, world } from "./fakes/ask-world.js";
+import { HOSTILE, assertInert, assertNoMarker, withoutOwnMarker } from "./fakes/github-text.js";
 
 const reader = {
 	findings: [
@@ -217,4 +218,36 @@ test("a lost response to the record of the ask is found on the retry with the de
 	await build({ log }).afterPullRequest({ issue: 5, pullRequest: 7, headSha: SHA, run, reader });
 	assert.deepEqual(readLedger(gateway.commentsOn(5), { login: "owner" }).map((e) => e.step), ["asked"]);
 	assert.equal(lines.filter((l) => l.message === "ledger: asked").length, 1);
+});
+
+test("the findings list of the ask has a blank line before and after it, and the closing lines are paragraphs", () => {
+	const many = { findings: Array.from({ length: 12 }, (_, i) => ({ rank: i + 1, severity: "nit", claim: `claim ${i + 1}` })), notChecked: "runtime" };
+	for (const shown of [reader, many]) {
+		const { body } = renderAsk({ issue: 5, pullRequest: 7, url: "https://example.test/pull/7", run, reader: shown });
+		const blocks = body.split("\n\n");
+		const list = blocks.find((block) => /^1\. /.test(block));
+		assert.ok(list, body);
+		// Every line of the list block is an item: nothing after it is read as part of the last one.
+		assert.ok(list.split("\n").every((item) => /^\d+\. /.test(item)), list);
+		const after = blocks.slice(blocks.indexOf(list) + 1);
+		const paragraphs = [/^Not checked: /, /^Please read the diff before you answer: /, /^Comment \/merge on the pull request/, /^Night Shift asks once/];
+		for (const start of paragraphs) assert.equal(after.filter((block) => start.test(block) && !block.includes("\n")).length, 1, `${start}\n${body}`);
+		if (shown === many) assert.ok(after.some((block) => /^\.\.\.and 2 more/.test(block) && !block.includes("\n")), body);
+	}
+});
+
+test("< and @ in the ask comment leave no live tag, comment, autolink or mention, and no marker", async () => {
+	for (const text of HOSTILE) {
+		const { gateway, build } = world();
+		const hostile = {
+			findings: [{ rank: 1, severity: text, file: `src/${text}.js`, line: 2, claim: `claim ${text}` }],
+			notChecked: `not ${text}`,
+		};
+		await build().afterPullRequest({ issue: 5, pullRequest: 7, headSha: SHA, run: { ...run, command: `npm test ${text}` }, reader: hostile });
+		const body = gateway.commentsOn(7)[0].body;
+		const shown = withoutOwnMarker(body);
+		assertInert(shown.replace(/^@owner\n/, ""), JSON.stringify(text));
+		assertNoMarker(shown, JSON.stringify(text));
+		assert.equal(shown.includes("&lt;") || shown.includes("(at)"), false);
+	}
 });

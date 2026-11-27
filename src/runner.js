@@ -19,6 +19,7 @@ import { commitAndOpenPullRequest as defaultCommit } from "./commit.js";
 import { createGithub, withRetry } from "./github.js";
 import { isFinal, postStep, readLedger } from "./ledger.js";
 import { redactKeyShapes } from "./log.js";
+import { inert } from "./markdown.js";
 import { formatDuration, renderPullRequestBody } from "./pr-body.js";
 import { assertFamilies } from "./reader.js";
 import { chooseTestCommand, NoTestCommandError, OUTPUT_TAIL_BYTES, runTests as defaultRunTests } from "./tests-runner.js";
@@ -434,15 +435,16 @@ export function createRunner({
 			const cleanReason = headBytes(oneLine(safe(reason)), LESSON_BYTES);
 			const cleanOutput = tailBytes(safe(output), OUTPUT_TAIL_BYTES);
 			const what = phase === "fix" ? `The fix round of attempt ${attempt}` : `Attempt ${attempt} of ${limits.maxAttempts}`;
+			// The comment's text gets word joiners (src/markdown.js); the marker data below keeps the lesson as it is.
 			const text = interrupted
 				? [
 						`Fix round of attempt ${attempt} interrupted by a restart; findings left open. Night Shift is going back to checkpoint ${checkpoint}.`,
-						...(cleanReason === "" ? [] : ["", `Reason: ${cleanReason}`]),
+						...(cleanReason === "" ? [] : ["", `Reason: ${inert(cleanReason)}`]),
 					].join("\n")
 				: [
 						`${what} failed. Night Shift is going back to checkpoint ${checkpoint}.`,
 						"",
-						`Lesson: ${cleanLesson}`,
+						`Lesson: ${inert(cleanLesson)}`,
 						...(cleanOutput === "" ? [] : ["", "Last output:", "", fenced(cleanOutput)]),
 					].join("\n");
 			await writeRollback({ issue: number, checkpoint });
@@ -483,12 +485,12 @@ export function createRunner({
 		}
 
 		async function closeWithGaveUp(why) {
-			const lessons = (await readEntries(number)).filter((e) => typeof e.lesson === "string").map((e) => `- ${e.lesson}`);
+			const lessons = (await readEntries(number)).filter((e) => typeof e.lesson === "string").map((e) => `- ${inert(e.lesson)}`);
 			await post(
 				number,
 				"gave-up",
 				{ reason: why },
-				[`Night Shift gave up: ${why}`, ...(lessons.length > 0 ? ["", "What it learned:", "", ...lessons] : [])].join("\n"),
+				[`Night Shift gave up: ${inert(why)}`, ...(lessons.length > 0 ? ["", "What it learned:", "", ...lessons] : [])].join("\n"),
 			);
 			await removeIssue(number);
 			return { status: "gave-up" };
