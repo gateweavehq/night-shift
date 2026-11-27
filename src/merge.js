@@ -8,9 +8,10 @@ import { redactKeyShapes } from "./log.js";
 export const NIGHT_SHIFT_MARKER = /<!--\s*night-shift:/i;
 const VIA = "comment";
 
-// Every note Night Shift leaves on a pull request carries this line. It marks the owner's commands before it as
-// answered: only a command that is newer than the newest such comment is acted on (see src/ask.js).
-const noted = (text) => `${text}\n\n<!-- night-shift:note -->`;
+// Every note Night Shift leaves on a pull request for a command it could not carry out ends with this line. It names
+// the GitHub comment id of the command it answers, so that command is not used again, and no other command is
+// hidden by it (see src/ask.js). Nothing is deduplicated: each command that fails gets its own note.
+const noted = (text, commentId) => `${text}\n\n<!-- night-shift:note ${JSON.stringify({ answers: commentId })} -->`;
 
 const short = (sha) => String(sha).slice(0, 7);
 
@@ -144,32 +145,28 @@ export function createMerger({ github, pulls, config, log, journal, retry, redac
 		return withRetry(() => github.createComment(number, body), { log, what: `comment on ${number}`, ...retry });
 	}
 
-	// One comment per distinct text: a repeated /merge or /close must not repeat it.
-	async function postOnce(number, body) {
-		const seen = (await github.listComments(number)).some((comment) => comment.body === body);
-		if (!seen) await post(number, body);
-		return !seen;
-	}
-
-	async function noteMoved(ask, current) {
+	async function noteMoved(ask, current, commentId) {
 		const now = current ? ` to ${short(current)}` : "";
-		await postOnce(ask.pr, noted(`Not merged: the head of this pull request moved from ${short(ask.sha)}${now} after Night Shift asked. A new ask is needed.`));
+		await post(ask.pr, noted(`Not merged: the head of this pull request moved from ${short(ask.sha)}${now} after Night Shift asked. A new ask is needed.`, commentId));
 	}
 
 	async function recordMerged(issue, ask) {
 		await post(issue, `Merged on the owner's yes (${VIA}).\n\n${marker("merged", { pr: ask.pr, sha: ask.sha, via: VIA })}`);
 	}
 
-	async function merge({ issue, ask }) {
+	async function merge({ issue, ask, commentId }) {
 		const pr = await pulls.get(ask.pr);
 		if (pr.merged) {
 			// A merge that went through before its record did: write the record now.
 			await recordMerged(issue, ask);
 			return { result: "already-merged" };
 		}
-		if (pr.state !== "open") return { result: "not-open" };
+		if (pr.state !== "open") {
+			await post(ask.pr, noted("Not merged: this pull request is not open.", commentId));
+			return { result: "not-open" };
+		}
 		if (pr.head?.sha !== ask.sha) {
-			await noteMoved(ask, pr.head?.sha);
+			await noteMoved(ask, pr.head?.sha, commentId);
 			return { result: "head-moved" };
 		}
 		const res = await pulls.merge(ask.pr, ask.sha);
@@ -180,18 +177,21 @@ export function createMerger({ github, pulls, config, log, journal, retry, redac
 		// GitHub refuses a merge whose head is not the one named.
 		if (res.status === 409) {
 			const latest = await pulls.get(ask.pr).catch(() => null);
-			await noteMoved(ask, latest?.head?.sha);
+			await noteMoved(ask, latest?.head?.sha, commentId);
 			return { result: "head-moved" };
 		}
 		const why = clip(res.data?.message, 200);
 		// Posted directly: this note is what marks the command as answered, so it must not wait for a listing.
-		await post(ask.pr, noted(`Not merged: GitHub refused the merge with status ${res.status}${why ? ` (${why})` : ""}. Fix that and answer again.`));
+		await post(ask.pr, noted(`Not merged: GitHub refused the merge with status ${res.status}${why ? ` (${why})` : ""}. Fix that and answer again.`, commentId));
 		return { result: "refused", status: res.status };
 	}
 
-	async function close({ issue, ask, reason }) {
+	async function close({ issue, ask, reason, commentId }) {
 		const pr = await pulls.get(ask.pr);
-		if (pr.merged) return { result: "already-merged" };
+		if (pr.merged) {
+			await post(ask.pr, noted("Not closed: this pull request is already merged.", commentId));
+			return { result: "already-merged" };
+		}
 		if (pr.state === "open") await pulls.close(ask.pr);
 		const branch = pr.head?.ref;
 		const sameRepo = String(pr.head?.repo?.full_name ?? "").toLowerCase() === config.repo.toLowerCase();
@@ -203,9 +203,9 @@ export function createMerger({ github, pulls, config, log, journal, retry, redac
 				if (!error?.refRemains) throw error;
 				// Not final: the decline is recorded only once the branch is gone, so an answer that
 				// comes again tries the deletion again.
-				await postOnce(
+				await post(
 					ask.pr,
-					noted(`Closed this pull request, but its branch ${clip(branch, 200)} could not be deleted: GitHub refused and the branch is still there. Delete it, or answer again to retry.`),
+					noted(`Closed this pull request, but its branch ${clip(branch, 200)} could not be deleted: GitHub refused and the branch is still there. Delete it, or answer again to retry.`, commentId),
 				);
 				return { result: "cleanup-pending" };
 			}
@@ -225,12 +225,12 @@ export function createMerger({ github, pulls, config, log, journal, retry, redac
 
 	return {
 		/** One answer at a time per pull request: two comments at once must not both merge. */
-		async answer({ issue, ask, action, reason }) {
+		async answer({ issue, ask, action, reason, commentId }) {
 			const key = ask.pr;
 			if (busy.has(key)) return { result: "busy" };
 			busy.add(key);
 			try {
-				return action === "merge" ? await merge({ issue, ask }) : await close({ issue, ask, reason });
+				return action === "merge" ? await merge({ issue, ask, commentId }) : await close({ issue, ask, reason, commentId });
 			} finally {
 				busy.delete(key);
 			}

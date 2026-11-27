@@ -4,7 +4,7 @@
 import { createGithub, withRetry } from "./github.js";
 import { isFinal, marker, readLedger } from "./ledger.js";
 import { redactKeyShapes } from "./log.js";
-import { NIGHT_SHIFT_MARKER, createAskStore, createMerger, createPulls, parseCommentCommand } from "./merge.js";
+import { createAskStore, createMerger, createPulls, parseCommentCommand } from "./merge.js";
 
 const MAX_FINDINGS_SHOWN = 10;
 
@@ -196,30 +196,78 @@ export function createAskAndMerge({ gateway, config, log, journal, github, pulls
 		return running;
 	}
 
-	const timeOf = (comment) => Date.parse(comment?.created_at ?? "");
-	const isNightShift = (comment) =>
-		String(comment?.user?.login ?? "").toLowerCase() === String(config.agentLogin).toLowerCase() && NIGHT_SHIFT_MARKER.test(String(comment?.body ?? ""));
+	// The last non-empty line of a comment, which is where Night Shift writes its marker. A marker quoted higher up in
+	// somebody's comment is not one.
+	const lastLine = (comment) =>
+		String(comment?.body ?? "")
+			.split(/\r?\n/)
+			.map((line) => line.trim())
+			.filter((line) => line !== "")
+			.at(-1) ?? "";
+	const fromAgent = (comment) => String(comment?.user?.login ?? "").toLowerCase() === String(config.agentLogin).toLowerCase();
+
+	// What Night Shift's marker line says about a comment: { ask: { pr, sha } } for an ask, { answers } for a note that
+	// answers a command, or null for any other comment.
+	function markerOf(comment) {
+		if (!fromAgent(comment)) return null;
+		const found = /^<!-- night-shift:(ask|note) (\{.*\}) -->$/.exec(lastLine(comment));
+		if (!found) return null;
+		try {
+			const data = JSON.parse(found[2]);
+			if (found[1] === "ask") return Number.isInteger(data?.pr) && typeof data?.sha === "string" ? { ask: data } : null;
+			return Number.isInteger(data?.answers) ? { answers: data.answers } : null;
+		} catch {
+			return null;
+		}
+	}
+
+	const read = (what, fn) => withRetry(fn, { log, what, ...retry });
 
 	/**
 	 * What GitHub says now about one pull request, and what to do about it. The caller holds the lock. It acts only if
-	 * the ledger has an open ask with no final entry, and the owner's newest /merge or /close is newer than Night
-	 * Shift's newest comment on the pull request (the ask, a refusal note, a moved-head note: each carries a marker). A
-	 * command Night Shift has answered is therefore never used again. The command is read from GitHub, never from a
-	 * webhook body, so a webhook is only a hint to run this.
+	 * the ledger has an open ask with no final entry. Comment ids grow with time, so they order everything. A command
+	 * counts only if its id is above the threshold: the id of the ask comment, or the highest id that any Night Shift
+	 * note on the pull request says it answered, whichever is larger. A command Night Shift has answered (a refusal, a
+	 * moved head) is therefore never used again, and a command posted while another was being answered is not hidden
+	 * by the note for that one. The newest command above the threshold is carried out. It is read from GitHub, never
+	 * from a webhook body, so a webhook is only a hint to run this.
 	 */
 	async function answerFromGithub(prNumber) {
-		const found = await store.find(prNumber);
-		if (!found) return { result: "ignored", reason: "no open ask for this pull request" };
-		const comments = await github.listComments(prNumber);
-		const answered = comments.filter(isNightShift).at(-1);
-		if (!answered) return { result: "ignored", reason: "no ask comment on this pull request" };
-		const newer = comments.filter((c) => c.id > answered.id && !(timeOf(c) < timeOf(answered)));
-		for (const comment of newer.reverse()) {
+		let found;
+		let comments;
+		let threshold = 0;
+		let askId = 0;
+		try {
+			found = await read(`read the ledger for pull request ${prNumber}`, () => store.find(prNumber));
+			if (!found) return { result: "ignored", reason: "no open ask for this pull request" };
+			// Newest page first, as far back as the ask comment, and no further than the threshold needs.
+			comments = await read(`read the comments of pull request ${prNumber}`, () => {
+				askId = 0;
+				let answered = 0;
+				return github.listCommentsBackwards(prNumber, (page) => {
+					for (const comment of page) {
+						const mark = markerOf(comment);
+						if (mark?.ask && mark.ask.pr === found.ask.pr && mark.ask.sha === found.ask.sha) askId = Math.max(askId, comment.id);
+						if (mark && "answers" in mark) answered = Math.max(answered, mark.answers);
+					}
+					threshold = Math.max(askId, answered);
+					return askId > 0 && page.some((comment) => comment.id <= threshold);
+				});
+			});
+		} catch (error) {
+			// The command stays unanswered: the next hint or scan reads again.
+			log?.warn("GitHub could not be read, so the pull request was left as it is", { pullRequest: prNumber, error });
+			return { result: "ignored", reason: "GitHub could not be read" };
+		}
+		if (askId === 0) {
+			return { result: "ignored", reason: "no ask comment on this pull request" };
+		}
+		for (const comment of comments.filter((c) => c.id > threshold).reverse()) {
 			if (String(comment?.user?.login ?? "").toLowerCase() !== owner) continue;
 			const command = parseCommentCommand(comment.body);
 			if (!command) continue;
 			log?.info("the owner answered on the pull request", { pullRequest: found.ask.pr, action: command.action });
-			return merger.answer({ ...found, action: command.action, reason: command.reason });
+			return merger.answer({ ...found, action: command.action, reason: command.reason, commentId: comment.id });
 		}
 		return { result: "ignored", reason: "no new answer from the owner" };
 	}

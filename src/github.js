@@ -34,14 +34,18 @@ export async function withRetry(fn, { delays = RETRY_DELAYS_MS, sleep = wait, lo
 export function createGithub({ gateway, repo, perPage = PER_PAGE }) {
 	if (!/^[\w.-]+\/[\w.-]+$/.test(String(repo))) throw new Error('repo must look like "owner/name"');
 
-	async function request(method, path, body) {
+	async function requestFull(method, path, body) {
 		const res = await gateway.call("github", method, path, body);
 		if (res.status < 200 || res.status >= 300) {
 			const error = new Error(`GitHub ${method} ${path} failed with status ${res.status}`);
 			error.status = res.status;
 			throw error;
 		}
-		return res.data;
+		return res;
+	}
+
+	async function request(method, path, body) {
+		return (await requestFull(method, path, body)).data;
 	}
 
 	// Reads every page. A page shorter than perPage is the last one. Items are de-duplicated by
@@ -58,6 +62,54 @@ export function createGithub({ gateway, repo, perPage = PER_PAGE }) {
 		throw new Error(`GitHub GET ${path} has more than ${MAX_PAGES} pages`);
 	}
 
+	// The page number a Link header gives for a relation (`last`, `prev`), or null. Only the number is used: the
+	// request is built again from our own path.
+	function pageOf(headers, rel) {
+		const link = String(headers?.link ?? headers?.Link ?? "");
+		for (const part of link.split(",")) {
+			const found = /<([^>]*)>\s*;\s*rel="([^"]+)"/.exec(part);
+			if (found && found[2] === rel) {
+				const page = Number(new URL(found[1], "https://api.github.invalid").searchParams.get("page"));
+				if (Number.isInteger(page) && page >= 1) return page;
+			}
+		}
+		return null;
+	}
+
+	// Reads a list from its last page backwards (Link `last`, then `prev`). The newest items come first, which is where
+	// an answer is. A comment deleted between two page reads moves later items onto a page that was already read, so
+	// the worst a deletion does is show an item twice. It never hides one, which reading forwards would. Items are
+	// de-duplicated by key and returned oldest first. `onPage(items)` sees each page as it comes and returns true to
+	// stop: the caller knows how far back it needs to go.
+	async function pagedBackwards(path, keyOf, onPage) {
+		const joiner = path.includes("?") ? "&" : "?";
+		const at = (page) => `${path}${joiner}per_page=${perPage}&page=${page}`;
+		const items = new Map();
+		let page = 1;
+		let res = await requestFull("GET", at(1));
+		const last = pageOf(res.headers, "last");
+		if (last !== null && last > 1) {
+			page = last;
+			res = await requestFull("GET", at(page));
+		}
+		for (let reads = 0; reads < MAX_PAGES; reads++) {
+			if (!Array.isArray(res.data)) throw new Error(`GitHub GET ${path} did not return a list`);
+			// The list got shorter since the first read: the page is past the end, so the one before it is the last.
+			if (res.data.length === 0 && page > 1) {
+				page -= 1;
+				res = await requestFull("GET", at(page));
+				continue;
+			}
+			for (const item of res.data) items.set(keyOf(item) ?? items.size, item);
+			if (onPage?.(res.data) === true) break;
+			const prev = pageOf(res.headers, "prev") ?? (page > 1 ? page - 1 : null);
+			if (prev === null) break;
+			page = prev;
+			res = await requestFull("GET", at(page));
+		}
+		return [...items.values()].sort((a, b) => (a?.id ?? 0) - (b?.id ?? 0));
+	}
+
 	return {
 		// The issues endpoint also lists pull requests; those are not work for the agent.
 		async listOpenLabeledIssues(label) {
@@ -67,6 +119,8 @@ export function createGithub({ gateway, repo, perPage = PER_PAGE }) {
 		// A signed webhook body is only a hint. This read is how a claim is checked against GitHub.
 		getIssue: (number) => request("GET", `/repos/${repo}/issues/${number}`),
 		listComments: (number) => paged(`/repos/${repo}/issues/${number}/comments`, (c) => c?.id),
+		// Newest page first; see pagedBackwards.
+		listCommentsBackwards: (number, onPage) => pagedBackwards(`/repos/${repo}/issues/${number}/comments`, (c) => c?.id, onPage),
 		createComment: (number, body) => request("POST", `/repos/${repo}/issues/${number}/comments`, { body }),
 	};
 }

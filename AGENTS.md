@@ -147,10 +147,21 @@ redacts the given secrets and anything shaped like a key (`sk-`, `ghp_`, `gho_`,
 - An answer must survive a restart, and must be used once. One code path (`check` in src/ask.js) serves the webhook, the
   start-up scan and the moment right after the ask is recorded. It runs inside a lock per pull request, from a fresh
   read of the ledger and the comments, and acts only if the pull request has no final entry (`merged`, `declined`,
-  `gave-up`) and the owner's newest `/merge` or `/close` is newer than Night Shift's newest comment on that pull request.
-  Every comment Night Shift leaves there carries a marker (the ask, a refusal note, a moved-head note), so a command it
-  has answered is never acted on again. After every reconcile (start-up included) `ask.scan()` checks each asked pull
-  request, and `afterPullRequest` checks once right after `asked` is recorded.
+  `gave-up`). GitHub comment ids grow with time, so they order everything. A command counts only if its id is above the
+  threshold: the id of the ask comment, or the highest id that any Night Shift note on the pull request says it
+  answered, whichever is larger. Every command that is acted on and cannot complete gets its own note, never
+  deduplicated, whose last line is `<!-- night-shift:note {"answers":<comment id>} -->`. So an answered command is never
+  used again, and a command posted while another was being answered is not hidden by that one's note. The newest
+  command above the threshold is carried out.
+  - A comment is Night Shift's (an ask or a note) only if it is by the agent's login and its last non-empty line is
+    exactly such a marker line. A marker quoted elsewhere in a comment is not one.
+  - The comments are read from the last page backwards (`Link` `last`, then `prev`, 100 a page), as far back as the ask
+    comment and the threshold need. A comment deleted between two page reads then shows an item twice and never hides
+    one. A comment added during the read is picked up by its own webhook hint.
+  - A listing that fails is retried when the failure is transient (5xx, network). If every try fails, nothing is
+    answered, a warning is logged, and the next hint or scan reads again.
+  - After every reconcile (start-up included) `ask.scan()` checks each asked pull request, and `afterPullRequest` checks
+    once right after `asked` is recorded. `serve` reconciles once, at start-up. Nothing reconciles on a timer.
 - The first filters on the signed body stay. A merge still needs the head the owner was asked about.
 - Nothing posted to GitHub can carry the exact secret (the choke point above), and the Sprite holds no other secret.
 - Limits: a secret changed beyond exact matching (split, encoded) is not caught, and a forger with the secret can still

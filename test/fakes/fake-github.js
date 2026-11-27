@@ -2,6 +2,7 @@
 // pull request calls that src/commit.js makes. It outlives a "restart" in a test, as GitHub does.
 
 import { createHash } from "node:crypto";
+import { pageOfList } from "./paginate.js";
 
 const json = (status, data) => ({ status, data, headers: {} });
 
@@ -58,7 +59,10 @@ export function createFakeGithub({ repo = "acme/widgets", agentLogin = "night-sh
 		match = /^\/issues\/(\d+)\/comments$/.exec(rest);
 		if (match) {
 			const number = Number(match[1]);
-			if (method === "GET") return json(200, paginate(state.comments.get(number) ?? []));
+			if (method === "GET") {
+				const { data, headers } = pageOfList(state.comments.get(number) ?? [], params.has("per_page") ? params : new URLSearchParams({ per_page: "1000" }), rawPath);
+				return { status: 200, data, headers };
+			}
 			if (method === "POST") return json(201, addComment(number, body.body));
 		}
 

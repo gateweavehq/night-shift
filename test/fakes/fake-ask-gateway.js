@@ -2,6 +2,8 @@
 // (issue comments, the open labelled issues, pull requests, the merge, the branch refs). It keeps what
 // was done, so a test can count it.
 
+import { pageOfList } from "./paginate.js";
+
 export function createFakeAskGateway({ repo = "acme/widgets", agentLogin = "night-shift-bot" } = {}) {
 	const state = {
 		issues: [], // { number, labels: [{ name }], state }
@@ -15,6 +17,8 @@ export function createFakeAskGateway({ repo = "acme/widgets", agentLogin = "nigh
 		mergeStatus: 200,
 		failIssueComments: 0, // the next comment posts on an issue fail with a 422, which is not retried
 		nextId: 1,
+		listings: [], // [{ number, page }] for every read of a comment list
+		afterListing: [], // [{ number, run }]: run once, after the next read of that comment list, to change it between page reads
 	};
 	const root = `/repos/${repo}`;
 
@@ -41,7 +45,12 @@ export function createFakeAskGateway({ repo = "acme/widgets", agentLogin = "nigh
 			if (match) {
 				const number = Number(match[1]);
 				if (method === "GET") {
-					return { status: 200, data: Number(url.searchParams.get("page") ?? 1) === 1 ? (state.comments.get(number) ?? []) : [] };
+					state.listings.push({ number, page: Number(url.searchParams.get("page") ?? 1) });
+					const { data, headers } = pageOfList(state.comments.get(number) ?? [], new URLSearchParams(url.searchParams.has("per_page") ? url.searchParams : { per_page: "1000" }), route);
+					// A test can delete a comment between two page reads.
+					const at = state.afterListing.findIndex((entry) => entry.number === number);
+					if (at >= 0) state.afterListing.splice(at, 1)[0].run();
+					return { status: 200, data, headers };
 				}
 				if (method === "POST") {
 					if (state.failIssueComments > 0 && state.issues.some((issue) => issue.number === number)) {
