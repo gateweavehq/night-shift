@@ -54,9 +54,31 @@ before(async () => {
 	await writeFile(join(binDir, "claude.mjs"), FAKE_CLAUDE);
 	await writeFile(join(binDir, "codex.mjs"), FAKE_CODEX);
 });
-after(async () => {
-	await rm(binDir, { recursive: true, force: true });
-	await rm(home, { recursive: true, force: true });
+async function cleanupTestDirs() {
+	if (binDir !== undefined) await rm(binDir, { recursive: true, force: true });
+	if (home !== undefined) await rm(home, { recursive: true, force: true });
+}
+
+after(cleanupTestDirs);
+
+test("test teardown does not hide a setup failure", async () => {
+	const realBinDir = binDir;
+	const realHome = home;
+	binDir = undefined;
+	home = undefined;
+	const setupError = new Error("setup failed");
+	try {
+		await assert.rejects(async () => {
+			try {
+				throw setupError;
+			} finally {
+				await cleanupTestDirs();
+			}
+		}, (error) => error === setupError);
+	} finally {
+		binDir = realBinDir;
+		home = realHome;
+	}
 });
 
 // Finds `<command>.mjs` on the PATH the adapter built, and runs it with node. A real PATH lookup of
