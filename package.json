@@ -1,0 +1,17 @@
+{
+	"name": "night-shift",
+	"version": "0.1.0",
+	"description": "A personal coding agent that sleeps on a Fly.io Sprite, wakes when you file an issue, and asks you before it merges.",
+	"license": "MIT",
+	"private": true,
+	"type": "module",
+	"bin": {
+		"night-shift": "bin/night-shift.js"
+	},
+	"engines": {
+		"node": ">=22"
+	},
+	"scripts": {
+		"test": "node --test \"test/**/*.test.js\""
+	}
+}
