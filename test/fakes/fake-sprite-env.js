@@ -60,6 +60,18 @@ export function createFakeSpriteEnv({ root, store = createFakeSpriteStore() } = 
 			return store.checkpoints.map((row) => ({ ...row }));
 		},
 
+		// What the management socket answers, so the real adapter can run over this store: the documented
+		// GET /v1/checkpoints returns an array of { comment, create_time, id }.
+		async socket({ method, path: requestPath }) {
+			if (method === "GET" && requestPath === "/v1/checkpoints") {
+				return {
+					status: 200,
+					data: store.checkpoints.map((row) => ({ comment: row.comment, create_time: row.createdAt, id: row.id })),
+				};
+			}
+			return { status: 404, data: "not found" };
+		},
+
 		async restore(id) {
 			const snapshot = path.join(store.dir, String(id));
 			if (!store.checkpoints.some((row) => row.id === id) || !existsSync(snapshot)) {

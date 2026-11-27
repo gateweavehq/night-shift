@@ -12,7 +12,6 @@ export class SpriteEnvError extends Error {
 }
 
 const ID = /^v\d+$/;
-const DATE_IN_TEXT = /\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?/;
 
 /** Runs a command without a shell. Resolves with the exit code instead of rejecting on a non-zero one. */
 export function defaultRun(file, args, options = {}) {
@@ -66,42 +65,6 @@ function describe(result) {
 	return text === "" ? `exit code ${result.code}` : text.slice(-500);
 }
 
-function parseCheckpointList(text) {
-	const trimmed = text.trim();
-	if (trimmed === "") return [];
-	if (trimmed.startsWith("[") || trimmed.startsWith("{")) {
-		const parsed = JSON.parse(trimmed);
-		const rows = Array.isArray(parsed) ? parsed : (parsed.checkpoints ?? []);
-		return rows
-			.map((row) => ({
-				id: String(row.id ?? row.checkpoint_id ?? row.name ?? ""),
-				comment: String(row.comment ?? ""),
-				createdAt: String(row.createdAt ?? row.created_at ?? row.created ?? ""),
-			}))
-			.filter((row) => ID.test(row.id));
-	}
-	// Plain text: one checkpoint per line, with the id first. The exact layout is not documented,
-	// so read it loosely. The comment is what is left after the id and the date, with only column
-	// separators trimmed: a comment such as "retry-" must come back as it was written.
-	const rows = [];
-	for (const line of trimmed.split(/\r?\n/)) {
-		const anchored = /^\s*(?:[*-]\s+)?(v\d+)\b/.exec(line);
-		const found = anchored ?? /\b(v\d+)\b/.exec(line);
-		if (!found) continue;
-		const id = found[1];
-		const at = found.index + found[0].length - id.length;
-		let rest = `${anchored ? "" : line.slice(0, at)} ${line.slice(at + id.length)}`;
-		const date = DATE_IN_TEXT.exec(rest)?.[0] ?? "";
-		if (date) rest = rest.replace(date, " ");
-		const comment = rest
-			.replace(/^(?:\s*[|:,](?=\s))*\s*/, "")
-			.replace(/(?:\s+\|)*\s*$/, "")
-			.replace(/^(["'])(.*)\1$/, "$2");
-		rows.push({ id, comment, createdAt: date });
-	}
-	return rows;
-}
-
 /**
  * @param {object} [deps]
  * @param {(file: string, args: string[]) => Promise<{code: number, stdout: string, stderr: string}>} [deps.run]
@@ -118,15 +81,21 @@ export function createSpriteEnv({ run = defaultRun, socket = defaultSocket, comm
 		return result;
 	}
 
+	// Lists through the management socket: the CLI's text output is not documented, so it is never parsed.
+	// The documented answer is an array of { id, comment, create_time }. Comments come back as they are.
 	async function listCheckpoints() {
-		const { stdout } = await cli(["checkpoints", "list"]);
-		let rows;
-		try {
-			rows = parseCheckpointList(stdout);
-		} catch (error) {
-			throw new SpriteEnvError(`could not read the checkpoint list: ${error.message}`);
+		const { status, data } = await socket({ method: "GET", path: "/v1/checkpoints" });
+		if (status < 200 || status >= 300) {
+			const detail = typeof data === "string" ? data : JSON.stringify(data ?? "");
+			throw new SpriteEnvError(`checkpoints API GET /v1/checkpoints answered ${status}: ${detail.slice(0, 300)}`);
 		}
-		return rows.sort((a, b) => idNumber(a.id) - idNumber(b.id));
+		if (!Array.isArray(data) || data.some((row) => row === null || typeof row !== "object" || typeof row.id !== "string")) {
+			throw new SpriteEnvError("the checkpoint list is not an array of objects with a string id");
+		}
+		return data
+			.filter((row) => ID.test(row.id))
+			.map((row) => ({ id: row.id, comment: String(row.comment ?? ""), createdAt: String(row.create_time ?? "") }))
+			.sort((a, b) => idNumber(a.id) - idNumber(b.id));
 	}
 
 	async function checkpoint(comment) {
@@ -138,14 +107,14 @@ export function createSpriteEnv({ run = defaultRun, socket = defaultSocket, comm
 		const tagged = `${comment} [${randomBytes(4).toString("hex")}]`;
 		const created = await cli(["checkpoints", "create", "--comment", tagged]);
 		const rows = await listCheckpoints();
-		// listCheckpoints sorts oldest first, so the last exact match is the newest. No trimming: the
-		// comment must equal what we sent.
+		// No trimming: the comment must equal what we sent. Ids are sequential, so the highest number is
+		// the newest, whatever order the list came in.
 		const matches = rows.filter((row) => row.comment === tagged);
 		if (matches.length === 0) {
 			const output = `${created.stdout}${created.stderr}`.trim().slice(0, 500);
 			throw new SpriteEnvError(`the checkpoint was created but its id could not be found in the list. Create output: ${output}`);
 		}
-		return matches[matches.length - 1].id;
+		return matches.reduce((best, row) => (idNumber(row.id) > idNumber(best.id) ? row : best)).id;
 	}
 
 	async function restore(id) {

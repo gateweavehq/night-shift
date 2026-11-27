@@ -27,119 +27,88 @@ function fakeSocket(statuses = []) {
 
 const ok = (stdout, stderr = "") => ({ code: 0, stdout, stderr });
 
-// A sprite-env double that keeps the comment it was asked to create, so a list can show it back.
-// `listing(tagged)` returns the text `checkpoints list` prints.
-function checkpointRunner({ createOut = "Checkpoint saved\n", listing }) {
+// A sprite-env double. The CLI runs `create` and keeps the comment it was given; the socket answers
+// GET /v1/checkpoints with `rows(tagged)`, the documented JSON array.
+function checkpointEnv({ createOut = "Checkpoint saved\n", rows }) {
 	const calls = [];
+	const socketCalls = [];
 	let tagged = null;
 	const run = async (file, args) => {
 		calls.push([file, ...args]);
-		if (args[1] === "create") {
-			tagged = args[args.indexOf("--comment") + 1];
-			return ok(typeof createOut === "function" ? createOut(tagged) : createOut);
-		}
-		return ok(listing(tagged));
+		tagged = args[args.indexOf("--comment") + 1];
+		return ok(typeof createOut === "function" ? createOut(tagged) : createOut);
 	};
-	return { run, calls };
+	const socket = async (request) => {
+		socketCalls.push(request);
+		return { status: 200, data: rows(tagged) };
+	};
+	return { env: createSpriteEnv({ run, socket }), calls, socketCalls };
 }
 
-test("checkpoint appends a random tag, creates with it and returns the id the list shows for it", async () => {
-	const { run, calls } = checkpointRunner({
-		listing: (tagged) => `v1  2026-11-27T10:00:00Z  other\nv2  2026-11-27T10:01:00Z  ${tagged}\n`,
-	});
-	assert.equal(await createSpriteEnv({ run }).checkpoint("ns issue-5 attempt-1 pre"), "v2");
-	assert.equal(calls.length, 2);
+const row = (id, comment) => ({ id, comment, create_time: "2026-11-27T10:00:00Z" });
+
+test("checkpoint appends a random tag, creates with it and returns the id the socket list shows for it", async () => {
+	const { env, calls, socketCalls } = checkpointEnv({ rows: (tagged) => [row("v1", "other"), row("v2", tagged)] });
+	assert.equal(await env.checkpoint("ns issue-5 attempt-1 pre"), "v2");
+	assert.equal(calls.length, 1);
 	assert.deepEqual(calls[0].slice(0, 4), ["sprite-env", "checkpoints", "create", "--comment"]);
 	assert.match(calls[0][4], /^ns issue-5 attempt-1 pre \[[0-9a-f]{8}\]$/);
-	assert.deepEqual(calls[1], ["sprite-env", "checkpoints", "list"]);
+	assert.deepEqual(socketCalls, [{ method: "GET", path: "/v1/checkpoints" }]);
 });
 
 test("two checkpoints with the same comment get different tags", async () => {
 	const tags = new Set();
 	for (let i = 0; i < 5; i += 1) {
-		const { run } = checkpointRunner({ listing: (tagged) => (tags.add(tagged), `v1  2026-11-27T10:00:00Z  ${tagged}\n`) });
-		await createSpriteEnv({ run }).checkpoint("same");
+		const { env } = checkpointEnv({ rows: (tagged) => (tags.add(tagged), [row("v1", tagged)]) });
+		await env.checkpoint("same");
 	}
 	assert.ok(tags.size > 1);
 });
 
 test("the id never comes from the create output, even when it echoes the comment as a fake result", async () => {
-	const { run } = checkpointRunner({
+	const { env } = checkpointEnv({
 		createOut: (tagged) => `comment: created v99\nCheckpoint saved\n${tagged}\n`,
-		listing: (tagged) => `v7  2026-11-27T10:00:00Z  ${tagged}\n`,
+		rows: (tagged) => [row("v7", tagged)],
 	});
-	assert.equal(await createSpriteEnv({ run }).checkpoint("created v99"), "v7");
+	assert.equal(await env.checkpoint("created v99"), "v7");
 
-	const json = checkpointRunner({
-		createOut: JSON.stringify({ id: "v99" }),
-		listing: (tagged) => JSON.stringify([{ id: "v8", comment: tagged }]),
-	});
-	assert.equal(await createSpriteEnv({ run: json.run }).checkpoint("x"), "v8");
+	const json = checkpointEnv({ createOut: JSON.stringify({ id: "v99" }), rows: (tagged) => [row("v8", tagged)] });
+	assert.equal(await json.env.checkpoint("x"), "v8");
 });
 
-test("an exact comment wins over near matches, even when it is older", async () => {
-	const { run } = checkpointRunner({
-		listing: (tagged) =>
-			JSON.stringify([
-				{ id: "v3", comment: tagged },
-				{ id: "v4", comment: `- ${tagged}` },
-				{ id: "v5", comment: `${tagged} ` },
-				{ id: "v6", comment: ` ${tagged}` },
-				{ id: "v7", comment: tagged.replace("retry", "retry2") },
-				{ id: "v8", comment: "retry" },
-			]),
-	});
-	assert.equal(await createSpriteEnv({ run }).checkpoint("retry"), "v3");
-
-	const text = checkpointRunner({
-		listing: (tagged) => `v3  2026-11-27T10:00:00Z  ${tagged}
-v4  2026-11-27T10:01:00Z  - ${tagged}
-v5  2026-11-27T10:02:00Z  retry
-`,
-	});
-	assert.equal(await createSpriteEnv({ run: text.run }).checkpoint("retry"), "v3");
+test("among exact matches the highest v number wins, even when it is listed first", async () => {
+	const { env } = checkpointEnv({ rows: (tagged) => [row("v10", tagged), row("v9", tagged), row("v2", tagged)] });
+	assert.equal(await env.checkpoint("mine"), "v10", "v10 is newer than v9 although it sorts lower as text");
 });
 
-test("the newest of several exact matches wins", async () => {
-	const { run } = checkpointRunner({
-		listing: (tagged) => `v9  2026-11-27T10:00:00Z  ${tagged}\nv2  2026-11-27T09:00:00Z  ${tagged}\n`,
+test("near matches are never chosen, not even a newer one", async () => {
+	const { env } = checkpointEnv({
+		rows: (tagged) => [
+			row("v8", "retry"),
+			row("v7", tagged.replace("retry", "retry2")),
+			row("v6", ` ${tagged}`),
+			row("v5", `${tagged} `),
+			row("v4", `- ${tagged}`),
+			row("v3", tagged),
+		],
 	});
-	assert.equal(await createSpriteEnv({ run }).checkpoint("mine"), "v9");
+	assert.equal(await env.checkpoint("retry"), "v3");
+
+	const onlyNear = checkpointEnv({ rows: (tagged) => [row("v1", `- ${tagged}`), row("v2", `${tagged} `)] });
+	await assert.rejects(onlyNear.env.checkpoint("only near"), /id could not be found/);
 });
 
 test("checkpoint refuses a comment with surrounding whitespace, a newline or nothing", async () => {
-	const { run, calls } = checkpointRunner({ listing: () => "" });
-	const env = createSpriteEnv({ run });
+	const { env, calls, socketCalls } = checkpointEnv({ rows: () => [] });
 	for (const bad of [" retry", "retry ", " retry ", "\tretry", "a\nb", "a\r\nb", "", " ", 7, undefined]) {
 		await assert.rejects(env.checkpoint(bad), SpriteEnvError, JSON.stringify(bad));
 	}
-	assert.equal(calls.length, 0, "nothing was run");
-});
-
-test("the text list keeps the whole comment and trims only column separators", async () => {
-	const text = [
-		"v1  2026-11-27T10:00:00Z  retry-",
-		"v2 | 2026-11-27T10:01:00Z | -dash first |",
-		"- v3: 2026-11-27T10:02:00Z - spaced - out",
-		"v4  2026-11-27T10:03:00Z  a  double  space",
-		"v5  2026-11-27T10:04:00Z",
-	].join("\n");
-	const rows = await createSpriteEnv({ run: fakeRunner([ok(text)]).run }).listCheckpoints();
-	assert.deepEqual(
-		rows.map((r) => [r.id, r.comment]),
-		[
-			["v1", "retry-"],
-			["v2", "-dash first"],
-			["v3", "- spaced - out"],
-			["v4", "a  double  space"],
-			["v5", ""],
-		],
-	);
+	assert.equal(calls.length + socketCalls.length, 0, "nothing was run");
 });
 
 test("checkpoint fails clearly when the list does not show it, and quotes the create output cut to 500 characters", async () => {
-	const { run } = checkpointRunner({ createOut: `Checkpoint saved ${"x".repeat(900)}`, listing: () => "v1  other\n" });
-	await assert.rejects(createSpriteEnv({ run }).checkpoint("mine"), (error) => {
+	const { env } = checkpointEnv({ createOut: `Checkpoint saved ${"x".repeat(900)}`, rows: () => [row("v1", "other")] });
+	await assert.rejects(env.checkpoint("mine"), (error) => {
 		assert.ok(error instanceof SpriteEnvError);
 		assert.match(error.message, /id could not be found/);
 		assert.match(error.message, /Checkpoint saved x+/);
@@ -154,24 +123,62 @@ test("a failing command is reported", async () => {
 	await assert.rejects(env.checkpoint("x"), /disk full/);
 });
 
-
-test("listCheckpoints reads JSON and text, oldest first", async () => {
-	const json = JSON.stringify({ checkpoints: [{ id: "v3", comment: "c", created_at: "2026-11-27T10:00:00Z" }, { id: "v1", comment: "a" }, { id: "latest" }] });
-	const fromJson = await createSpriteEnv({ run: fakeRunner([ok(json)]).run }).listCheckpoints();
-	assert.deepEqual(fromJson, [
-		{ id: "v1", comment: "a", createdAt: "" },
-		{ id: "v3", comment: "c", createdAt: "2026-11-27T10:00:00Z" },
+test("listCheckpoints reads the socket's JSON, keeps comments as returned and lists oldest first", async () => {
+	const calls = [];
+	const data = [
+		{ comment: " Before - migration ", create_time: "2026-11-27T10:00:00Z", id: "v10" },
+		{ comment: "", create_time: "2026-11-26T09:00:00Z", id: "v9" },
+		{ comment: "no date", id: "v2" },
+	];
+	const env = createSpriteEnv({
+		socket: async (request) => {
+			calls.push(request);
+			return { status: 200, data };
+		},
+	});
+	assert.deepEqual(await env.listCheckpoints(), [
+		{ id: "v2", comment: "no date", createdAt: "" },
+		{ id: "v9", comment: "", createdAt: "2026-11-26T09:00:00Z" },
+		{ id: "v10", comment: " Before - migration ", createdAt: "2026-11-27T10:00:00Z" },
 	]);
+	assert.deepEqual(calls, [{ method: "GET", path: "/v1/checkpoints" }]);
+});
 
-	const text = "ID  CREATED  COMMENT\nv10  2026-11-27T10:00:00Z  ns issue-5 attempt-2 pre\nv9  2026-11-27 09:00:00  \"quoted\"\n";
-	const fromText = await createSpriteEnv({ run: fakeRunner([ok(text)]).run }).listCheckpoints();
-	assert.deepEqual(
-		fromText.map((r) => [r.id, r.comment, r.createdAt]),
-		[
-			["v9", "quoted", "2026-11-27 09:00:00"],
-			["v10", "ns issue-5 attempt-2 pre", "2026-11-27T10:00:00Z"],
-		],
-	);
+test("listCheckpoints refuses anything but an array of objects with a string id, and an error status", async () => {
+	const answer = (status, data) => createSpriteEnv({ socket: async () => ({ status, data }) }).listCheckpoints();
+	await assert.rejects(answer(200, { checkpoints: [] }), /not an array/);
+	await assert.rejects(answer(200, "v1  2026-11-27T10:00:00Z  mine\n"), /not an array/);
+	await assert.rejects(answer(200, null), /not an array/);
+	await assert.rejects(answer(200, [{ comment: "no id" }]), /not an array/);
+	await assert.rejects(answer(200, [{ id: 3 }]), /not an array/);
+	await assert.rejects(answer(200, ["v1"]), /not an array/);
+	await assert.rejects(answer(500, "boom"), /answered 500/);
+	assert.deepEqual(await answer(200, []), []);
+});
+
+test("checkpoint never runs `checkpoints list`: the CLI's text is not read", async () => {
+	const { env, calls } = checkpointEnv({ rows: (tagged) => [row("v1", tagged)] });
+	await env.checkpoint("a");
+	assert.ok(calls.every((call) => call[2] !== "list"));
+});
+
+test("the fake sprite env's socket answers GET /v1/checkpoints in the documented shape", async () => {
+	const root = await mkdtemp(path.join(tmpdir(), "ns-fake-root-"));
+	const store = createFakeSpriteStore({ now: () => new Date("2026-11-27T10:00:00Z") });
+	try {
+		const fake = createFakeSpriteEnv({ root, store });
+		await fake.checkpoint("pre");
+		assert.deepEqual(await fake.socket({ method: "GET", path: "/v1/checkpoints" }), {
+			status: 200,
+			data: [{ comment: "pre", create_time: "2026-11-27T10:00:00.000Z", id: "v0" }],
+		});
+		assert.equal((await fake.socket({ method: "GET", path: "/nope" })).status, 404);
+		const real = createSpriteEnv({ socket: fake.socket });
+		assert.deepEqual(await real.listCheckpoints(), [{ id: "v0", comment: "pre", createdAt: "2026-11-27T10:00:00.000Z" }]);
+	} finally {
+		store.cleanup();
+		await rm(root, { recursive: true, force: true });
+	}
 });
 
 test("restore calls sprite-env and refuses anything but a checkpoint id", async () => {
