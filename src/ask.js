@@ -202,8 +202,11 @@ export function createAskAndMerge({ gateway, config, log, journal, github, pulls
 			const from = String(event.repository?.full_name ?? config.repo).toLowerCase();
 			if (from !== config.repo.toLowerCase()) return { result: "ignored", reason: "other repository" };
 			// The agent posts as the owner's own account, so the login alone proves nothing: its own
-			// comments are told apart by their marker.
-			if (String(event.comment?.user?.login ?? "").toLowerCase() !== owner) return { result: "ignored", reason: "not the owner" };
+			// comments are told apart by their marker. The comment's author and the signed event's sender
+			// must both be the owner.
+			const author = String(event.comment?.user?.login ?? "").toLowerCase();
+			const sender = String(event.sender?.login ?? "").toLowerCase();
+			if (author !== owner || sender !== owner) return { result: "ignored", reason: "not the owner" };
 			const command = parseCommentCommand(event.comment?.body);
 			if (!command) return { result: "ignored", reason: "not a command" };
 			const found = await store.find(event.issue.number);

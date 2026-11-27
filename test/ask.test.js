@@ -107,6 +107,7 @@ test("recovery records the head that was asked about, and a later /merge asks ag
 		action: "created",
 		issue: { number: 7, pull_request: {} },
 		comment: { body: "/merge", user: { login: "owner" } },
+		sender: { login: "owner" },
 		repository: { full_name: "acme/widgets" },
 	});
 	assert.equal(answer.result, "head-moved");

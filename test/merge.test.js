@@ -10,10 +10,11 @@ async function asked() {
 	return w;
 }
 
-const commentEvent = (body, { login = "owner", number = 7, pull = true } = {}) => ({
+const commentEvent = (body, { login = "owner", sender = login, number = 7, pull = true } = {}) => ({
 	action: "created",
 	issue: { number, ...(pull ? { pull_request: {} } : {}) },
 	comment: { body, user: { login } },
+	sender: { login: sender },
 	repository: { full_name: "acme/widgets" },
 });
 
@@ -38,6 +39,8 @@ test("/merge from another login, with a marker, on another pull request or off a
 	const marked = `/merge\n\n<!-- night-shift:v1 {"step":"asked","pr":7} -->`;
 	for (const event of [
 		commentEvent("/merge", { login: "someone-else" }),
+		commentEvent("/merge", { sender: "someone-else" }),
+		{ ...commentEvent("/merge"), sender: undefined },
 		commentEvent(marked),
 		commentEvent("Merged? /merge\n"),
 		commentEvent("/merge", { number: 8 }),
