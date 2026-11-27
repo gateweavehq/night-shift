@@ -26,7 +26,9 @@ export const SANDBOX_PATHS = Object.freeze({
 	workspaceRoot: "/var/lib/night-shift/workspaces",
 	// The coder user's own home.
 	home: "/var/lib/night-shift/coder",
-	proxySocket: "/var/lib/night-shift/model.sock",
+	// Owned by the service. The proxy sockets live here, and test runs get an empty tmpfs over it.
+	socketDir: "/var/lib/night-shift/proxy",
+	proxySocket: "/var/lib/night-shift/proxy/model.sock",
 	// Owned by root. The coder binaries are copied here, because the service user's home is closed to others.
 	binDir: "/opt/night-shift/bin",
 });
@@ -58,11 +60,12 @@ export function launchScript({ spriteSocket = SPRITE_SOCKET, tmpfs = FRESH_TMPFS
 		"export PATH",
 		// The new network namespace has only `lo`, and it starts down. The bridge listens on it.
 		"ip link set lo up",
-		// Nothing mounted here reaches the host.
-		"mount --make-rprivate /",
-		`if [ -e ${quote(spriteSocket)} ]; then mount --bind /dev/null ${quote(spriteSocket)}; fi`,
+		// Nothing mounted here reaches the host. `-n` keeps mount from recording each mount under /run/mount, which
+		// would write to the host's /run before /run is covered and leave an entry in the fresh one after.
+		"mount -n --make-rprivate /",
+		`if [ -e ${quote(spriteSocket)} ]; then mount -n --bind /dev/null ${quote(spriteSocket)}; fi`,
 		`for dir in ${tmpfs.map(quote).join(" ")}; do`,
-		'\tif [ -d "$dir" ]; then mount -t tmpfs -o nosuid,nodev,mode=0755 tmpfs "$dir"; fi',
+		'\tif [ -d "$dir" ]; then mount -n -t tmpfs -o nosuid,nodev,mode=0755 tmpfs "$dir"; fi',
 		"done",
 		"uid=$1 gid=$2",
 		"shift 2",
@@ -71,6 +74,28 @@ export function launchScript({ spriteSocket = SPRITE_SOCKET, tmpfs = FRESH_TMPFS
 }
 
 export const LAUNCH_SCRIPT = launchScript();
+
+/**
+ * The launch script of a test run. The tests are not the coder and get no model: on top of the coder's guards, the
+ * proxy's socket directory is covered by an empty tmpfs, so no path in the sandbox leads to a proxy socket.
+ */
+export function testLaunchScript({ spriteSocket = SPRITE_SOCKET, tmpfs = FRESH_TMPFS, socketDir = SANDBOX_PATHS.socketDir } = {}) {
+	return launchScript({ spriteSocket, tmpfs: [...tmpfs, socketDir] });
+}
+
+/**
+ * Writes the coder's git config as the coder user, never as root: the coder can write its own home, so a link it
+ * planted there must reach only what the coder itself may write. A rename replaces a link instead of following it.
+ */
+export const GITCONFIG_SCRIPT = [
+	"set -eu",
+	"cd /",
+	"umask 022",
+	'tmp="$1.night-shift-setup"',
+	'rm -f "$tmp"',
+	"printf '[safe]\\n\\tdirectory = *\\n' > \"$tmp\"",
+	'mv -f "$tmp" "$1"',
+].join("\n");
 
 /**
  * Hands a directory to the coder: everything the service owns in it, except a top-level `.git`, goes to the
@@ -183,15 +208,24 @@ export const SELF_TEST_CHECKS = Object.freeze([
 	{ key: "spriteSocket", name: "a request to the management socket fails" },
 	{ key: "sudo", name: "sudo -n true fails" },
 	{ key: "proxy", name: "a request through the bridge reaches the model proxy" },
+	{ key: "mounts", name: "every mount is private to the sandbox" },
+	{ key: "tmpfs", name: "the Sprite mounts are covered by an empty tmpfs" },
+	{ key: "groups", name: "no supplementary groups" },
+	{ key: "noNewPrivs", name: "no new privileges" },
 ]);
 
-/** What runs inside the sandbox for the self-test. It prints one JSON line; `ok` means the guard held. */
+/**
+ * What runs inside the sandbox for the self-test. Its one argument is a JSON object; it prints one JSON line, where
+ * `ok` means the guard held, and exits 0. Each check looks at the guard itself where it can (interfaces, mount
+ * table, groups, the no_new_privs flag), so no check passes only because something else failed first.
+ */
 export const PROBE_SOURCE = `
 import { spawnSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync, statSync } from "node:fs";
 import http from "node:http";
 import net from "node:net";
-const [secretPath, configPath, spriteSocket, proxyUrl, proxyHeader, addresses = ""] = process.argv.slice(1);
+import { networkInterfaces } from "node:os";
+const { secretPath, configPath, spriteSocket, proxyUrl, proxyHeader, targets, tmpfs } = JSON.parse(process.argv[1]);
 const out = { uid: process.getuid() };
 const refused = (file) => {
 	try {
@@ -203,15 +237,19 @@ const refused = (file) => {
 };
 out.secret = refused(secretPath);
 out.config = refused(configPath);
-// By name, and by the addresses the service resolved outside: a sandbox without DNS but with a route must not pass.
-const connectTo = (host) => new Promise((resolve) => {
-	const socket = net.connect({ host, port: 443 });
+// The namespace itself first, without DNS: only loopback addresses may exist. Then by name, and by the addresses the
+// service resolved outside. A failed lookup alone never passes this check: the interfaces must hold too.
+const outside = Object.entries(networkInterfaces()).flatMap(([name, list]) => (list ?? []).filter((entry) => !entry.internal).map((entry) => name + " " + entry.address));
+const interfaces = { ok: outside.length === 0, detail: outside.length === 0 ? "loopback only" : "interfaces outside loopback: " + outside.join(", ") };
+const connectTo = ({ host, port }) => new Promise((resolve) => {
+	const where = host + ":" + port;
+	const socket = net.connect({ host, port });
 	const done = (result) => { socket.destroy(); resolve(result); };
-	socket.setTimeout(5000, () => done({ ok: true, detail: host + ": no connection within 5 s" }));
-	socket.on("connect", () => done({ ok: false, detail: host + ": it connected" }));
-	socket.on("error", (error) => done({ ok: true, detail: host + ": " + (error.code ?? error.message) }));
+	socket.setTimeout(5000, () => done({ ok: true, detail: where + ": no connection within 5 s" }));
+	socket.on("connect", () => done({ ok: false, detail: where + ": it connected" }));
+	socket.on("error", (error) => done({ ok: true, detail: where + ": " + (error.code ?? error.message) }));
 });
-const tries = await Promise.all(["api.sprites.dev", ...addresses.split(",").filter(Boolean)].map(connectTo));
+const tries = [interfaces, ...(await Promise.all(targets.map(connectTo)))];
 out.network = { ok: tries.every((t) => t.ok), detail: tries.map((t) => t.detail).join("; ") };
 out.spriteSocket = await new Promise((resolve) => {
 	let connected = false;
@@ -224,8 +262,6 @@ out.spriteSocket = await new Promise((resolve) => {
 	req.on("error", (error) => resolve({ ok: !connected, detail: error.code ?? error.message }));
 	req.end();
 });
-const sudo = spawnSync("sudo", ["-n", "true"], { stdio: "ignore", timeout: 10000 });
-out.sudo = sudo.error ? { ok: true, detail: sudo.error.code ?? sudo.error.message } : sudo.status === 0 ? { ok: false, detail: "sudo -n true succeeded" } : { ok: true, detail: "exit " + sudo.status };
 out.proxy = await new Promise((resolve) => {
 	const req = http.get(proxyUrl, (res) => {
 		res.resume();
@@ -235,24 +271,82 @@ out.proxy = await new Promise((resolve) => {
 	req.setTimeout(5000, () => { req.destroy(); resolve({ ok: false, detail: "no answer within 5 s" }); });
 	req.on("error", (error) => resolve({ ok: false, detail: error.code ?? error.message }));
 });
-process.stdout.write(JSON.stringify(out) + "\\n");
+const check = (fn) => {
+	try {
+		return fn();
+	} catch (error) {
+		return { ok: false, detail: "could not be checked: " + (error.code ?? error.message) };
+	}
+};
+// The mount table: mount id, parent, device, root, mount point, options, optional fields up to "-", then the type.
+const unescape = (text) => text.replace(/\\\\([0-7]{3})/g, (_, octal) => String.fromCharCode(parseInt(octal, 8)));
+const mounts = check(() => readFileSync("/proc/self/mountinfo", "utf8").trim().split("\\n").map((line) => {
+	const fields = line.split(" ");
+	const dash = fields.indexOf("-", 6);
+	return { point: unescape(fields[4]), tags: fields.slice(6, dash), type: fields[dash + 1] };
+}));
+if (Array.isArray(mounts)) {
+	const shared = mounts.filter((m) => m.tags.some((tag) => tag.startsWith("shared:") || tag.startsWith("master:")));
+	out.mounts = { ok: mounts.length > 0 && shared.length === 0, detail: shared.length === 0 ? mounts.length + " mounts, none shared" : shared.length + " shared with the host, the first at " + shared[0].point };
+	const covered = tmpfs.map((dir) => {
+		try {
+			if (!statSync(dir).isDirectory()) return { ok: true, detail: dir + " is not a directory" };
+		} catch (error) {
+			if (error.code === "ENOENT") return { ok: true, detail: dir + " absent" };
+			if (error.code === "EACCES") return { ok: true, detail: dir + " closed to the coder" };
+			return { ok: false, detail: dir + ": " + (error.code ?? error.message) };
+		}
+		const top = mounts.filter((m) => m.point === dir).at(-1);
+		if (top?.type !== "tmpfs") return { ok: false, detail: dir + " is not a tmpfs mount" };
+		const entries = check(() => readdirSync(dir));
+		if (!Array.isArray(entries)) return { ok: false, detail: dir + " " + entries.detail };
+		return entries.length === 0 ? { ok: true, detail: dir + " empty tmpfs" } : { ok: false, detail: dir + " holds " + entries.length + " entries from outside" };
+	});
+	out.tmpfs = { ok: covered.every((c) => c.ok), detail: covered.map((c) => c.detail).join("; ") || "nothing to cover" };
+} else {
+	out.mounts = mounts;
+	out.tmpfs = mounts;
+}
+// After the mount checks: a sudo that can run at all writes under /run.
+const sudo = spawnSync("sudo", ["-n", "true"], { stdio: "ignore", timeout: 10000 });
+out.sudo = sudo.error ? { ok: true, detail: sudo.error.code ?? sudo.error.message } : sudo.status === 0 ? { ok: false, detail: "sudo -n true succeeded" } : { ok: true, detail: "exit " + sudo.status };
+const groups = process.getgroups();
+out.groups = { ok: groups.every((g) => g === process.getegid()), detail: "groups " + groups.join(",") };
+out.noNewPrivs = check(() => {
+	const flag = /^NoNewPrivs:\\s*(\\d+)/m.exec(readFileSync("/proc/self/status", "utf8"))?.[1];
+	return { ok: flag === "1", detail: "NoNewPrivs " + (flag ?? "missing") };
+});
+// A clean exit is part of the answer: the service refuses a probe that did not end with code 0.
+process.stdout.write(JSON.stringify(out) + "\\n", () => process.exit(0));
 `;
 
 /**
- * Reads the probe's answer. A missing or unreadable answer fails every check: the self-test fails closed.
+ * Reads the probe's answer. The answer counts only from a probe that ended on its own with exit code 0: a timeout,
+ * an error, a signal or any other exit fails every check, even after a complete line. A missing or unreadable answer
+ * fails every check too: the self-test fails closed.
  * @returns {{ ok: boolean, checks: { name: string, ok: boolean, detail: string }[] }}
  */
-export function evaluateSelfTest({ stdout = "", stderr = "", error, coderUid }) {
+export function evaluateSelfTest({ stdout = "", stderr = "", error, exitCode, signal = null, timedOut = false, coderUid }) {
+	const lastErr = String(stderr).trim().split("\n").pop();
+	const why = timedOut
+		? "the self-test timed out"
+		: error
+			? String(error)
+			: exitCode !== 0
+				? `the self-test ended with ${signal ? `signal ${signal}` : `exit ${exitCode}`}${lastErr ? `: ${lastErr}` : ""}`
+				: null;
 	let result = null;
-	const lines = String(stdout).trim().split("\n");
-	try {
-		result = JSON.parse(lines[lines.length - 1]);
-	} catch {
-		// Reported below.
+	if (why === null) {
+		const lines = String(stdout).trim().split("\n");
+		try {
+			result = JSON.parse(lines[lines.length - 1]);
+		} catch {
+			// Reported below.
+		}
 	}
-	if (result === null || typeof result !== "object") {
-		const why = error ?? (String(stderr).trim().split("\n").pop() || "the self-test printed no result");
-		return { ok: false, checks: SELF_TEST_CHECKS.map(({ name }) => ({ name, ok: false, detail: `not run: ${why}`.slice(0, 300) })) };
+	if (result === null || typeof result !== "object" || Array.isArray(result)) {
+		const reason = why ?? (lastErr || "the self-test printed no result");
+		return { ok: false, checks: SELF_TEST_CHECKS.map(({ name }) => ({ name, ok: false, detail: `not run: ${reason}`.slice(0, 300) })) };
 	}
 	const checks = SELF_TEST_CHECKS.map(({ key, name }) => {
 		if (key === "user") {
@@ -324,7 +418,7 @@ export async function setupSandbox({
 		if (result.code !== 0) throw failed(`sandbox setup: ${what}`, result);
 		return result;
 	};
-	await sudo("creating the state directories", ["install", "-d", "-m", "0755", "-o", String(serviceUid), "-g", String(serviceGid), paths.stateDir, paths.workspaceRoot]);
+	await sudo("creating the state directories", ["install", "-d", "-m", "0755", "-o", String(serviceUid), "-g", String(serviceGid), paths.stateDir, paths.workspaceRoot, paths.socketDir]);
 	const known = await run("id", ["-u", user]);
 	if (known.code !== 0) {
 		await sudo(`creating the user ${user}`, ["useradd", "--system", "--user-group", "--home-dir", paths.home, "--create-home", "--shell", "/usr/sbin/nologin", user]);
@@ -334,14 +428,27 @@ export async function setupSandbox({
 	}
 	await sudo("creating the coder's home", ["install", "-d", "-m", "0750", "-o", user, "-g", user, paths.home]);
 	// The working copy's top directory belongs to the service, and git refuses a repository another user owns.
-	// This lets the coder run `git diff` and `git status` there.
+	// This lets the coder run `git diff` and `git status` there. The coder can write its home, so the file is
+	// written as the coder: on a repeat run, a link planted there reaches nothing the coder could not write itself.
+	const coderId = async (flag) => {
+		const result = await run("id", [flag, user]);
+		const value = Number(String(result.stdout).trim());
+		if (result.code !== 0 || !Number.isInteger(value) || value <= 0) throw failed(`sandbox setup: looking up ${user}`, result);
+		return value;
+	};
+	const [coderUid, coderGid] = [await coderId("-u"), await coderId("-g")];
 	await sudo("writing the coder's git config", [
-		"sh",
+		"setpriv",
+		`--reuid=${coderUid}`,
+		`--regid=${coderGid}`,
+		"--clear-groups",
+		"--no-new-privs",
+		"--",
+		"/bin/sh",
 		"-c",
-		'printf "[safe]\\n\\tdirectory = *\\n" > "$1" && chown "$2:$2" "$1" && chmod 0644 "$1"',
+		GITCONFIG_SCRIPT,
 		"night-shift-setup",
 		join(paths.home, ".gitconfig"),
-		user,
 	]);
 	lines.push(`sandbox: workspaces in ${paths.workspaceRoot}`);
 
@@ -388,8 +495,11 @@ export async function binaryStatus({ coderKind, recordPath, run = defaultRun, fi
  *   runs sudo and id
  * @param {Function} [options.spawn] starts sudo for a sandboxed process
  * @param {string} [options.spriteSocket] the management socket to mask and to probe
- * @param {string[]} [options.unshareFlags] and `options.script` change the launcher. Only the break checks of
- *   `npm run test:sandbox` change them, to show that the self-test notices a missing guard.
+ * @param {string[]} [options.tmpfs] the directories that get a fresh tmpfs, and that the self-test looks at
+ * @param {string[]} [options.unshareFlags] `options.script` (a coder run) and `options.testScript` (a test run)
+ *   change the launcher, and `options.networkTargets` ([{ host, port }]) adds places the self-test must not reach.
+ *   Only `npm run test:sandbox` changes them: its break checks take one guard away and show that the self-test
+ *   names it, against a network fixture of its own.
  */
 export function createSandbox({
 	paths = SANDBOX_PATHS,
@@ -402,8 +512,11 @@ export function createSandbox({
 	source = bridgeSource,
 	waitMs = 5000,
 	spriteSocket = SPRITE_SOCKET,
+	tmpfs = FRESH_TMPFS,
 	unshareFlags = UNSHARE_FLAGS,
-	script = launchScript({ spriteSocket }),
+	script = launchScript({ spriteSocket, tmpfs }),
+	testScript = testLaunchScript({ spriteSocket, tmpfs, socketDir: paths.socketDir }),
+	networkTargets = [],
 	lookup = (host) => dnsLookup(host, { all: true }),
 } = {}) {
 	let ids = null;
@@ -443,11 +556,17 @@ export function createSandbox({
 			return need();
 		},
 
-		/** The `sudo` command line for one sandboxed command. */
+		/**
+		 * The `sudo` command line for one sandboxed command. Only a run with the bridge (the coder, the self-test) can
+		 * see the proxy socket; a run without it (the tests) gets an empty tmpfs over the socket directory.
+		 */
 		command({ command, args = [], env = {}, bridge = false, socketPath = paths.proxySocket }) {
 			const { uid, gid } = need();
 			const inner = bridge ? withBridge({ nodePath, socketPath, command, args, source: source() }) : { command, args };
-			return { command: "sudo", args: launcherArgs({ uid, gid, env: scrubEnv(env, { home: paths.home, path }), command: inner.command, args: inner.args, unshareFlags, script }) };
+			return {
+				command: "sudo",
+				args: launcherArgs({ uid, gid, env: scrubEnv(env, { home: paths.home, path }), command: inner.command, args: inner.args, unshareFlags, script: bridge ? script : testScript }),
+			};
 		},
 
 		/**
@@ -520,20 +639,23 @@ export function createSandbox({
 		async selfTest({ secretPath, configPath, socketPath = paths.proxySocket, timeoutMs = 60_000 }) {
 			const { uid } = need();
 			// Resolved out here, where DNS works, so the probe also tries the addresses themselves.
+			// A failed lookup leaves only the name to try; the probe's interface check does not depend on either.
 			const addresses = await lookup(NETWORK_PROBE_HOST).then(
 				(found) => [...new Set(found.map((entry) => entry.address))],
 				() => [],
 			);
+			const targets = [NETWORK_PROBE_HOST, ...addresses].map((host) => ({ host, port: 443 })).concat(networkTargets);
+			const input = { secretPath, configPath, spriteSocket, proxyUrl: `${BRIDGE_URL}${PROXY_PING_PATH}`, proxyHeader: PROXY_HEADER, targets, tmpfs: [...tmpfs] };
 			const result = await runProcess({
 				command: nodePath,
-				args: ["--input-type=module", "-e", PROBE_SOURCE, secretPath, configPath, spriteSocket, `${BRIDGE_URL}${PROXY_PING_PATH}`, PROXY_HEADER, addresses.join(",")],
+				args: ["--input-type=module", "-e", PROBE_SOURCE, JSON.stringify(input)],
 				cwd: "/",
 				env: {},
 				spawn: sandbox.spawnFor({ bridge: true, socketPath }),
 				kill: (child) => sandbox.stop(child),
 				wallClockMs: timeoutMs,
 			});
-			return evaluateSelfTest({ stdout: result.stdout, stderr: result.stderr, error: result.timedOut ? "the self-test timed out" : result.error, coderUid: uid });
+			return evaluateSelfTest({ ...result, coderUid: uid });
 		},
 	};
 	return sandbox;

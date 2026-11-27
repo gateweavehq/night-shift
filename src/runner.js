@@ -13,7 +13,7 @@
 // written to the disk before the failure is posted. The restore brings back a disk from before the
 // marker, which is how the marker disappears. A run that finds one restores first and works after.
 
-import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readFile, rename, rm, symlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { commitAndOpenPullRequest as defaultCommit } from "./commit.js";
 import { createGithub, withRetry } from "./github.js";
@@ -651,20 +651,57 @@ export function createRunner({
 			return openPullRequest({ current: { ...current, fixed: true, final }, review: current.review });
 		}
 
+		// A working copy built again from the saved change: the commit it was made on, then the saved bytes, modes and
+		// deletions. Used when the copy cannot be opened where it is looked for, such as after an upgrade that moved
+		// working copies out of the data directory.
+		async function rebuildWorkspace(snapshot) {
+			const dir = workDirOf(number);
+			if (sandbox) await sandbox.leave(dir);
+			await rm(dir, { recursive: true, force: true });
+			await heartbeat.beat();
+			const rebuilt = await createWorkspace({ gateway, repo: config.repo, dir, branch: base, commit: snapshot.baseSha, redact });
+			if (rebuilt.commitSha !== snapshot.baseSha) throw new Error(`the copy was built on ${rebuilt.commitSha}, not on ${snapshot.baseSha}`);
+			for (const file of snapshot.files) {
+				const parts = String(file.path).split("/");
+				if (parts.some((part) => part === "" || part === "." || part === ".." || part === ".git")) throw new Error(`the saved path ${file.path} is not safe to write`);
+				const target = path.join(rebuilt.dir, ...parts);
+				await rm(target, { force: true });
+				if (file.status === "deleted") continue;
+				await mkdir(path.dirname(target), { recursive: true });
+				if (file.mode === "120000" && process.platform !== "win32") await symlink(file.content.toString("utf8"), target);
+				else await writeFile(target, file.content);
+				if (file.mode === "100755") await chmod(target, 0o755);
+			}
+			return rebuilt;
+		}
+
 		// The review is saved but the fix round never began. The working copy is opened again from the disk, and
-		// the fix round runs only if it still holds exactly the saved change. Otherwise the green work goes ahead
-		// with its findings marked open.
+		// the fix round runs only if it still holds exactly the saved change. A copy that cannot be opened is built
+		// again from the saved change and checked the same way. Otherwise the green work goes ahead with its findings
+		// marked open.
 		async function resumeFix({ current }) {
 			const snapshot = await loadSnapshot(snapshotDir(number, 1));
 			let workspace = null;
 			let why = "its working copy could not be opened again";
 			if (snapshot?.workspaceBase) {
+				let opened = null;
 				try {
-					const opened = await openWorkspace({ dir: workDirOf(number), baseSha: snapshot.workspaceBase, commitSha: snapshot.baseSha, redact });
+					opened = await openWorkspace({ dir: workDirOf(number), baseSha: snapshot.workspaceBase, commitSha: snapshot.baseSha, redact });
 					if (changedPaths(snapshot.files, await opened.changedFiles()).length === 0) workspace = opened;
 					else why = "its working copy no longer matched the saved change";
 				} catch (error) {
-					log.warn("could not open the working copy again", { issue: number, error });
+					opened = null;
+					log.warn("could not open the working copy again; building it again from the saved change", { issue: number, error });
+				}
+				if (opened === null) {
+					try {
+						const rebuilt = await rebuildWorkspace(snapshot);
+						if (changedPaths(snapshot.files, await rebuilt.changedFiles()).length === 0) workspace = rebuilt;
+						else why = "its working copy, built again, did not match the saved change";
+					} catch (error) {
+						why = "its working copy could not be opened or built again";
+						log.warn("could not build the working copy again", { issue: number, error });
+					}
 				}
 			}
 			if (!workspace) {
@@ -680,7 +717,7 @@ export function createRunner({
 				workspace,
 				current,
 				command: snapshot.command,
-				base: { baseSha: snapshot.baseSha, workspaceBase: snapshot.workspaceBase, command: snapshot.command, durationMs: snapshot.durationMs },
+				base: { baseSha: snapshot.baseSha, workspaceBase: workspace.baseSha, command: snapshot.command, durationMs: snapshot.durationMs },
 				firstSummary: snapshot.summary ?? "",
 			});
 		}

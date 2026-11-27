@@ -134,7 +134,7 @@ async function doctorSandbox({ env, stdout, stderr, deps = {} }) {
 	const paths = configPaths({ env });
 	const stateDir = dirname(resolve(paths.configPath));
 	const sandbox = deps.sandbox ?? createSandbox();
-	const socketPath = join(sandbox.paths.stateDir, `doctor-${process.pid}.sock`);
+	const socketPath = join(sandbox.paths.socketDir, `doctor-${process.pid}.sock`);
 	const log = createLog({ secrets: [loaded.webhookSecret], write: () => {} });
 	let ok = true;
 	try {
@@ -193,58 +193,68 @@ async function serve({ env, stdout, hooks, deps = {} }) {
 	const { sandbox, proxy } = setting.enabled
 		? await startSandbox({ sandbox: deps.sandbox ?? createSandbox(), modelBase, log, ...configPaths({ env }), createProxy: deps.createProxy })
 		: { sandbox: null, proxy: null };
-	const coder =
-		deps.coder ??
-		createCoder(config, {
-			models,
+	// From here on the proxy is listening: any failure before serve is up (a webhook port that is taken, a bad
+	// coder setting) closes it again, so the process can end and a later start finds no live socket of ours.
+	let app;
+	let recovery;
+	let port;
+	try {
+		const coder =
+			deps.coder ??
+			createCoder(config, {
+				models,
+				redact,
+				// In the sandbox the coder reaches the model only through the bridge, and the bridge only reaches the proxy.
+				baseUrl: sandbox ? sandbox.bridgeUrl : modelBase,
+				sandbox,
+				wallClockMs: (config.limits?.coderMinutes ?? 15) * minute,
+				...deps.coderOptions,
+			});
+		// The owner's yes or no is read from the pull request. Mail is not part of the first version.
+		const ask = hooks ? null : createAskAndMerge({ gateway, config, log, journal, retry: deps.retry, redact });
+		// The runner checks that the reader's model family differs from the coder's, and refuses to start if not.
+		runner = createRunner({
+			config,
+			gateway,
+			spriteEnv: deps.spriteEnv ?? createSpriteEnv({ redact }),
+			coder,
+			reader: deps.reader ?? createReader({ models, model: config.reader?.model, redact }),
+			journal,
+			dataDir: join(stateDir, "runs"),
+			log,
 			redact,
-			// In the sandbox the coder reaches the model only through the bridge, and the bridge only reaches the proxy.
-			baseUrl: sandbox ? sandbox.bridgeUrl : modelBase,
+			retry: deps.retry,
+			hooks: hooks ?? { afterPullRequest: ask.afterPullRequest, onIssueComment: ask.onIssueComment },
 			sandbox,
-			wallClockMs: (config.limits?.coderMinutes ?? 15) * minute,
-			...deps.coderOptions,
+			workspaceRoot: sandbox?.paths.workspaceRoot,
+			...deps.runnerOptions,
 		});
-	// The owner's yes or no is read from the pull request. Mail is not part of the first version.
-	const ask = hooks ? null : createAskAndMerge({ gateway, config, log, journal, retry: deps.retry, redact });
-	// The runner checks that the reader's model family differs from the coder's, and refuses to start if not.
-	runner = createRunner({
-		config,
-		gateway,
-		spriteEnv: deps.spriteEnv ?? createSpriteEnv({ redact }),
-		coder,
-		reader: deps.reader ?? createReader({ models, model: config.reader?.model, redact }),
-		journal,
-		dataDir: join(stateDir, "runs"),
-		log,
-		redact,
-		retry: deps.retry,
-		hooks: hooks ?? { afterPullRequest: ask.afterPullRequest, onIssueComment: ask.onIssueComment },
-		sandbox,
-		workspaceRoot: sandbox?.paths.workspaceRoot,
-		...deps.runnerOptions,
-	});
-	// The journal is rebuilt from the ledger first, because a restore rolled it back. It starts before the
-	// server listens, so no job can start without it: `runner.run` waits for a recovery that has begun, and
-	// a job that read the journal half-built could pick another test command. Both steps can be repeated.
-	const recovery = runner.recover().catch((error) => log.error("journal rebuild failed", { error }));
-	// The queue runs one job at a time, so one issue is worked at once.
-	const app = createApp({
-		config,
-		webhookSecret,
-		gateway,
-		log,
-		deliveriesPath: configPaths({ env }).deliveriesPath,
-		retry: deps.retry,
-		// After a restore returns, the restart is coming: no job starts and no delivery is taken.
-		halted: () => runner.halted(),
-		// An answer that came while the service was away is carried out after each reconcile.
-		afterReconcile: ask ? () => ask.scan().catch((error) => log.error("scan of the asked pull requests failed", { error })) : undefined,
-		onIssue: ({ number }) => runner.run({ number }),
-		onComment: (event) => runner.onIssueComment(event),
-	});
-	const { port } = await app.listen(Number(env.PORT ?? config.port ?? 8080));
-	log.info("listening", { port, repo: config.repo, label: config.label });
-	stdout.write(`night-shift is listening on port ${port}\n`);
+		// The journal is rebuilt from the ledger first, because a restore rolled it back. It starts before the
+		// server listens, so no job can start without it: `runner.run` waits for a recovery that has begun, and
+		// a job that read the journal half-built could pick another test command. Both steps can be repeated.
+		recovery = runner.recover().catch((error) => log.error("journal rebuild failed", { error }));
+		// The queue runs one job at a time, so one issue is worked at once.
+		app = createApp({
+			config,
+			webhookSecret,
+			gateway,
+			log,
+			deliveriesPath: configPaths({ env }).deliveriesPath,
+			retry: deps.retry,
+			// After a restore returns, the restart is coming: no job starts and no delivery is taken.
+			halted: () => runner.halted(),
+			// An answer that came while the service was away is carried out after each reconcile.
+			afterReconcile: ask ? () => ask.scan().catch((error) => log.error("scan of the asked pull requests failed", { error })) : undefined,
+			onIssue: ({ number }) => runner.run({ number }),
+			onComment: (event) => runner.onIssueComment(event),
+		});
+		({ port } = await app.listen(Number(env.PORT ?? config.port ?? 8080)));
+		log.info("listening", { port, repo: config.repo, label: config.label });
+		stdout.write(`night-shift is listening on port ${port}\n`);
+	} catch (error) {
+		await proxy?.close();
+		throw error;
+	}
 
 	// After listen, so a delivery that arrives while we catch up is not lost, and after the journal is rebuilt.
 	recovery.then(() => app.reconcile()).catch((error) => log.error("reconcile failed", { error }));

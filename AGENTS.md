@@ -159,8 +159,9 @@ redacts the given secrets and anything shaped like a key (`sk-`, `ghp_`, `gho_`,
   the working copy, and its `.git` stays the service's (below).
 - The launcher is `sudo -n unshare --net --mount --fork -- /bin/sh -c <LAUNCH_SCRIPT> night-shift-sandbox <uid> <gid>
   env -i HOME=... PATH=... <passed vars> <absolute command> <args>`. As root, the script brings `lo` up, runs
-  `mount --make-rprivate /`, binds `/dev/null` over `/.sprite/api.sock`, mounts a fresh tmpfs on `/run`,
-  `/.sprite/checkpoints`, `/.sprite/logs`, `/.sprite/policy` and `/.sprite/tmp` where they exist, then runs
+  `mount -n --make-rprivate /`, binds `/dev/null` over `/.sprite/api.sock`, mounts a fresh tmpfs on `/run`,
+  `/.sprite/checkpoints`, `/.sprite/logs`, `/.sprite/policy` and `/.sprite/tmp` where they exist (every mount is `-n`,
+  so mount records nothing under `/run`, the host's or the fresh one), then runs
   `setpriv --reuid --regid --clear-groups --no-new-privs`. The user is `night-shift-coder`. `PATH` is the copied coder
   binaries (`/opt/night-shift/bin`), `/.sprite/bin`, node's directory and the system's. Commands are absolute, because
   sudo's `secure_path` lacks `/.sprite/bin`. `HOME` and `PATH` cannot be overridden by what a caller passes; the tests
@@ -171,28 +172,45 @@ redacts the given secrets and anything shaped like a key (`sk-`, `ghp_`, `gho_`,
   from replacing `.git`, where a hook, `core.fsmonitor` or a filter would run as the service. After it,
   `sandbox.leave(dir)` kills every process of the coder user and gives back what the coder owns, never following a
   link. Both run in `finally`, around the coder and around the tests. Saved changes, the rollback marker and the
-  journal stay in `~/.night-shift`, out of the coder's reach.
-- The model is reached only through src/model-proxy.js, served by `serve` on `/var/lib/night-shift/model.sock`. Inside
+  journal stay in `~/.night-shift`, out of the coder's reach. A fix round still pending after a restart reopens the
+  copy; when it cannot be opened (after an upgrade from copies in the data directory, say), the copy is built again
+  under the workspace root on the commit the saved change was made on (`createWorkspace({ commit })`), the saved bytes
+  are written into it, and the fix round runs only if the copy then holds exactly the saved change.
+- The model is reached only through src/model-proxy.js, served by `serve` on `/var/lib/night-shift/proxy/model.sock`. Inside
   the sandbox, src/bridge.js listens on `127.0.0.1:8765` and pipes to that socket; its source is passed to `node -e`,
   because the coder user cannot read this checkout. The coder's base URL is the bridge. The proxy forwards only to
   paths under the model connector's base URL (`modelBaseUrl`). It refuses dot segments, encoded dots, slashes and
   backslashes, absolute-form and authority-form targets, `CONNECT` and upgrades, drops `Authorization` and
-  `x-api-key`, and passes streaming answers through. Test runs get no bridge.
+  `x-api-key`, and passes streaming answers through. Test runs get no bridge, and their launch script
+  (`testLaunchScript`) mounts an empty tmpfs over `/var/lib/night-shift/proxy` as well, so no path in a test run leads
+  to a proxy socket. The proxy removes a socket left at its path only when nothing answers on it, and never anything
+  that is not a socket: a second `serve` fails instead of taking a running one's socket. A `serve` that fails after
+  the proxy listens (a webhook port that is taken, say) closes the proxy before it throws.
 - Fail closed: before it listens, `serve` runs a self-test through the launcher and the bridge, and refuses to start,
   with a log line naming each failed check, unless all hold: it runs as `night-shift-coder`; reading the webhook secret
   and the config fails; a TCP connect to `api.sprites.dev:443` fails; a request to the management socket fails;
   `sudo -n true` fails; a request through the bridge reaches the proxy (`/night-shift-proxy/ping`, answered by the
-  proxy itself). `doctor` prints each check and whether the copied coder binary is older than the service user's; it
-  uses a proxy socket of its own.
+  proxy itself); no mount is shared with the host (no `shared:` or `master:` tag in `/proc/self/mountinfo`); each
+  directory of the fresh-tmpfs list that exists is a tmpfs mount and empty; the only group is the coder's; and
+  `NoNewPrivs` is 1. The network check does not rest on DNS: it fails if any interface other than loopback has an
+  address, besides any connect that succeeds (to `api.sprites.dev:443` by name and by the addresses resolved outside).
+  The probe's answer counts only if it exited with code 0 on its own: a timeout, a signal or any other exit fails
+  every check. `doctor` prints each check and whether the copied coder binary is older than the service user's; it
+  uses a proxy socket of its own in the same directory.
 - `setup` does the one-time work with sudo, and every step can be repeated: the system user with a nologin shell and
-  its own home, a git config that lets it run `git diff` on a copy the service owns, the workspace root, and a copy of
-  the configured coder family's binary (`readlink -f`, then `install`) with its version recorded in
-  `~/.night-shift/sandbox.json`.
+  its own home, a git config that lets it run `git diff` on a copy the service owns (written as the coder through
+  `setpriv` and renamed into place, never written as root in the coder-writable home), the workspace root and the
+  socket directory, and a copy of the configured coder family's binary (`readlink -f`, then `install`) with its version
+  recorded in `~/.night-shift/sandbox.json`.
 - The `sandbox` setting is on by default on Linux and may not be false there. Elsewhere it cannot run, so it is off,
   for development only, and `serve` logs a warning.
 - `npm test` stays fakes only. `npm run test:sandbox` (test/integration/sandbox.linux.js) runs the real launcher on
-  Linux with passwordless sudo, in its own CI step: the real self-test, the hand-over, the test runner, and a break
-  check for each guard. Without sudo or the tools it is skipped, and says why.
+  Linux with passwordless sudo, in its own CI step: the real self-test, the hand-over, the test runner, a repeat setup
+  over a planted link, a test run that cannot reach the proxy socket, and a break check for each guard that takes only
+  that guard away (the network namespace, against a loopback fixture of its own; the privilege drop; groups;
+  no-new-privs; the tmpfs over a stand-in Sprite mount; the socket mask; the proxy; private mounts) and asserts that
+  exactly its check fails. Without sudo or the tools it is skipped, and says why; the private-mount break check is
+  skipped where the host's `/` is not shared.
 - The webhook secret is still the one secret on the Sprite. If it ever leaked, anyone holding it could forge signed
   webhook events, so a webhook body is a hint and GitHub is the truth. No decision rests on what a signed body claims when GitHub can
   confirm it through the connector, which acts as the owner:

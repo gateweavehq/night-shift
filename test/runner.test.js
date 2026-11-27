@@ -83,6 +83,7 @@ function createWorld({ issues = { 1: { title: "Fix the value", body: "Make the v
 	for (const number of Object.keys(issues)) github.addComment(Number(number), `Night Shift picked this up.\n\n${marker("claimed", { attempt: 1 })}`);
 	github.state.onComment = (step) => events.push(`comment:${step}`);
 	const workspaces = createFakeWorkspaceFactory(repos);
+	world.workspaces = workspaces;
 
 	world.boot = (overrides = {}) => {
 		const inner = createFakeSpriteEnv({ root: disk, store });
@@ -1358,5 +1359,61 @@ test("with the sandbox, the working copy is taken back even when the coder throw
 		const around = quietEvents(world).filter((e) => /^(enter|leave|coder)/.test(e));
 		assert.deepEqual(around.slice(0, 4), ["leave issue-1", "enter issue-1", "coder", "leave issue-1"]);
 		assert.equal(world.ledger(1).find((e) => e.step === "attempt-failed").lesson.includes("the coder crashed"), true);
+	});
+});
+
+test("after an upgrade to the sandbox layout, a fix round still pending runs on a copy rebuilt from the saved change", async () => {
+	await withWorld({}, async (world) => {
+		world.script.reviews.push(blocking);
+		world.script.coder.push(writes("export const value = 1.5;\n"), writes("export const value = 2;\n"));
+		const cut = failing(world, ({ method, body }) => method === "POST" && String(body?.body).includes('"step":"fix-started"'));
+		// Before the upgrade: no sandbox, and the working copy inside the data directory.
+		await assert.rejects(() => world.boot({ gateway: cut }).run({ number: 1 }), /cut off/);
+		assert.ok(existsSync(path.join(world.issueDir(1), "work", "src", "app.js")), "the old layout holds the copy");
+		assert.deepEqual(steps(world), ["claimed", "checkpoint", "green", "review"]);
+
+		// After it: the copy is looked for under the sandbox root, is not there, and is built again on the saved commit.
+		const sandbox = recordingSandbox(world);
+		const workspaceRoot = path.join(world.root, "workspaces");
+		const builds = [];
+		const createWorkspace = async (options) => {
+			world.events.push("build");
+			builds.push(options);
+			return world.workspaces(options);
+		};
+		world.events.length = 0;
+		const result = await world.boot({ sandbox, workspaceRoot, createWorkspace }).run({ number: 1 });
+		assert.equal(result.status, "pull-request");
+		const around = quietEvents(world).filter((e) => /^(reopen|build|enter|leave|coder|tests)/.test(e));
+		assert.deepEqual(around.slice(0, 7), ["reopen", "leave issue-1", "build", "enter issue-1", "coder", "leave issue-1", "enter issue-1"]);
+		assert.deepEqual(
+			builds.map((b) => ({ dir: b.dir, commit: b.commit })),
+			[{ dir: path.join(workspaceRoot, "issue-1"), commit: "base-sha" }],
+		);
+		assert.equal(world.coderCalls.length, 2);
+		assert.equal(world.coderCalls[1].workdir, path.join(workspaceRoot, "issue-1"));
+		assert.match(world.coderCalls[1].issue.body, /The value has the wrong sign\./);
+		assert.deepEqual(steps(world), ["claimed", "checkpoint", "green", "review", "fix-started", "review", "publishing", "pull-request"]);
+		assert.equal(world.github.state.blobs[0].toString("utf8"), "export const value = 2;\n");
+		assert.equal(existsSync(world.issueDir(1)), false, "the old copy goes with the issue's data");
+	});
+});
+
+test("a copy that cannot be opened or built again skips the fix round, and the findings stay open", async () => {
+	await withWorld({}, async (world) => {
+		world.script.reviews.push(blocking);
+		world.script.coder.push(writes("export const value = 1.5;\n"));
+		const cut = failing(world, ({ method, body }) => method === "POST" && String(body?.body).includes('"step":"fix-started"'));
+		await assert.rejects(() => world.boot({ gateway: cut }).run({ number: 1 }), /cut off/);
+		const createWorkspace = async () => {
+			throw new Error("GitHub answered 502");
+		};
+		const workspaceRoot = path.join(world.root, "workspaces");
+		await assert.rejects(() => world.boot({ sandbox: recordingSandbox(world), workspaceRoot, createWorkspace }).run({ number: 1 }), ProcessRestarted);
+		const last = world.ledger(1).at(-1);
+		assert.equal(last.phase, "fix");
+		assert.equal(last.interrupted, true);
+		assert.match(last.reason, /could not be opened or built again/);
+		assert.equal(world.coderCalls.length, 1);
 	});
 });

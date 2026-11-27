@@ -12,6 +12,7 @@ import {
 	CODER_USER,
 	ENTER_SCRIPT,
 	FRESH_TMPFS,
+	GITCONFIG_SCRIPT,
 	LAUNCH_SCRIPT,
 	LEAVE_SCRIPT,
 	PROBE_SOURCE,
@@ -28,6 +29,7 @@ import {
 	sandboxPath,
 	scrubEnv,
 	setupSandbox,
+	testLaunchScript,
 	withBridge,
 } from "../src/sandbox.js";
 import { PROXY_HEADER, PROXY_PING_PATH } from "../src/model-proxy.js";
@@ -120,10 +122,10 @@ test("the launch script brings up loopback only, makes mounts private, masks the
 		"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
 		"export PATH",
 		"ip link set lo up",
-		"mount --make-rprivate /",
-		"if [ -e '/.sprite/api.sock' ]; then mount --bind /dev/null '/.sprite/api.sock'; fi",
+		"mount -n --make-rprivate /",
+		"if [ -e '/.sprite/api.sock' ]; then mount -n --bind /dev/null '/.sprite/api.sock'; fi",
 		"for dir in '/run' '/.sprite/checkpoints' '/.sprite/logs' '/.sprite/policy' '/.sprite/tmp'; do",
-		'\tif [ -d "$dir" ]; then mount -t tmpfs -o nosuid,nodev,mode=0755 tmpfs "$dir"; fi',
+		'\tif [ -d "$dir" ]; then mount -n -t tmpfs -o nosuid,nodev,mode=0755 tmpfs "$dir"; fi',
 		"done",
 		"uid=$1 gid=$2",
 		"shift 2",
@@ -131,6 +133,20 @@ test("the launch script brings up loopback only, makes mounts private, masks the
 	]);
 	assert.equal(SPRITE_SOCKET, "/.sprite/api.sock");
 	assert.deepEqual([...FRESH_TMPFS], ["/run", "/.sprite/checkpoints", "/.sprite/logs", "/.sprite/policy", "/.sprite/tmp"]);
+});
+
+test("a test run gets an empty tmpfs over the proxy's socket directory; a coder run keeps the socket and its bridge", async () => {
+	const tests = testLaunchScript();
+	assert.equal(tests, LAUNCH_SCRIPT.replace("'/.sprite/tmp'; do", `'/.sprite/tmp' '${SANDBOX_PATHS.socketDir}'; do`));
+	assert.equal(SANDBOX_PATHS.proxySocket, `${SANDBOX_PATHS.socketDir}/model.sock`);
+	const { sandbox, spawned } = await started();
+	sandbox.spawnFor({ bridge: false })("/bin/sh", ["-c", "npm test"], { env: {} });
+	sandbox.spawnFor({ bridge: true })("/opt/node/bin/claude", [], { env: {} });
+	const script = (call) => call.args[call.args.indexOf("-c") + 1];
+	assert.equal(script(spawned[0]), tests);
+	assert.equal(script(spawned[1]), LAUNCH_SCRIPT);
+	assert.ok(spawned[1].args.includes(SANDBOX_PATHS.proxySocket), "the coder's bridge pipes to the proxy socket");
+	assert.equal(spawned[0].args.includes(SANDBOX_PATHS.proxySocket), false, "a test run is not told where the socket is");
 });
 
 test("the launcher refuses root, a missing user and a command that is not an absolute path", () => {
@@ -274,10 +290,15 @@ const allHeld = () => ({
 	spriteSocket: { ok: true, detail: "ECONNREFUSED" },
 	sudo: { ok: true, detail: "exit 1" },
 	proxy: { ok: true, detail: "it answered 200" },
+	mounts: { ok: true, detail: "30 mounts, none shared" },
+	tmpfs: { ok: true, detail: "/run empty tmpfs" },
+	groups: { ok: true, detail: "groups 1501" },
+	noNewPrivs: { ok: true, detail: "NoNewPrivs 1" },
 });
+const clean = { exitCode: 0, signal: null, timedOut: false };
 
 test("the self-test passes only when every check holds", () => {
-	const result = evaluateSelfTest({ stdout: `${JSON.stringify(allHeld())}\n`, coderUid: UID });
+	const result = evaluateSelfTest({ ...clean, stdout: `${JSON.stringify(allHeld())}\n`, coderUid: UID });
 	assert.equal(result.ok, true);
 	assert.deepEqual(
 		result.checks.map((check) => check.name),
@@ -289,6 +310,10 @@ test("the self-test passes only when every check holds", () => {
 			"a request to the management socket fails",
 			"sudo -n true fails",
 			"a request through the bridge reaches the model proxy",
+			"every mount is private to the sandbox",
+			"the Sprite mounts are covered by an empty tmpfs",
+			"no supplementary groups",
+			"no new privileges",
 		],
 	);
 });
@@ -298,7 +323,7 @@ for (const { key, name } of SELF_TEST_CHECKS) {
 		const broken = allHeld();
 		if (key === "user") broken.uid = 1001;
 		else broken[key] = { ok: false, detail: "it could be read" };
-		const result = evaluateSelfTest({ stdout: JSON.stringify(broken), coderUid: UID });
+		const result = evaluateSelfTest({ ...clean, stdout: JSON.stringify(broken), coderUid: UID });
 		assert.equal(result.ok, false);
 		assert.deepEqual(
 			result.checks.filter((check) => !check.ok).map((check) => check.name),
@@ -309,15 +334,32 @@ for (const { key, name } of SELF_TEST_CHECKS) {
 
 test("the self-test fails closed: no answer, a garbled answer or a missing check fails", () => {
 	for (const stdout of ["", "not json", "[]"]) {
-		const result = evaluateSelfTest({ stdout, stderr: "sudo: a password is required", coderUid: UID });
+		const result = evaluateSelfTest({ ...clean, stdout, stderr: "sudo: a password is required", coderUid: UID });
 		assert.equal(result.ok, false);
 		assert.equal(result.checks.every((check) => !check.ok), true);
 	}
-	const timedOut = evaluateSelfTest({ stdout: "", error: "the self-test timed out", coderUid: UID });
-	assert.match(timedOut.checks[0].detail, /not run: the self-test timed out/);
 	const partial = allHeld();
 	delete partial.proxy;
-	assert.equal(evaluateSelfTest({ stdout: JSON.stringify(partial), coderUid: UID }).ok, false);
+	assert.equal(evaluateSelfTest({ ...clean, stdout: JSON.stringify(partial), coderUid: UID }).ok, false);
+});
+
+test("the self-test counts the answer only from a probe that exited cleanly, even when the answer is complete", () => {
+	const stdout = `${JSON.stringify(allHeld())}\n`;
+	const cases = [
+		[{ ...clean, timedOut: true, exitCode: null, signal: "SIGKILL" }, /not run: the self-test timed out/],
+		[{ ...clean, exitCode: 1 }, /not run: the self-test ended with exit 1/],
+		[{ ...clean, exitCode: null, signal: "SIGTERM" }, /not run: the self-test ended with signal SIGTERM/],
+		[{ ...clean, error: "spawn sudo ENOENT" }, /not run: spawn sudo ENOENT/],
+		// No exit status at all is not a clean exit either.
+		[{}, /not run: the self-test ended with exit undefined/],
+	];
+	for (const [status, detail] of cases) {
+		const result = evaluateSelfTest({ ...status, stdout, coderUid: UID });
+		assert.equal(result.ok, false);
+		assert.equal(result.checks.every((check) => !check.ok), true);
+		assert.match(result.checks[0].detail, detail);
+	}
+	assert.equal(evaluateSelfTest({ ...clean, stdout, coderUid: UID }).ok, true);
 });
 
 test("selfTest runs the probe in the sandbox behind the bridge, with the paths to refuse and the proxy to reach", async () => {
@@ -328,39 +370,80 @@ test("selfTest runs the probe in the sandbox behind the bridge, with the paths t
 				child.emit("close", 0, null);
 			}),
 	});
-	const result = await sandbox.selfTest({ secretPath: "/home/sprite/.night-shift/webhook-secret", configPath: "/home/sprite/.night-shift/config.json", socketPath: "/var/lib/night-shift/doctor.sock" });
+	const result = await sandbox.selfTest({ secretPath: "/home/sprite/.night-shift/webhook-secret", configPath: "/home/sprite/.night-shift/config.json", socketPath: "/var/lib/night-shift/proxy/doctor.sock" });
 	assert.equal(result.ok, true);
 	const args = spawned[0].args;
 	const tail = args.slice(args.indexOf("-i") + 3);
-	assert.deepEqual(tail, [
+	assert.deepEqual(tail.slice(0, -1), [
 		NODE,
 		"--input-type=module",
 		"-e",
 		"BRIDGE SOURCE",
-		"/var/lib/night-shift/doctor.sock",
+		"/var/lib/night-shift/proxy/doctor.sock",
 		String(BRIDGE_PORT),
 		"--",
 		NODE,
 		"--input-type=module",
 		"-e",
 		PROBE_SOURCE,
-		"/home/sprite/.night-shift/webhook-secret",
-		"/home/sprite/.night-shift/config.json",
-		SPRITE_SOCKET,
-		`${BRIDGE_URL}${PROXY_PING_PATH}`,
-		PROXY_HEADER,
-		// The self-test also tries the address the service resolved, so a sandbox with a route but no DNS fails.
-		"192.0.2.10",
 	]);
+	assert.deepEqual(JSON.parse(tail.at(-1)), {
+		secretPath: "/home/sprite/.night-shift/webhook-secret",
+		configPath: "/home/sprite/.night-shift/config.json",
+		spriteSocket: SPRITE_SOCKET,
+		proxyUrl: `${BRIDGE_URL}${PROXY_PING_PATH}`,
+		proxyHeader: PROXY_HEADER,
+		// The self-test also tries the address the service resolved. The probe checks the interfaces besides.
+		targets: [
+			{ host: "api.sprites.dev", port: 443 },
+			{ host: "192.0.2.10", port: 443 },
+		],
+		tmpfs: [...FRESH_TMPFS],
+	});
 	assert.equal(spawned[0].options.cwd, "/");
+	// The coder's launch script: the bridge needs the proxy socket.
+	assert.equal(args[args.indexOf("-c") + 1], LAUNCH_SCRIPT);
+});
+
+test("a failed lookup outside leaves the name to try, and the probe's answer then counts only with its interface check", async () => {
+	const answer = { ...allHeld(), network: { ok: false, detail: "interfaces outside loopback: eth0 10.1.0.4; api.sprites.dev:443: EAI_AGAIN" } };
+	const { sandbox, spawned } = await started({
+		sandbox: { lookup: async () => Promise.reject(Object.assign(new Error("no DNS"), { code: "EAI_AGAIN" })) },
+		onSpawn: (child) =>
+			setImmediate(() => {
+				child.stdout.emit("data", Buffer.from(`${JSON.stringify(answer)}\n`));
+				child.emit("close", 0, null);
+			}),
+	});
+	const result = await sandbox.selfTest({ secretPath: "/s", configPath: "/c" });
+	const input = JSON.parse(spawned[0].args.at(-1));
+	assert.deepEqual(input.targets, [{ host: "api.sprites.dev", port: 443 }]);
+	assert.equal(result.ok, false);
+	assert.deepEqual(result.checks.filter((check) => !check.ok).map((check) => check.name), ["a TCP connect to api.sprites.dev:443 fails"]);
+});
+
+test("the probe judges the namespace itself: interfaces, the mount table, groups and the no_new_privs flag", () => {
+	// The probe runs only inside the sandbox (npm run test:sandbox); here its source is checked for each guard.
+	assert.match(PROBE_SOURCE, /networkInterfaces\(\)/);
+	assert.match(PROBE_SOURCE, /entry\.internal/);
+	assert.match(PROBE_SOURCE, /const tries = \[interfaces, /);
+	assert.match(PROBE_SOURCE, /\/proc\/self\/mountinfo/);
+	assert.match(PROBE_SOURCE, /"shared:"/);
+	assert.match(PROBE_SOURCE, /"master:"/);
+	assert.match(PROBE_SOURCE, /top\?\.type !== "tmpfs"/);
+	assert.match(PROBE_SOURCE, /process\.getgroups\(\)/);
+	assert.match(PROBE_SOURCE, /NoNewPrivs/);
+	assert.match(PROBE_SOURCE, /process\.exit\(0\)/);
 });
 
 // ---- setup and the copied binary ----
 
 test("setup creates the user, its home, the workspace root and copies only the configured coder's binary", async () => {
 	const writes = [];
+	let created = false;
 	const { run, calls } = fakeRun((file, args) => {
-		if (file === "id") return { code: 1, stderr: "no such user" };
+		if (file === "sudo" && args[1] === "useradd") created = true;
+		if (file === "id" && !created) return { code: 1, stderr: "no such user" };
 		if (file === "/home/sprite/.local/share/claude/versions/2.3.4") return { code: 0, stdout: "2.3.4 (Claude Code)\n" };
 		return undefined;
 	});
@@ -374,11 +457,14 @@ test("setup creates the user, its home, the workspace root and copies only the c
 		writeFile: async (file, text, options) => writes.push({ file, record: JSON.parse(text), options }),
 	});
 	assert.deepEqual(calls, [
-		["sudo", "-n", "install", "-d", "-m", "0755", "-o", "1001", "-g", "1001", "/var/lib/night-shift", "/var/lib/night-shift/workspaces"],
+		["sudo", "-n", "install", "-d", "-m", "0755", "-o", "1001", "-g", "1001", "/var/lib/night-shift", "/var/lib/night-shift/workspaces", "/var/lib/night-shift/proxy"],
 		["id", "-u", CODER_USER],
 		["sudo", "-n", "useradd", "--system", "--user-group", "--home-dir", "/var/lib/night-shift/coder", "--create-home", "--shell", "/usr/sbin/nologin", CODER_USER],
 		["sudo", "-n", "install", "-d", "-m", "0750", "-o", CODER_USER, "-g", CODER_USER, "/var/lib/night-shift/coder"],
-		["sudo", "-n", "sh", "-c", 'printf "[safe]\\n\\tdirectory = *\\n" > "$1" && chown "$2:$2" "$1" && chmod 0644 "$1"', "night-shift-setup", "/var/lib/night-shift/coder/.gitconfig", CODER_USER],
+		["id", "-u", CODER_USER],
+		["id", "-g", CODER_USER],
+		// Written as the coder, never as root: the coder can write its home.
+		["sudo", "-n", "setpriv", `--reuid=${UID}`, `--regid=${GID}`, "--clear-groups", "--no-new-privs", "--", "/bin/sh", "-c", GITCONFIG_SCRIPT, "night-shift-setup", "/var/lib/night-shift/coder/.gitconfig"],
 		["/home/sprite/.local/share/claude/versions/2.3.4", "--version"],
 		["sudo", "-n", "install", "-d", "-m", "0755", "-o", "root", "-g", "root", "/opt/night-shift/bin"],
 		["sudo", "-n", "install", "-m", "0755", "-o", "root", "-g", "root", "/home/sprite/.local/share/claude/versions/2.3.4", "/opt/night-shift/bin/claude"],
@@ -396,6 +482,29 @@ test("setup can run again: an existing user is kept, and the edit loop copies no
 	assert.equal(calls.some((call) => call.includes("useradd")), false);
 	assert.equal(calls.some((call) => call.includes("/opt/night-shift/bin")), false);
 	assert.match(lines.join("\n"), /already exists/);
+});
+
+test("a repeat setup writes nothing as root inside the coder's home: the git config is written as the coder and renamed into place", async () => {
+	const { run, calls } = fakeRun();
+	await setupSandbox({ coderKind: "edit-loop", recordPath: "/r", run, serviceUid: 1001, serviceGid: 1001 });
+	const home = SANDBOX_PATHS.home;
+	// Root touches the home only through install -d on the directory itself, whose parent the coder cannot write.
+	const asRoot = calls.filter((call) => call[0] === "sudo" && call[2] !== "setpriv" && call.some((arg) => String(arg).startsWith(home)));
+	assert.deepEqual(asRoot, [["sudo", "-n", "install", "-d", "-m", "0750", "-o", CODER_USER, "-g", CODER_USER, home]]);
+	const write = calls.find((call) => call[2] === "setpriv");
+	assert.deepEqual(write.slice(3, 7), [`--reuid=${UID}`, `--regid=${GID}`, "--clear-groups", "--no-new-privs"]);
+	// A rename replaces a planted link instead of writing through it; the temporary name is cleared first.
+	assert.deepEqual(GITCONFIG_SCRIPT.split("\n"), [
+		"set -eu",
+		"cd /",
+		"umask 022",
+		'tmp="$1.night-shift-setup"',
+		'rm -f "$tmp"',
+		"printf '[safe]\\n\\tdirectory = *\\n' > \"$tmp\"",
+		'mv -f "$tmp" "$1"',
+	]);
+	const missing = fakeRun((file, args) => (file === "id" && args[0] === "-g" ? { code: 1, stderr: "no such user" } : undefined));
+	await assert.rejects(setupSandbox({ coderKind: "edit-loop", recordPath: "/r", run: missing.run }), /looking up night-shift-coder failed/);
 });
 
 test("setup copies codex for the codex family, and fails clearly when the binary is missing or sudo refuses", async () => {

@@ -179,10 +179,12 @@ export function openWorkspace({ dir, baseSha, commitSha, redact = redactKeyShape
  * @param {string} options.repo "owner/name"
  * @param {string} options.dir an empty or missing directory
  * @param {string} [options.branch] the branch to copy
+ * @param {string} [options.commit] a commit to copy instead of the branch's head: a saved change is rebuilt on the
+ *   commit it was made on
  * @param {(args: string[], options: {cwd: string, input?: Buffer|string}) => Promise<Buffer>} [options.runGit]
  * @param {string} [options.platform] only tests change this
  */
-export async function createWorkspace({ gateway, repo, dir, branch = "main", redact = redactKeyShapes, runGit = (args, options) => defaultRunGit(args, { ...options, redact }), platform = process.platform }) {
+export async function createWorkspace({ gateway, repo, dir, branch = "main", commit, redact = redactKeyShapes, runGit = (args, options) => defaultRunGit(args, { ...options, redact }), platform = process.platform }) {
 	if (!/^[\w.-]+\/[\w.-]+$/.test(repo ?? "") || repo.split("/").some((part) => /^\.+$/.test(part))) throw new WorkspaceError(`not a repository name: ${String(repo)}`);
 	if (!dir) throw new WorkspaceError("a working directory is required");
 	const root = path.resolve(dir);
@@ -197,11 +199,17 @@ export async function createWorkspace({ gateway, repo, dir, branch = "main", red
 	}
 
 	// Ref, then commit, then the recursive tree, then the blobs.
-	const ref = await get(`/git/ref/heads/${branch.split("/").map(encodeURIComponent).join("/")}`);
-	const commitSha = ref?.object?.sha;
-	if (ref?.object?.type !== "commit" || !commitSha) throw new WorkspaceError(`branch ${branch} does not point at a commit`);
-	const commit = await get(`/git/commits/${commitSha}`);
-	const treeSha = commit?.tree?.sha;
+	let commitSha;
+	if (commit !== undefined) {
+		if (!/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/.test(String(commit))) throw new WorkspaceError(`not a commit id: ${String(commit)}`);
+		commitSha = commit;
+	} else {
+		const ref = await get(`/git/ref/heads/${branch.split("/").map(encodeURIComponent).join("/")}`);
+		commitSha = ref?.object?.sha;
+		if (ref?.object?.type !== "commit" || !commitSha) throw new WorkspaceError(`branch ${branch} does not point at a commit`);
+	}
+	const commitData = await get(`/git/commits/${commitSha}`);
+	const treeSha = commitData?.tree?.sha;
 	if (!treeSha) throw new WorkspaceError(`commit ${commitSha} has no tree`);
 	const tree = await get(`/git/trees/${treeSha}?recursive=1`);
 	if (tree.truncated) throw new WorkspaceError("the repository tree is truncated by GitHub: the repository is too large for Night Shift");

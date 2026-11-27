@@ -7,6 +7,7 @@ import { test } from "node:test";
 import { createWorkspace, defaultRunGit, openWorkspace } from "../src/workspace.js";
 
 const REPO = "example-org/example-repo";
+const SAVED_COMMIT = "d".repeat(40);
 
 function gitBlobSha(content) {
 	return createHash("sha1").update(`blob ${content.length}\0`).update(content).digest("hex");
@@ -35,7 +36,7 @@ function fakeGitHub(files, { truncated = false, branchType = "commit", tamper = 
 			assert.equal(provider, "github");
 			assert.equal(method, "GET");
 			if (apiPath === `${base}/git/ref/heads/main`) return { status: 200, data: { object: { type: branchType, sha: "c0mmit" } } };
-			if (apiPath === `${base}/git/commits/c0mmit`) return { status: 200, data: { tree: { sha: "7ree" } } };
+			if (apiPath === `${base}/git/commits/c0mmit` || apiPath === `${base}/git/commits/${SAVED_COMMIT}`) return { status: 200, data: { tree: { sha: "7ree" } } };
 			if (apiPath === `${base}/git/trees/7ree?recursive=1`) return { status: 200, data: { sha: "7ree", tree, truncated } };
 			const blob = /^\/repos\/[^/]+\/[^/]+\/git\/blobs\/(\w+)$/.exec(apiPath);
 			if (blob && blobs.has(blob[1])) {
@@ -86,6 +87,19 @@ test("the working copy holds the files byte for byte, built ref, commit, tree, t
 		}
 		assert.deepEqual(await ws.changedFiles(), []);
 		assert.equal(await ws.diff(), "");
+	});
+});
+
+test("a copy can be built on a given commit instead of the branch head, and a commit id is checked first", async () => {
+	const { gateway, calls } = fakeGitHub(sample);
+	await withDir(async (dir) => {
+		const ws = await createWorkspace({ gateway, repo: REPO, dir, commit: SAVED_COMMIT });
+		assert.deepEqual(calls.slice(0, 2), [`github GET /repos/${REPO}/git/commits/${SAVED_COMMIT}`, `github GET /repos/${REPO}/git/trees/7ree?recursive=1`]);
+		assert.equal(ws.commitSha, SAVED_COMMIT);
+		assert.deepEqual(await ws.changedFiles(), []);
+	});
+	await withDir(async (dir) => {
+		await assert.rejects(createWorkspace({ gateway, repo: REPO, dir, commit: "../heads/main" }), /not a commit id/);
 	});
 });
 

@@ -260,7 +260,8 @@ answer. Today the comment is the only way to ask, and `/merge` and `/close` are 
     bridge inside the sandbox listens on `127.0.0.1` and pipes to the proxy's Unix socket. The proxy
     forwards only to the model connector's base URL. It refuses any other path, absolute-form targets
     and `CONNECT`, and drops the coder's `Authorization` header, because the gateway adds the key.
-    Test runs get no bridge.
+    Test runs get no bridge, and an empty tmpfs covers the proxy's socket directory, so they cannot
+    reach the proxy at all.
   - **Files:** the coder cannot read the webhook secret or the config. Working copies live outside the
     service user's home, in `/var/lib/night-shift/workspaces`. The coder writes there, but `.git` stays
     Night Shift's, so the coder cannot plant a hook or a setting that git would run as Night Shift.
@@ -272,11 +273,16 @@ answer. Today the comment is the only way to ask, and `/merge` and `/close` are 
   secret, and cannot use the management socket. Night Shift merges only on your `/merge`.
 - `setup` does the one-time work with sudo, and can be run again. It creates the user, copies the
   configured coder's binary (`claude` or `codex`) into `/opt/night-shift/bin` and creates the workspace
-  root. Run it again after you update that binary: `doctor` says when the copy is older.
+  root. It writes nothing as root inside the coder's home: the coder's git config is written as the
+  coder. Run it again after you update that binary: `doctor` says when the copy is older.
 - It fails closed. At start-up `serve` runs a self-test through the sandbox, and refuses to start unless
-  every check holds: the secret and the config cannot be read, `api.sprites.dev:443` cannot be reached,
-  the management socket does not answer, `sudo -n true` fails, and a request through the bridge reaches
-  the proxy. `doctor` prints each check with its result.
+  every check holds: the secret and the config cannot be read, only loopback interfaces exist and
+  `api.sprites.dev:443` cannot be reached, the management socket does not answer, `sudo -n true` fails,
+  a request through the bridge reaches the proxy, no mount is shared with the host, the Sprite's mounts
+  are empty tmpfs, there are no supplementary groups, and no new privileges can be gained. The answer
+  counts only from a self-test that exited cleanly. `doctor` prints each check with its result.
+- A second `serve` never takes over the proxy socket of one that is running, and a `serve` that cannot
+  start closes the proxy it opened.
 - The `sandbox` setting is on by default on Linux and cannot be turned off there. On other platforms the
   sandbox cannot run, so it is off, for development only, and `serve` logs a warning.
 - GitHub, not the webhook, still decides what is claimed and what is merged.

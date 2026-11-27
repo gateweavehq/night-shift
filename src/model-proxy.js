@@ -1,9 +1,11 @@
 // The only way out of the sandbox: an HTTP proxy that Night Shift serves on a Unix socket. The bridge
 // inside the sandbox pipes the coder's model calls here, and this forwards them to the model connector's
 // base URL and nowhere else. The gateway adds the key, so the coder's own Authorization header is dropped.
-import { chmod as nodeChmod, rm as nodeRm } from "node:fs/promises";
+import { chmod as nodeChmod, lstat as nodeLstat, mkdir as nodeMkdir, rm as nodeRm } from "node:fs/promises";
 import http from "node:http";
 import https from "node:https";
+import net from "node:net";
+import { dirname } from "node:path";
 
 /** A path the proxy answers itself, so the self-test can reach it without calling the model. */
 export const PROXY_PING_PATH = "/night-shift-proxy/ping";
@@ -72,6 +74,20 @@ function responseHeaders(headers) {
 
 const defaultRequest = (url, options) => (url.protocol === "https:" ? https : http).request(url, options);
 
+/** Whether a process accepts connections on a Unix socket. Refused or missing means nobody serves it. */
+export function socketAnswers(socketPath, { timeoutMs = 2000 } = {}) {
+	return new Promise((resolve, reject) => {
+		const socket = net.connect(socketPath);
+		const done = (fn) => {
+			socket.destroy();
+			fn();
+		};
+		socket.setTimeout(timeoutMs, () => done(() => resolve(true)));
+		socket.once("connect", () => done(() => resolve(true)));
+		socket.once("error", (error) => done(() => (error.code === "ECONNREFUSED" || error.code === "ENOENT" ? resolve(false) : reject(error))));
+	});
+}
+
 /**
  * @param {object} options
  * @param {string} options.baseUrl the model connector's base URL: the only place requests go
@@ -80,7 +96,7 @@ const defaultRequest = (url, options) => (url.protocol === "https:" ? https : ht
  * @param {{ warn: Function }} [options.log]
  * @returns {{ server: import("node:http").Server, listen: () => Promise<void>, close: () => Promise<void> }}
  */
-export function createModelProxy({ baseUrl, socketPath, request = defaultRequest, log, platform = process.platform, chmod = nodeChmod, rm = nodeRm }) {
+export function createModelProxy({ baseUrl, socketPath, request = defaultRequest, log, platform = process.platform, chmod = nodeChmod, rm = nodeRm, lstat = nodeLstat, mkdir = nodeMkdir, isLive = socketAnswers }) {
 	if (!baseUrl) throw new TypeError("the model proxy needs the model base URL");
 	new URL(baseUrl); // fails early on a bad one
 
@@ -137,8 +153,21 @@ export function createModelProxy({ baseUrl, socketPath, request = defaultRequest
 	return {
 		server,
 		async listen() {
-			// A socket left by an earlier process would make listen fail.
-			if (platform !== "win32") await rm(socketPath, { force: true });
+			if (platform !== "win32") {
+				// setup makes the socket directory; an install from before it had none, and the service owns its parent.
+				await mkdir(dirname(socketPath), { recursive: true, mode: 0o755 });
+				// A live socket belongs to a running service, which must keep it. Only a socket nobody answers on, left by
+				// a process that ended, is removed; anything that is not a socket is never removed.
+				const found = await lstat(socketPath).catch((error) => {
+					if (error.code === "ENOENT") return null;
+					throw error;
+				});
+				if (found && !found.isSocket()) throw new Error(`the model proxy cannot listen on ${socketPath}: something that is not a socket is there`);
+				if (found) {
+					if (await isLive(socketPath)) throw new Error(`the model proxy cannot listen on ${socketPath}: another process is serving it`);
+					await rm(socketPath, { force: true });
+				}
+			}
 			await new Promise((resolve, reject) => {
 				server.once("error", reject);
 				server.listen(socketPath, () => {

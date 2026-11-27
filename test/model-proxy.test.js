@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { runBridge, startBridge } from "../src/bridge.js";
-import { createModelProxy, forwardedHeaders, PROXY_HEADER, PROXY_PING_PATH, proxyTarget } from "../src/model-proxy.js";
+import { createModelProxy, forwardedHeaders, PROXY_HEADER, PROXY_PING_PATH, proxyTarget, socketAnswers } from "../src/model-proxy.js";
 
 const BASE = "https://api.example.test/v1/gateway/openrouter/conn-1";
 let counter = 0;
@@ -215,6 +215,62 @@ test("the ping is answered by the proxy itself, and a gateway that is down is a 
 	} finally {
 		await proxy.close();
 	}
+});
+
+test("a second proxy never takes a live socket: its listen fails and the first one keeps answering", async () => {
+	const { proxy, where } = await startProxy(BASE);
+	try {
+		const second = createModelProxy({ baseUrl: BASE, socketPath: where });
+		await assert.rejects(second.listen(), process.platform === "win32" ? /EADDRINUSE/ : /another process is serving it/);
+		await second.close();
+		const ping = await ask(where, { path: PROXY_PING_PATH });
+		assert.equal(ping.headers[PROXY_HEADER], "ok");
+	} finally {
+		await proxy.close();
+	}
+});
+
+test("only a socket nobody answers on is removed before listening; anything that is not a socket is refused", async () => {
+	const fakeFs = ({ found, live }) => {
+		const seen = { removed: [], made: [] };
+		const options = {
+			platform: "linux",
+			mkdir: async (dir) => void seen.made.push(dir),
+			lstat: async () => {
+				if (found === null) throw Object.assign(new Error("missing"), { code: "ENOENT" });
+				return { isSocket: () => found === "socket" };
+			},
+			isLive: async () => live,
+			rm: async (file) => void seen.removed.push(file),
+			chmod: async () => {},
+		};
+		return { seen, options };
+	};
+	const stale = fakeFs({ found: "socket", live: false });
+	const where = socketPath();
+	const proxy = createModelProxy({ baseUrl: BASE, socketPath: where, ...stale.options });
+	await proxy.listen();
+	await proxy.close();
+	assert.deepEqual(stale.seen.removed, [where]);
+	assert.deepEqual(stale.seen.made, [path.dirname(where)]);
+
+	const live = fakeFs({ found: "socket", live: true });
+	await assert.rejects(createModelProxy({ baseUrl: BASE, socketPath: socketPath(), ...live.options }).listen(), /another process is serving it/);
+	assert.deepEqual(live.seen.removed, []);
+
+	const file = fakeFs({ found: "file", live: false });
+	await assert.rejects(createModelProxy({ baseUrl: BASE, socketPath: socketPath(), ...file.options }).listen(), /not a socket/);
+	assert.deepEqual(file.seen.removed, []);
+});
+
+test("socketAnswers tells a served socket from a missing one", async () => {
+	const { proxy, where } = await startProxy(BASE);
+	try {
+		assert.equal(await socketAnswers(where), true);
+	} finally {
+		await proxy.close();
+	}
+	assert.equal(await socketAnswers(socketPath()), false);
 });
 
 // ---- the bridge ----

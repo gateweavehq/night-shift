@@ -2,6 +2,7 @@
 // wires the sandbox into the coder and the runner; doctor prints every check with its result.
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import net from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
@@ -170,6 +171,47 @@ test("with a passing self-test, serve starts the proxy for the model base URL an
 	}
 });
 
+test("a webhook port that is taken stops serve after the self-test, and the proxy it started is closed again", async () => {
+	const w = world();
+	const taken = net.createServer();
+	await new Promise((resolve) => taken.listen(0, resolve));
+	try {
+		const sandbox = fakeSandbox();
+		const proxies = fakeProxies();
+		let listening = false;
+		const env = { ...w.env, PORT: String(taken.address().port) };
+		const deps = serveDeps({ sandbox, proxies, logs: [], onListening: () => (listening = true) });
+		await assert.rejects(main(["serve"], { env, stdout: { write() {} }, deps }), /EADDRINUSE/);
+		assert.equal(listening, false);
+		assert.equal(sandbox.calls.selfTest.length, 1, "the self-test ran first");
+		assert.deepEqual(
+			proxies.made.map((p) => ({ listening: p.listening, closed: p.closed })),
+			[{ listening: true, closed: true }],
+		);
+	} finally {
+		await new Promise((resolve) => taken.close(resolve));
+		w.cleanup();
+	}
+});
+
+test("a second serve whose proxy cannot take the live socket refuses to start and leaves the running one alone", async () => {
+	const w = world();
+	try {
+		const sandbox = fakeSandbox();
+		const create = () => ({
+			listen: async () => {
+				throw new Error("the model proxy cannot listen on /var/lib/night-shift/proxy/model.sock: another process is serving it");
+			},
+			close: async () => assert.fail("a proxy that never listened is not closed"),
+		});
+		const deps = { ...serveDeps({ sandbox, proxies: fakeProxies(), logs: [] }), createProxy: create };
+		await assert.rejects(main(["serve"], { env: w.env, stdout: { write() {} }, deps }), /another process is serving it/);
+		assert.equal(sandbox.calls.selfTest.length, 0, "no self-test runs against someone else's proxy");
+	} finally {
+		w.cleanup();
+	}
+});
+
 test("off Linux the sandbox is off, and serve says so with a warning", async () => {
 	const w = world();
 	let live;
@@ -205,6 +247,7 @@ test("doctor prints every self-test check with its result, and fails when one fa
 		for (const { name } of SELF_TEST_CHECKS) assert.match(good.out, new RegExp(`sandbox ok +${name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} \\(held\\)`));
 		// doctor's proxy has its own socket, so a running service keeps its own.
 		assert.notEqual(good.proxies.made[0].options.socketPath, SANDBOX_PATHS.proxySocket);
+		assert.equal(good.proxies.made[0].options.socketPath, path.join(SANDBOX_PATHS.socketDir, `doctor-${process.pid}.sock`));
 		assert.equal(good.proxies.made[0].closed, true);
 
 		const checks = passing();
