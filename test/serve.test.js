@@ -102,6 +102,8 @@ async function startService({ coderKind = "edit-loop", configExtra = {}, deps: e
 			},
 		},
 		onListening: (handle) => void (live = handle),
+		// These tests are about the flow, not the sandbox (test/sandbox.test.js), so they run without one on every platform.
+		sandbox: null,
 		...extraDeps,
 	};
 	if (coderKind === "edit-loop" && !extraDeps.coderOptions) {

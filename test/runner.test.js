@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { writeFile } from "node:fs/promises";
+import { readlink, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
@@ -19,6 +20,7 @@ import { createFakeGithub } from "./fakes/fake-github.js";
 import { createFakeSpriteEnv, createFakeSpriteStore, ProcessRestarted } from "./fakes/fake-sprite-env.js";
 import { chatReply, createScriptedGateway } from "./fakes/scripted-gateway.js";
 import { createFakeWorkspaceFactory } from "./fakes/fake-workspace.js";
+import { createWorkspace as createRealWorkspace, openWorkspace as openRealWorkspace } from "../src/workspace.js";
 
 const BOT = "night-shift-bot";
 const quiet = createLog({ write: () => {} });
@@ -84,6 +86,7 @@ function createWorld({ issues = { 1: { title: "Fix the value", body: "Make the v
 	for (const number of Object.keys(issues)) github.addComment(Number(number), `Night Shift picked this up.\n\n${marker("claimed", { attempt: 1 })}`);
 	github.state.onComment = (step) => events.push(`comment:${step}`);
 	const workspaces = createFakeWorkspaceFactory(repos);
+	world.workspaces = workspaces;
 
 	world.boot = (overrides = {}) => {
 		const inner = createFakeSpriteEnv({ root: disk, store });
@@ -1314,6 +1317,182 @@ test("a 503 after GitHub saved the green comment is retried with the default del
 		assert.equal(result.status, "pull-request");
 		assert.equal(world.ledger(1).filter((e) => e.step === "green").length, 1);
 		assert.equal(lines.filter((l) => l.message === "ledger: green").length, 1);
+	});
+});
+
+// ---- the sandbox ----
+
+/** A sandbox that only records what the runner asks of it. */
+function recordingSandbox(world) {
+	const spawns = {};
+	return {
+		spawns,
+		spawnFor: ({ bridge }) => (spawns[bridge ? "bridge" : "plain"] = Object.assign(() => assert.fail("not spawned here"), { bridge })),
+		killTree: async () => ({ confirmed: true }),
+		enter: async (dir) => void world.events.push(`enter ${path.basename(dir)}`),
+		leave: async (dir) => void world.events.push(`leave ${path.basename(dir)}`),
+	};
+}
+
+test("with the sandbox, the coder and the tests each run while the coder user holds the working copy, outside the data directory", async () => {
+	await withWorld({}, async (world) => {
+		const sandbox = recordingSandbox(world);
+		const workspaceRoot = path.join(world.root, "workspaces");
+		const result = await world.boot({ sandbox, workspaceRoot }).run({ number: 1 });
+		assert.equal(result.status, "pull-request");
+		const around = quietEvents(world).filter((e) => /^(enter|leave|coder|tests|build|commit)/.test(e));
+		assert.deepEqual(around, ["leave issue-1", "build", "enter issue-1", "coder", "leave issue-1", "enter issue-1", "tests", "leave issue-1", "commit", "leave issue-1"]);
+		assert.equal(world.coderCalls[0].workdir, path.join(workspaceRoot, "issue-1"));
+		// The tests get the sandbox's spawn and kill, no bridge, and nothing of the service's environment.
+		const [tests] = world.testCalls;
+		assert.equal(tests.spawn, sandbox.spawns.plain);
+		assert.deepEqual(tests.env, {});
+		assert.equal(typeof tests.killTree, "function");
+		assert.equal(existsSync(path.join(workspaceRoot, "issue-1")), false, "the working copy is removed after the pull request");
+	});
+});
+
+test("with the sandbox, the working copy is taken back even when the coder throws", async () => {
+	await withWorld({}, async (world) => {
+		const sandbox = recordingSandbox(world);
+		world.script.coder.push(async () => {
+			throw new Error("the coder crashed");
+		});
+		await assert.rejects(world.boot({ sandbox, workspaceRoot: path.join(world.root, "workspaces") }).run({ number: 1 }), ProcessRestarted);
+		const around = quietEvents(world).filter((e) => /^(enter|leave|coder)/.test(e));
+		assert.deepEqual(around.slice(0, 4), ["leave issue-1", "enter issue-1", "coder", "leave issue-1"]);
+		assert.equal(world.ledger(1).find((e) => e.step === "attempt-failed").lesson.includes("the coder crashed"), true);
+	});
+});
+
+test("after an upgrade to the sandbox layout, a fix round still pending runs on a copy rebuilt from the saved change", async () => {
+	await withWorld({}, async (world) => {
+		world.script.reviews.push(blocking);
+		world.script.coder.push(writes("export const value = 1.5;\n"), writes("export const value = 2;\n"));
+		const cut = failing(world, ({ method, body }) => method === "POST" && String(body?.body).includes('"step":"fix-started"'));
+		// Before the upgrade: no sandbox, and the working copy inside the data directory.
+		await assert.rejects(() => world.boot({ gateway: cut }).run({ number: 1 }), /cut off/);
+		assert.ok(existsSync(path.join(world.issueDir(1), "work", "src", "app.js")), "the old layout holds the copy");
+		assert.deepEqual(steps(world), ["claimed", "checkpoint", "green", "review"]);
+
+		// After it: the copy is looked for under the sandbox root, is not there, and is built again on the saved commit.
+		const sandbox = recordingSandbox(world);
+		const workspaceRoot = path.join(world.root, "workspaces");
+		const builds = [];
+		const createWorkspace = async (options) => {
+			world.events.push("build");
+			builds.push(options);
+			return world.workspaces(options);
+		};
+		world.events.length = 0;
+		const result = await world.boot({ sandbox, workspaceRoot, createWorkspace }).run({ number: 1 });
+		assert.equal(result.status, "pull-request");
+		const around = quietEvents(world).filter((e) => /^(reopen|build|enter|leave|coder|tests)/.test(e));
+		assert.deepEqual(around.slice(0, 7), ["reopen", "leave issue-1", "build", "enter issue-1", "coder", "leave issue-1", "enter issue-1"]);
+		assert.deepEqual(
+			builds.map((b) => ({ dir: b.dir, commit: b.commit })),
+			[{ dir: path.join(workspaceRoot, "issue-1"), commit: "base-sha" }],
+		);
+		assert.equal(world.coderCalls.length, 2);
+		assert.equal(world.coderCalls[1].workdir, path.join(workspaceRoot, "issue-1"));
+		assert.match(world.coderCalls[1].issue.body, /The value has the wrong sign\./);
+		assert.deepEqual(steps(world), ["claimed", "checkpoint", "green", "review", "fix-started", "review", "publishing", "pull-request"]);
+		assert.equal(world.github.state.blobs[0].toString("utf8"), "export const value = 2;\n");
+		assert.equal(existsSync(world.issueDir(1)), false, "the old copy goes with the issue's data");
+	});
+});
+
+test("a copy that cannot be opened or built again skips the fix round, and the findings stay open", async () => {
+	await withWorld({}, async (world) => {
+		world.script.reviews.push(blocking);
+		world.script.coder.push(writes("export const value = 1.5;\n"));
+		const cut = failing(world, ({ method, body }) => method === "POST" && String(body?.body).includes('"step":"fix-started"'));
+		await assert.rejects(() => world.boot({ gateway: cut }).run({ number: 1 }), /cut off/);
+		const createWorkspace = async () => {
+			throw new Error("GitHub answered 502");
+		};
+		const workspaceRoot = path.join(world.root, "workspaces");
+		await assert.rejects(() => world.boot({ sandbox: recordingSandbox(world), workspaceRoot, createWorkspace }).run({ number: 1 }), ProcessRestarted);
+		const last = world.ledger(1).at(-1);
+		assert.equal(last.phase, "fix");
+		assert.equal(last.interrupted, true);
+		assert.match(last.reason, /could not be opened or built again/);
+		assert.equal(world.coderCalls.length, 1);
+	});
+});
+
+// A link whose target is not UTF-8 needs a disk that holds native links, and only Linux runs here with one.
+const nativeLinks = process.platform === "linux";
+if (!nativeLinks) console.log(`night-shift runner test skipped on ${process.platform}: a link target that is not UTF-8 needs Linux`);
+
+test("after an upgrade, a saved link whose target is not UTF-8 is rebuilt byte for byte from its blob, and the fix round runs", { skip: nativeLinks ? false : "a link target that is not UTF-8 needs Linux" }, async () => {
+	await withWorld({}, async (world) => {
+		// A real working copy (git) over a small Git Data API of its own, so the saved change holds the raw link blob.
+		const commitSha = "c".repeat(40);
+		const blobs = new Map();
+		const tree = Object.entries(REPO).map(([filePath, text]) => {
+			const content = Buffer.from(text);
+			const sha = createHash("sha1").update(`blob ${content.length}\0`).update(content).digest("hex");
+			blobs.set(sha, content);
+			return { path: filePath, mode: "100644", type: "blob", sha, size: content.length };
+		});
+		tree.push({ path: "src", mode: "040000", type: "tree", sha: "b".repeat(40) });
+		const reads = {
+			async call(provider, method, apiPath) {
+				assert.equal(method, "GET");
+				if (/\/git\/ref\/heads\//.test(apiPath)) return { status: 200, data: { object: { type: "commit", sha: commitSha } } };
+				if (apiPath.endsWith(`/git/commits/${commitSha}`)) return { status: 200, data: { tree: { sha: "7ree" } } };
+				if (apiPath.endsWith("/git/trees/7ree?recursive=1")) return { status: 200, data: { sha: "7ree", tree, truncated: false } };
+				const blob = /\/git\/blobs\/(\w+)$/.exec(apiPath);
+				if (blob && blobs.has(blob[1])) return { status: 200, data: { encoding: "base64", content: blobs.get(blob[1]).toString("base64") } };
+				return { status: 404, data: { message: "Not Found" } };
+			},
+		};
+		const builds = [];
+		const createWorkspace = async (options) => {
+			world.events.push("build");
+			builds.push(options);
+			return createRealWorkspace({ ...options, gateway: reads });
+		};
+		const openWorkspace = async (options) => {
+			world.events.push("reopen");
+			return openRealWorkspace(options);
+		};
+		// 0xff is never valid UTF-8: decoded as text, it would come back as U+FFFD, three other bytes.
+		const target = Buffer.from([0x61, 0xff, 0x62]);
+		const seen = [];
+		world.script.reviews.push(blocking);
+		world.script.coder.push(
+			async ({ workdir }) => {
+				await writeFile(path.join(workdir, "src", "app.js"), "export const value = 1.5;\n");
+				await symlink(target, path.join(workdir, "src", "link"));
+				return { ok: true, summary: "Changed the value and added a link." };
+			},
+			async ({ workdir }) => {
+				seen.push(await readlink(path.join(workdir, "src", "link"), { encoding: "buffer" }));
+				await writeFile(path.join(workdir, "src", "app.js"), "export const value = 2;\n");
+				return { ok: true, summary: "Fixed the sign." };
+			},
+		);
+		const cut = failing(world, ({ method, body }) => method === "POST" && String(body?.body).includes('"step":"fix-started"'));
+		await assert.rejects(() => world.boot({ gateway: cut, createWorkspace, openWorkspace }).run({ number: 1 }), /cut off/);
+		assert.deepEqual(steps(world), ["claimed", "checkpoint", "green", "review"]);
+
+		const workspaceRoot = path.join(world.root, "workspaces");
+		builds.length = 0;
+		const result = await world.boot({ sandbox: recordingSandbox(world), workspaceRoot, createWorkspace, openWorkspace }).run({ number: 1 });
+		assert.equal(result.status, "pull-request");
+		assert.deepEqual(
+			builds.map((b) => ({ dir: b.dir, commit: b.commit })),
+			[{ dir: path.join(workspaceRoot, "issue-1"), commit: commitSha }],
+		);
+		assert.equal(world.coderCalls.length, 2, "the fix round ran on the rebuilt copy");
+		assert.deepEqual(seen, [target], "the fix round saw the link target byte for byte");
+		assert.deepEqual(steps(world), ["claimed", "checkpoint", "green", "review", "fix-started", "review", "publishing", "pull-request"]);
+		assert.ok(
+			world.github.state.blobs.some((blob) => Buffer.compare(blob, target) === 0),
+			"the pull request carries the link's own bytes",
+		);
 	});
 });
 

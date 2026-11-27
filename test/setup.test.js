@@ -36,6 +36,7 @@ test("setup makes a 32-byte hex secret, writes the config, creates the service a
 			{
 				env: { NIGHT_SHIFT_CONFIG: join(dir, "cfg", "config.json") },
 				run,
+				sandboxSetup: null,
 				stdout: out,
 				randomBytes: (n) => Buffer.alloc(n, 0xab),
 				bin: "/app/bin/night-shift.js",
@@ -63,11 +64,11 @@ test("setup makes a 32-byte hex secret, writes the config, creates the service a
 test("a second setup keeps the secret and tolerates an existing service", async () => {
 	await inTemp(async (dir) => {
 		const env = { NIGHT_SHIFT_CONFIG: join(dir, "config.json") };
-		const first = await setup(options, { env, run: ok, stdout: sink() });
+		const first = await setup(options, { env, run: ok, sandboxSetup: null, stdout: sink() });
 		const secret = readFileSync(join(dir, "webhook-secret"), "utf8");
 		const out = sink();
 		const exists = async () => ({ code: 1, stdout: "", stderr: "service already exists" });
-		const second = await setup(options, { env, run: exists, stdout: out });
+		const second = await setup(options, { env, run: exists, sandboxSetup: null, stdout: out });
 		assert.equal(first.newSecret, true);
 		assert.equal(second.newSecret, false);
 		assert.equal(second.newService, false);
@@ -79,7 +80,7 @@ test("a second setup keeps the secret and tolerates an existing service", async 
 test("another service failure is an error", async () => {
 	await inTemp(async (dir) => {
 		const boom = async () => ({ code: 2, stdout: "", stderr: "boom" });
-		await assert.rejects(setup(options, { env: { NIGHT_SHIFT_CONFIG: join(dir, "c.json") }, run: boom, stdout: sink() }), /boom/);
+		await assert.rejects(setup(options, { env: { NIGHT_SHIFT_CONFIG: join(dir, "c.json") }, run: boom, sandboxSetup: null, stdout: sink() }), /boom/);
 	});
 });
 
@@ -90,7 +91,7 @@ test("the secret is written with mode 600 and without overwriting", async () => 
 		chmod: async (path, mode) => writes.push(["chmod", path, mode]),
 		writeFile: async (path, data, opts) => writes.push(["write", path, opts]),
 	};
-	await setup(options, { env: { NIGHT_SHIFT_CONFIG: join("cfg", "config.json") }, fs, run: ok, stdout: sink() });
+	await setup(options, { env: { NIGHT_SHIFT_CONFIG: join("cfg", "config.json") }, fs, run: ok, sandboxSetup: null, stdout: sink() });
 	const secretWrite = writes.find(([kind, path]) => kind === "write" && path.endsWith("webhook-secret"));
 	assert.deepEqual(secretWrite[2], { flag: "wx", mode: 0o600 });
 	assert.ok(writes.some(([kind, path, mode]) => kind === "chmod" && path.endsWith("webhook-secret") && mode === 0o600));
@@ -99,7 +100,7 @@ test("the secret is written with mode 600 and without overwriting", async () => 
 test("setup writes the model settings it is given, and checks its input", async () => {
 	await inTemp(async (dir) => {
 		const args = parseSetupArgs(["--repo", "acme/widgets", "--owner-login", "owner", "--coder-model", "model-a", "--reader-model", "model-b"]);
-		await setup(args, { env: { NIGHT_SHIFT_CONFIG: join(dir, "config.json") }, run: ok, stdout: sink() });
+		await setup(args, { env: { NIGHT_SHIFT_CONFIG: join(dir, "config.json") }, run: ok, sandboxSetup: null, stdout: sink() });
 		const config = JSON.parse(readFileSync(join(dir, "config.json"), "utf8"));
 		assert.equal("mail" in config || "ownerEmail" in config, false);
 		assert.deepEqual(config.coder, { kind: "claude-code", model: "model-a", family: "anthropic" });
@@ -114,7 +115,7 @@ test("setup writes the model settings it is given, and checks its input", async 
 
 test("the secret on disk is exactly the 64 hex characters the signature check uses", async () => {
 	await inTemp(async (dir) => {
-		await setup(options, { env: { NIGHT_SHIFT_CONFIG: join(dir, "config.json") }, run: ok, stdout: sink(), randomBytes: (n) => Buffer.alloc(n, 0xcd) });
+		await setup(options, { env: { NIGHT_SHIFT_CONFIG: join(dir, "config.json") }, run: ok, sandboxSetup: null, stdout: sink(), randomBytes: (n) => Buffer.alloc(n, 0xcd) });
 		assert.equal(readFileSync(join(dir, "webhook-secret"), "utf8"), "cd".repeat(32));
 	});
 });
@@ -125,7 +126,7 @@ test("the webhook command reads the secret on the Sprite by an absolute path and
 		const secretFile = join(dir, "state", "webhook-secret");
 		const env = { NIGHT_SHIFT_CONFIG: join(dir, "config.json"), NIGHT_SHIFT_WEBHOOK_SECRET_FILE: secretFile };
 		const fs = { mkdir: async () => {}, chmod: async () => {}, writeFile: async () => {} };
-		await setup({ ...options, url: "https://sprite.test" }, { env, fs, run: ok, stdout: out });
+		await setup({ ...options, url: "https://sprite.test" }, { env, fs, run: ok, sandboxSetup: null, stdout: out });
 		const text = out.text();
 		// The Sprite's own shell opens an absolute path: nothing is expanded on the caller's machine.
 		const commandLines = text.split(/\r?\n/).filter((line) => /sprite exec|gh api/.test(line));
@@ -142,7 +143,7 @@ test("a relative config path is resolved to an absolute one, for the files and f
 		process.chdir(dir);
 		try {
 			const out = sink();
-			const result = await setup(options, { env: { NIGHT_SHIFT_CONFIG: join("rel", "config.json") }, run: ok, stdout: out });
+			const result = await setup(options, { env: { NIGHT_SHIFT_CONFIG: join("rel", "config.json") }, run: ok, sandboxSetup: null, stdout: out });
 			const secretPath = join(dir, "rel", "webhook-secret");
 			assert.ok(isAbsolute(result.configPath) && isAbsolute(result.secretPath));
 			assert.equal(readFileSync(result.secretPath, "utf8").length, 64);
@@ -159,7 +160,7 @@ test("the command pipes exactly the bytes the signature check uses", async () =>
 	await inTemp(async (dir) => {
 		const file = join(dir, "webhook-secret");
 		const env = { NIGHT_SHIFT_CONFIG: join(dir, "config.json"), NIGHT_SHIFT_WEBHOOK_SECRET_FILE: file };
-		await setup(options, { env, run: ok, stdout: sink() });
+		await setup(options, { env, run: ok, sandboxSetup: null, stdout: sink() });
 		// A file the owner edited by hand, with whitespace at both ends and a Windows line ending.
 		const hex = "ab".repeat(32);
 		for (const raw of [hex, `${hex}\n`, `  \t${hex}\r\n\r\n`, `\n${"cd".repeat(32)}  `]) {
@@ -188,7 +189,7 @@ test("the command line sets up, reports bad input and offers help", async () => 
 		const out = sink();
 		const err = sink();
 		const env = { NIGHT_SHIFT_CONFIG: join(dir, "config.json") };
-		assert.equal(await main(["--repo", "acme/widgets", "--owner-login", "owner"], { env, run: ok, stdout: out, stderr: err }), 0);
+		assert.equal(await main(["--repo", "acme/widgets", "--owner-login", "owner"], { env, run: ok, sandboxSetup: null, stdout: out, stderr: err }), 0);
 		assert.match(out.text(), /Webhook URL/);
 		assert.equal(await main(["--help"], { stdout: out, stderr: err }), 0);
 		assert.equal(await main(["--nope", "x"], { stdout: out, stderr: err }), 2);
@@ -224,7 +225,7 @@ test("night-shift setup runs through the bin, and the bin usage lists serve, doc
 		const out = sink();
 		const err = sink();
 		const env = { NIGHT_SHIFT_CONFIG: join(dir, "config.json") };
-		const code = await binMain(["setup", "--repo", "acme/widgets", "--owner-login", "owner"], { env, stdout: out, stderr: err, deps: { setup: { run: ok } } });
+		const code = await binMain(["setup", "--repo", "acme/widgets", "--owner-login", "owner"], { env, stdout: out, stderr: err, deps: { setup: { run: ok, sandboxSetup: null } } });
 		assert.equal(code, 0);
 		assert.match(out.text(), /Webhook URL/);
 		const config = JSON.parse(readFileSync(join(dir, "config.json"), "utf8"));

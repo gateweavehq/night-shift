@@ -11,11 +11,13 @@ import { createCoder } from "../src/coder/index.js";
 import { createGateway, modelBaseUrl, redactingGateway } from "../src/gateway.js";
 import { createJournal } from "../src/journal.js";
 import { createLog, createRedactor, hasKeyShape } from "../src/log.js";
+import { createModelProxy } from "../src/model-proxy.js";
 import { createModelClient } from "../src/models.js";
 import { assertFamilies, createReader } from "../src/reader.js";
 import { createRunner } from "../src/runner.js";
+import { binaryStatus, createSandbox, findExecutable, resolveSandboxSetting } from "../src/sandbox.js";
 import { createApp } from "../src/server.js";
-import { main as setupMain } from "../src/setup.js";
+import { SANDBOX_RECORD, main as setupMain } from "../src/setup.js";
 import { createSpriteEnv } from "../src/sprite.js";
 
 const CREDENTIAL_FILES = {
@@ -57,6 +59,109 @@ export function doctor({ env = process.env, claudeDir, codexDir, home = homedir(
 }
 
 /**
+ * Starts the model proxy and runs the self-test through the launcher. Fails closed: unless every check holds,
+ * it logs which failed and throws, so `serve` never takes work with a sandbox that leaks.
+ * @returns {Promise<{ sandbox: object, proxy: { close: () => Promise<void> } }>}
+ */
+export async function startSandbox({ sandbox, modelBase, log, configPath, secretPath, socketPath, createProxy = createModelProxy, refuse = true }) {
+	try {
+		await sandbox.init();
+	} catch (error) {
+		log.error("sandbox could not start: refusing to start", { error });
+		throw error;
+	}
+	const proxy = createProxy({ baseUrl: modelBase, socketPath: socketPath ?? sandbox.paths.proxySocket, log });
+	await proxy.listen();
+	let result;
+	try {
+		result = await sandbox.selfTest({ secretPath: resolve(secretPath), configPath: resolve(configPath), socketPath: socketPath ?? sandbox.paths.proxySocket });
+	} catch (error) {
+		result = { ok: false, checks: [{ name: "the self-test ran", ok: false, detail: error.message }] };
+	}
+	for (const check of result.checks) {
+		if (check.ok) log.info(`sandbox self-test: ${check.name}`, { ok: true, detail: check.detail });
+		else log.error(`sandbox self-test: ${check.name}`, { ok: false, detail: check.detail });
+	}
+	// doctor shows every check and closes the proxy itself.
+	if (!refuse) return { sandbox, proxy, result };
+	if (!result.ok) {
+		await proxy.close();
+		const failed = result.checks.filter((check) => !check.ok).map((check) => check.name);
+		log.error("sandbox self-test failed: refusing to start", { failed });
+		throw new Error(`the sandbox self-test failed (${failed.join("; ")}), so serve refuses to start; run night-shift doctor`);
+	}
+	log.info("sandbox self-test passed", { checks: result.checks.length });
+	return { sandbox, proxy, result };
+}
+
+/**
+ * The sandbox part of doctor: each self-test check with its result, and whether the copied coder binary is
+ * older than the service user's. It uses a proxy socket of its own, so a running service keeps its own.
+ * `deps` is for tests: `platform`, `sandbox`, `gateway`, `createProxy`, `run`, `find`.
+ * @returns {Promise<boolean>}
+ */
+async function doctorSandbox({ env, stdout, stderr, deps = {} }) {
+	const say = (text) => stdout.write(`night-shift doctor: ${text}\n`);
+	const fail = (text) => stderr.write(`night-shift doctor: ${text}\n`);
+	const platform = deps.platform ?? process.platform;
+	let loaded;
+	try {
+		loaded = await loadConfig({ env });
+	} catch (error) {
+		if (platform !== "linux") {
+			say(`sandbox off on ${platform}, for development only`);
+			return true;
+		}
+		// Before setup there is no service to protect yet.
+		if (error?.code === "ENOENT") {
+			say(`sandbox self-test not run: no config yet (${error.path ?? "config"}); run setup, then doctor again`);
+			return true;
+		}
+		fail(`sandbox self-test not run: the config could not be read (${error.message})`);
+		return false;
+	}
+	let setting;
+	try {
+		setting = resolveSandboxSetting({ config: loaded.config, platform });
+	} catch (error) {
+		fail(error.message);
+		return false;
+	}
+	if (!setting.enabled) {
+		say(setting.warning);
+		return true;
+	}
+	const paths = configPaths({ env });
+	const stateDir = dirname(resolve(paths.configPath));
+	const sandbox = deps.sandbox ?? createSandbox();
+	const socketPath = join(sandbox.paths.socketDir, `doctor-${process.pid}.sock`);
+	const log = createLog({ secrets: [loaded.webhookSecret], write: () => {} });
+	let ok = true;
+	try {
+		const gateway = deps.gateway ?? createGateway();
+		const modelBase = await modelBaseUrl({ config: loaded.config, env, gateway });
+		const { proxy, result } = await startSandbox({ sandbox, modelBase, log, ...paths, socketPath, createProxy: deps.createProxy, refuse: false });
+		await proxy.close();
+		for (const check of result.checks) (check.ok ? say : fail)(`sandbox ${check.ok ? "ok  " : "FAIL"} ${check.name} (${check.detail})`);
+		ok = result.ok;
+	} catch (error) {
+		ok = false;
+		fail(`sandbox self-test not run: ${error.message}`);
+	}
+	const status = await binaryStatus({
+		coderKind: loaded.config.coder?.kind,
+		recordPath: join(stateDir, SANDBOX_RECORD),
+		run: deps.run,
+		find: deps.find ?? ((name) => findExecutable(name, { env, home: homedir(), binDir: sandbox.paths.binDir })),
+	});
+	if (status) {
+		(status.ok ? say : fail)(status.line);
+		ok = ok && status.ok;
+	}
+	return ok;
+}
+
+/**
  * `hooks` ({ afterPullRequest, onIssueComment }) replaces the ask and merge hooks; without it serve wires
  * src/ask.js in. `deps` is for tests only; each part defaults to the real one:
  * `gateway` (the raw gateway, before the secret filter is put around it), `spriteEnv`, `coder`, `coderOptions`
@@ -79,55 +184,77 @@ async function serve({ env, stdout, hooks, deps = {} }) {
 	const stateDir = dirname(configPaths({ env }).configPath);
 	const minute = 60_000;
 	const journal = createJournal({ dir: join(stateDir, "journal"), redact });
-	const coder =
-		deps.coder ??
-		createCoder(config, {
-			models,
+	// `deps.sandbox` is for tests: a fake sandbox, or null for none.
+	const platform = deps.platform ?? process.platform;
+	const setting = deps.sandbox !== undefined ? { enabled: deps.sandbox !== null } : resolveSandboxSetting({ config, platform });
+	if (!setting.enabled) log.warn("sandbox is off", { platform, reason: setting.warning ?? "turned off for a test" });
+	// Claude Code needs the base URL, and so does the model proxy; the others do not look at it.
+	const modelBase = config.coder?.kind === "claude-code" || setting.enabled ? await modelBaseUrl({ config, env, gateway }) : undefined;
+	const { sandbox, proxy } = setting.enabled
+		? await startSandbox({ sandbox: deps.sandbox ?? createSandbox(), modelBase, log, ...configPaths({ env }), createProxy: deps.createProxy })
+		: { sandbox: null, proxy: null };
+	// From here on the proxy is listening: any failure before serve is up (a webhook port that is taken, a bad
+	// coder setting) closes it again, so the process can end and a later start finds no live socket of ours.
+	let app;
+	let recovery;
+	let port;
+	try {
+		const coder =
+			deps.coder ??
+			createCoder(config, {
+				models,
+				redact,
+				// In the sandbox the coder reaches the model only through the bridge, and the bridge only reaches the proxy.
+				baseUrl: sandbox ? sandbox.bridgeUrl : modelBase,
+				sandbox,
+				wallClockMs: (config.limits?.coderMinutes ?? 15) * minute,
+				...deps.coderOptions,
+			});
+		// The owner's yes or no is read from the pull request. Mail is not part of the first version.
+		const ask = hooks ? null : createAskAndMerge({ gateway, config, log, journal, retry: deps.retry, redact });
+		// The runner checks that the reader's model family differs from the coder's, and refuses to start if not.
+		runner = createRunner({
+			config,
+			gateway,
+			spriteEnv: deps.spriteEnv ?? createSpriteEnv({ redact }),
+			coder,
+			reader: deps.reader ?? createReader({ models, model: config.reader?.model, redact }),
+			journal,
+			dataDir: join(stateDir, "runs"),
+			log,
 			redact,
-			// Claude Code needs the base URL; the others do not look at it.
-			baseUrl: config.coder?.kind === "claude-code" ? await modelBaseUrl({ config, env, gateway }) : undefined,
-			wallClockMs: (config.limits?.coderMinutes ?? 15) * minute,
-			...deps.coderOptions,
+			retry: deps.retry,
+			hooks: hooks ?? { afterPullRequest: ask.afterPullRequest, onIssueComment: ask.onIssueComment },
+			sandbox,
+			workspaceRoot: sandbox?.paths.workspaceRoot,
+			...deps.runnerOptions,
 		});
-	// The owner's yes or no is read from the pull request. Mail is not part of the first version.
-	const ask = hooks ? null : createAskAndMerge({ gateway, config, log, journal, retry: deps.retry, redact });
-	// The runner checks that the reader's model family differs from the coder's, and refuses to start if not.
-	runner = createRunner({
-		config,
-		gateway,
-		spriteEnv: deps.spriteEnv ?? createSpriteEnv({ redact }),
-		coder,
-		reader: deps.reader ?? createReader({ models, model: config.reader?.model, redact }),
-		journal,
-		dataDir: join(stateDir, "runs"),
-		log,
-		redact,
-		retry: deps.retry,
-		hooks: hooks ?? { afterPullRequest: ask.afterPullRequest, onIssueComment: ask.onIssueComment },
-		...deps.runnerOptions,
-	});
-	// The journal is rebuilt from the ledger first, because a restore rolled it back. It starts before the
-	// server listens, so no job can start without it: `runner.run` waits for a recovery that has begun, and
-	// a job that read the journal half-built could pick another test command. Both steps can be repeated.
-	const recovery = runner.recover().catch((error) => log.error("journal rebuild failed", { error }));
-	// The queue runs one job at a time, so one issue is worked at once.
-	const app = createApp({
-		config,
-		webhookSecret,
-		gateway,
-		log,
-		deliveriesPath: configPaths({ env }).deliveriesPath,
-		retry: deps.retry,
-		// After a restore returns, the restart is coming: no job starts and no delivery is taken.
-		halted: () => runner.halted(),
-		// An answer that came while the service was away is carried out after each reconcile.
-		afterReconcile: ask ? () => ask.scan().catch((error) => log.error("scan of the asked pull requests failed", { error })) : undefined,
-		onIssue: ({ number }) => runner.run({ number }),
-		onComment: (event) => runner.onIssueComment(event),
-	});
-	const { port } = await app.listen(Number(env.PORT ?? config.port ?? 8080));
-	log.info("listening", { port, repo: config.repo, label: config.label });
-	stdout.write(`night-shift is listening on port ${port}\n`);
+		// The journal is rebuilt from the ledger first, because a restore rolled it back. It starts before the
+		// server listens, so no job can start without it: `runner.run` waits for a recovery that has begun, and
+		// a job that read the journal half-built could pick another test command. Both steps can be repeated.
+		recovery = runner.recover().catch((error) => log.error("journal rebuild failed", { error }));
+		// The queue runs one job at a time, so one issue is worked at once.
+		app = createApp({
+			config,
+			webhookSecret,
+			gateway,
+			log,
+			deliveriesPath: configPaths({ env }).deliveriesPath,
+			retry: deps.retry,
+			// After a restore returns, the restart is coming: no job starts and no delivery is taken.
+			halted: () => runner.halted(),
+			// An answer that came while the service was away is carried out after each reconcile.
+			afterReconcile: ask ? () => ask.scan().catch((error) => log.error("scan of the asked pull requests failed", { error })) : undefined,
+			onIssue: ({ number }) => runner.run({ number }),
+			onComment: (event) => runner.onIssueComment(event),
+		});
+		({ port } = await app.listen(Number(env.PORT ?? config.port ?? 8080)));
+		log.info("listening", { port, repo: config.repo, label: config.label });
+		stdout.write(`night-shift is listening on port ${port}\n`);
+	} catch (error) {
+		await proxy?.close();
+		throw error;
+	}
 
 	// After listen, so a delivery that arrives while we catch up is not lost, and after the journal is rebuilt.
 	recovery.then(() => app.reconcile()).catch((error) => log.error("reconcile failed", { error }));
@@ -135,6 +262,7 @@ async function serve({ env, stdout, hooks, deps = {} }) {
 	const close = async () => {
 		app.server.closeAllConnections?.();
 		await app.close();
+		await proxy?.close();
 	};
 	if (deps.onListening) {
 		deps.onListening({ app, runner, port, close, recovery });
@@ -153,7 +281,8 @@ export async function main(argv, { env = process.env, stdout = process.stdout, s
 		const { ok, problems } = doctor({ env });
 		if (ok) stdout.write("night-shift doctor: ok\n");
 		for (const problem of problems) stderr.write(`night-shift doctor: ${problem}\n`);
-		return ok ? 0 : 1;
+		const sandboxOk = await doctorSandbox({ env, stdout, stderr, deps: deps?.doctor });
+		return ok && sandboxOk ? 0 : 1;
 	}
 	if (command === "setup") {
 		// The same code as `node src/setup.js`: it prints its own usage and returns the exit code.
