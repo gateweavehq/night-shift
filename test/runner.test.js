@@ -360,13 +360,13 @@ test("a blocking finding starts exactly one fix round, and green tests after it 
 		assert.equal(result.status, "pull-request");
 		assert.equal(world.coderCalls.length, 2);
 		assert.equal(world.testCalls.length, 2);
-		assert.equal(world.readerCalls.length, 1);
+		assert.equal(world.readerCalls.length, 2);
 		assert.match(world.coderCalls[1].issue.body, /Make the value 2\./);
 		assert.match(world.coderCalls[1].issue.body, /The value has the wrong sign\./);
 		assert.deepEqual(steps(world), ["claimed", "checkpoint", "green", "review", "fix-started", "review", "publishing", "pull-request"]);
 		assert.equal(world.ledger(1)[3].blocking, 1);
 		assert.equal(world.github.state.blobs[0].toString("utf8"), "export const value = 2;\n");
-		assert.match(world.github.state.pulls[0].body, /fix attempted/);
+		assert.match(world.github.state.pulls[0].body, /A fix round ran for 1 blocking finding of the first read/);
 	});
 });
 
@@ -709,7 +709,7 @@ test("a blocker after the first twenty findings still starts the fix round, and 
 		assert.equal(review.omitted, 5);
 		assert.ok(review.findings.some((f) => f.claim === "claim 22"));
 		assert.deepEqual(review.findings.map((f) => f.rank), [...review.findings.map((f) => f.rank)].sort((a, b) => a - b));
-		assert.match(world.github.state.pulls[0].body, /fix attempted/);
+		assert.match(world.github.state.pulls[0].body, /A fix round ran for 1 blocking finding of the first read/);
 	});
 });
 
@@ -727,10 +727,10 @@ test("a run that stopped after the review but before the fix coder still runs th
 		assert.ok(world.events.includes("reopen"));
 		assert.equal(world.coderCalls.length, 2);
 		assert.match(world.coderCalls[1].issue.body, /The value has the wrong sign\./);
-		assert.equal(world.readerCalls.length, 1);
+		assert.equal(world.readerCalls.length, 2);
 		assert.deepEqual(steps(world), ["claimed", "checkpoint", "green", "review", "fix-started", "review", "publishing", "pull-request"]);
 		assert.equal(world.github.state.blobs[0].toString("utf8"), "export const value = 2;\n");
-		assert.match(world.github.state.pulls[0].body, /fix attempted/);
+		assert.match(world.github.state.pulls[0].body, /A fix round ran for 1 blocking finding of the first read/);
 	});
 });
 
@@ -1087,5 +1087,75 @@ test("a key-shaped value in an appended diagnostic reaches no GitHub write", asy
 		await assert.rejects(() => world.boot({ redact, runTests }).run({ number: 1 }), ProcessRestarted);
 		assert.equal(world.ledger(1).at(-1).step, "attempt-failed");
 		assert.equal(/Zk9Xw2Lp|Xw2Lp4Rt8Vb|Lp4Rt8Vb/.test(everythingWritten(world)), false);
+	});
+});
+
+// ---- the final read after a fix round ----
+
+const finalFinding = {
+	findings: [{ rank: 1, severity: "should-fix", file: "src/app.js", line: 1, claim: "The fixed value is not documented.", evidence: "line 1", fix: "add a comment" }],
+	notChecked: "the build",
+};
+
+test("a fix round that changes the bytes ends in a second read of the published diff, and the body shows that read", async () => {
+	await withWorld({}, async (world) => {
+		world.script.reviews.push(blocking, finalFinding);
+		world.script.coder.push(writes("export const value = 1.5;\n"), writes("export const value = 2;\n"));
+		const result = await world.boot().run({ number: 1 });
+		assert.equal(result.status, "pull-request");
+		assert.equal(world.coderCalls.length, 2);
+		assert.equal(world.readerCalls.length, 2);
+		assert.match(world.readerCalls[1].diff, /value = 2;/);
+		assert.equal(world.readerCalls[1].diff.includes("1.5"), false);
+		assert.equal(world.github.state.blobs[0].toString("utf8"), "export const value = 2;\n");
+		const second = world.ledger(1).filter((e) => e.step === "review")[1];
+		assert.equal(second.round, 2);
+		assert.equal(second.findings[0].claim, "The fixed value is not documented.");
+		const body = world.github.state.pulls[0].body;
+		assert.ok(body.includes("Second reader's findings (not an approval)"));
+		assert.ok(body.includes("The fixed value is not documented."));
+		assert.equal(body.includes("The value has the wrong sign."), false);
+		assert.ok(body.includes("A fix round ran for 1 blocking finding of the first read."));
+		assert.ok(body.includes("Not checked: the build"));
+	});
+	// Even a blocking finding in the final read starts no further fix round.
+	await withWorld({}, async (world) => {
+		world.script.reviews.push(blocking, blocking);
+		world.script.coder.push(writes("export const value = 1.5;\n"), writes("export const value = 2;\n"));
+		await world.boot().run({ number: 1 });
+		assert.equal(world.coderCalls.length, 2);
+		assert.equal(world.readerCalls.length, 2);
+		assert.equal(world.github.state.pulls.length, 1);
+	});
+});
+
+test("a final read that fails does not stop the pull request, and the body says so", async () => {
+	await withWorld({}, async (world) => {
+		world.script.reviews.push(blocking, new Error("the model was unavailable"));
+		world.script.coder.push(writes("export const value = 1.5;\n"), writes("export const value = 2;\n"));
+		const result = await world.boot().run({ number: 1 });
+		assert.equal(result.status, "pull-request");
+		assert.equal(world.readerCalls.length, 2);
+		assert.equal(world.ledger(1).filter((e) => e.step === "review")[1].readFailed, true);
+		const body = world.github.state.pulls[0].body;
+		assert.ok(body.includes("The second reader could not read the final version."));
+		assert.ok(body.includes("about the first version"));
+		assert.ok(body.includes("The value has the wrong sign."));
+		assert.ok(body.includes("(first version, fix attempted)"));
+		assert.equal(world.github.state.blobs[0].toString("utf8"), "export const value = 2;\n");
+	});
+});
+
+test("a red fix round makes no extra reader call", async () => {
+	await withWorld({}, async (world) => {
+		world.script.reviews.push(blocking);
+		world.script.coder.push(writes("export const value = 1.5;\n"), writes("export const value = 0;\n"));
+		world.script.tests.push(green, red());
+		await assert.rejects(() => world.boot().run({ number: 1 }), ProcessRestarted);
+		assert.equal(world.readerCalls.length, 1);
+		const result = await world.boot().run({ number: 1 });
+		assert.equal(result.status, "pull-request");
+		assert.equal(world.readerCalls.length, 1);
+		assert.equal(world.ledger(1).filter((e) => e.step === "review").length, 1);
 	});
 });

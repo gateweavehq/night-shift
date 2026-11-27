@@ -97,7 +97,10 @@ export function planFromLedger(entries, { maxAttempts }) {
 			if (current) current.green = entry;
 		} else if (entry.step === "review") {
 			if (current) {
-				if (entry.round === 2) current.fixed = true;
+				if (entry.round === 2) {
+					current.fixed = true;
+					current.final = entry;
+				}
 				else current.review = entry;
 			}
 		} else if (entry.step === "fix-started") {
@@ -457,12 +460,19 @@ export function createRunner({
 					lesson: `Attempt ${current.attempt}: the saved change for the pull request was missing.`,
 				});
 			}
+			// After a fix round the reader read the final version once more (round 2). When that read failed, the
+			// findings shown are the first read's and say so.
+			const final = current.fixed ? current.final : undefined;
+			const finalRead = final !== undefined && final.readFailed !== true && Array.isArray(final.findings);
+			const shown = finalRead ? { findings: final.findings, notChecked: final.notChecked ?? "" } : review;
 			const status = (finding) => {
 				if (current.fixFailed) return "open";
+				if (finalRead) return undefined;
+				if (current.fixed && final !== undefined) return finding.severity === "blocking" ? "first version, fix attempted" : "first version";
 				if (current.fixed && finding.severity === "blocking") return "fix attempted";
 				return undefined;
 			};
-			const findings = review.findings.map((f) => ({ ...f, ...(status(f) ? { status: status(f) } : {}) }));
+			const findings = shown.findings.map((f) => ({ ...f, ...(status(f) ? { status: status(f) } : {}) }));
 			const title = safe(oneLine(issue.title)).slice(0, TITLE_CHARS) || `Issue ${number}`;
 			// What the coder wrote (the summary and the file names) is private until it is redacted here.
 			const prBody = renderPullRequestBody({
@@ -476,8 +486,9 @@ export function createRunner({
 					attempts: current.attempt,
 					checkpoints: [current.checkpoint, current.green.checkpoint],
 				},
-				reader: { findings, notChecked: review.notChecked },
+				reader: { findings, notChecked: shown.notChecked },
 				fixInterrupted: current.fixInterrupted === true,
+				...(final !== undefined ? { fixRound: { blocking: blockingCount(review), finalRead } } : {}),
 			});
 			// Every commit a run put on the branch, so the branch is recognised as ours. A commit is written to the
 			// ledger before the branch points at it: if the pull request call fails after that, the next run can still
@@ -567,13 +578,40 @@ export function createRunner({
 				files: fixedFiles,
 				summary: fix.summary || firstSummary,
 			});
+			// The reader sees exactly the saved bytes that will be published, once. Whatever it finds, no further fix
+			// round follows. A reader that fails does not stop the pull request: the body says so.
+			const savedFix = await loadSnapshot(snapshotDir(number, 2));
+			if (!savedFix) throw new Error("the saved fix could not be read back, so there is nothing to show the reader");
+			let final;
+			try {
+				await heartbeat.beat();
+				const found = await reader.review({ issue: { title: issue.title, body: issue.body }, diff: await workspace.diffOf(savedFix.files) });
+				const listed = Array.isArray(found?.findings) ? found.findings : [];
+				const blockingTotal = listed.filter((f) => f.severity === "blocking").length;
+				const findings = compactFindings(listed, safe);
+				final = {
+					attempt,
+					round: 2,
+					outcome: "fixed",
+					findings,
+					notChecked: headBytes(safe(found?.notChecked ?? ""), 600),
+					blocking: blockingTotal,
+					...(listed.length > findings.length ? { omitted: listed.length - findings.length } : {}),
+				};
+			} catch (error) {
+				log.warn("the second reader could not read the fixed change", { error });
+				final = { attempt, round: 2, outcome: "fixed", readFailed: true };
+			}
+			await heartbeat.beat();
 			await post(
 				number,
 				"review",
-				{ attempt, round: 2, outcome: "fixed" },
-				"The fix round ran and the tests still pass. The reader did not look at the fixed change.",
+				final,
+				final.readFailed
+					? "The fix round ran and the tests still pass. The second reader could not read the final version."
+					: `The fix round ran and the tests still pass. The second reader read the final version: ${final.findings.length} problem${final.findings.length === 1 ? "" : "s"}, ${final.blocking} of them blocking. It does not approve anything.`,
 			);
-			return openPullRequest({ current: { ...current, fixed: true }, review: current.review });
+			return openPullRequest({ current: { ...current, fixed: true, final }, review: current.review });
 		}
 
 		// The review is saved but the fix round never began. The working copy is opened again from the disk, and

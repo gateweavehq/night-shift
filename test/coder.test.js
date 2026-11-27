@@ -675,3 +675,50 @@ test("the process capture still redacts a secret that spans two chunks inside th
 	const run = await runProcess({ command: "x", args: [], spawn: chunkSpawn([`a ${HEX_SECRET.slice(0, 20)}`, `${HEX_SECRET.slice(20)} b`]), redact });
 	assert.equal(run.stderr, "a [redacted] b");
 });
+
+// ---- the reply must be complete JSON, and the stdout cap must not cut a real reply ----
+
+// A child that prints each chunk of stdout in turn and closes with `code`.
+function stdoutSpawn(chunks, code = 0) {
+	return () => {
+		const child = new EventEmitter();
+		child.stdout = new EventEmitter();
+		child.stderr = new EventEmitter();
+		setImmediate(() => {
+			for (const chunk of chunks) child.stdout.emit("data", chunk);
+			child.emit("close", code, null);
+		});
+		return child;
+	};
+}
+
+const inChunks = (text, size = 64 * 1024) => Array.from({ length: Math.ceil(text.length / size) }, (_, i) => text.slice(i * size, (i + 1) * size));
+const claudeCoder = (spawn) => createCoder({ coder: { kind: "claude-code", model: "m", family: "alpha" } }, { baseUrl, parentEnv: {}, spawn });
+const aTask = { issue: { title: "t", body: "b" }, workdir: "." };
+
+test("a 1,000,010-character reply with is_error true and exit 0 in 64 KiB chunks is a failure", async () => {
+	const empty = JSON.stringify({ is_error: true, result: "" }).length;
+	const reply = JSON.stringify({ is_error: true, result: "x".repeat(1_000_010 - empty) });
+	assert.equal(reply.length, 1_000_010);
+	const run = await claudeCoder(stdoutSpawn(inChunks(reply))).run(aTask);
+	assert.equal(run.ok, false);
+	assert.equal(run.exitCode, 0);
+	// It failed because the reply was read and said so, not because the cap cut it.
+	assert.notEqual(run.detail, "the coder's reply was not complete JSON");
+});
+
+test("a reply cut off in the middle of its JSON is a failure even with exit 0", async () => {
+	const reply = JSON.stringify({ is_error: false, result: "done" });
+	for (const text of [reply.slice(0, reply.length - 3), "", "not json at all", "[]", "null"]) {
+		const run = await claudeCoder(stdoutSpawn([text])).run(aTask);
+		assert.equal(run.ok, false, text);
+		assert.equal(run.detail, "the coder's reply was not complete JSON", text);
+	}
+	// Cut by the cap: a reply over 4 MiB cannot be complete.
+	const huge = JSON.stringify({ is_error: false, result: "x".repeat(4 * 1024 * 1024 + 10) });
+	const capped = await claudeCoder(stdoutSpawn(inChunks(huge))).run(aTask);
+	assert.equal(capped.ok, false);
+	assert.equal(capped.detail, "the coder's reply was not complete JSON");
+	// A complete one still succeeds.
+	assert.equal((await claudeCoder(stdoutSpawn([reply])).run(aTask)).ok, true);
+});

@@ -8,6 +8,9 @@ import { createCodexCoder } from "./codex.js";
 import { createEditLoopCoder } from "./edit-loop.js";
 
 export const DEFAULT_WALL_CLOCK_MS = 15 * 60_000;
+// A reply is one JSON document on stdout. A cap that cuts it would make a finished reply unreadable, so
+// stdout is never capped below this.
+export const MIN_STDOUT_BYTES = 4 * 1024 * 1024;
 
 const ISSUE_OPEN = "<untrusted-issue>";
 const ISSUE_CLOSE = "</untrusted-issue>";
@@ -177,7 +180,7 @@ export function runProcess({ command, args, cwd, env, spawn = nodeSpawn, wallClo
 		// The capture keeps `overlap` characters more than the limit. Redaction runs over all of it, then the
 		// last `overlap` characters go, so a secret the capture stopped inside never leaves a fragment.
 		const overlap = overlapFor(redact);
-		const window = maxOutputBytes + overlap;
+		const limits = { stdout: Math.max(maxOutputBytes, MIN_STDOUT_BYTES), stderr: maxOutputBytes };
 		const cut = { stdout: false, stderr: false };
 		let settled = false;
 		let timedOut = false;
@@ -189,11 +192,11 @@ export function runProcess({ command, args, cwd, env, spawn = nodeSpawn, wallClo
 			if (settled) return;
 			settled = true;
 			clearTimeout(timer);
-			const clean = (text, partial) => boundedRedacted(text, { limit: maxOutputBytes, redact, overlap, side: "head", partial });
-			resolve({ exitCode: null, signal: null, timedOut, durationMs: Date.now() - started, stdout: clean(stdout, cut.stdout), stderr: clean(stderr, cut.stderr), ...extra });
+			const clean = (text, limit, partial) => boundedRedacted(text, { limit, redact, overlap, side: "head", partial });
+			resolve({ exitCode: null, signal: null, timedOut, durationMs: Date.now() - started, stdout: clean(stdout, limits.stdout, cut.stdout), stderr: clean(stderr, limits.stderr, cut.stderr), ...extra });
 		};
 		const keep = (name, current, chunk) => {
-			if (current.length < window) return current + chunk;
+			if (current.length < limits[name] + overlap) return current + chunk;
 			cut[name] = true;
 			return current;
 		};

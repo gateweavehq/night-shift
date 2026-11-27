@@ -2,6 +2,7 @@
 import { redactKeyShapes } from "../log.js";
 import { buildEnv, DEFAULT_WALL_CLOCK_MS, runProcess, tail } from "./index.js";
 
+const NOT_JSON = "the coder's reply was not complete JSON";
 const BASE_TOOLS = ["Read", "Edit", "Write", "Glob", "Grep"];
 
 /**
@@ -42,7 +43,11 @@ export function createClaudeCodeCoder({ model, baseUrl, maxTurns = 40, wallClock
 			} catch {
 				// Not JSON: the process failed or was killed before it printed its result.
 			}
-			const failed = run.timedOut || run.error !== undefined || run.exitCode !== 0 || reply?.is_error === true;
+			// A reply that is cut off or is not one JSON object is a failure even when the exit code says 0.
+			const incomplete = reply === null || typeof reply !== "object" || Array.isArray(reply);
+			if (incomplete) reply = null;
+			const failed = run.timedOut || run.error !== undefined || run.exitCode !== 0 || incomplete || reply?.is_error === true;
+			const quiet = run.error === undefined && run.exitCode === 0 && !run.timedOut;
 			const summary = typeof reply?.result === "string" ? reply.result : "";
 			return {
 				ok: !failed,
@@ -51,7 +56,7 @@ export function createClaudeCodeCoder({ model, baseUrl, maxTurns = 40, wallClock
 				...(run.cleanupFailed ? { cleanupFailed: true } : {}),
 				exitCode: run.exitCode,
 				durationMs: run.durationMs,
-				...(failed ? { detail: tail(redact(run.error ?? run.stderr)) } : {}),
+				...(failed ? { detail: incomplete && quiet ? NOT_JSON : tail(redact(run.error ?? run.stderr)) } : {}),
 			};
 		},
 	};

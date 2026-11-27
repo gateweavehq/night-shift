@@ -75,8 +75,10 @@ function renderFinding(finding) {
  * @param {{ command: string, passed: boolean, durationMs: number, attempts: number, checkpoints: string[] }} input.run
  * @param {{ findings: object[], notChecked: string }} input.reader findings as src/reader.js returns them
  * @param {boolean} [input.fixInterrupted] a restart cut the fix round short, so the findings are left open
+ * @param {{ blocking: number, finalRead: boolean }|null} [input.fixRound] a fix round ran for that many blocking findings of the first
+ *   read. `finalRead: false` means the second reader could not read the final version, so `reader` holds the first read
  */
-export function renderPullRequestBody({ issueNumber, summary, files, run, reader, fixInterrupted = false }) {
+export function renderPullRequestBody({ issueNumber, summary, files, run, reader, fixInterrupted = false, fixRound = null }) {
 	const changed = files.map((file) => `- ${line(file.status, 40)} ${code(file.path)}`);
 	const checkpoints = run.checkpoints?.length ? run.checkpoints.map(code).join(", ") : "none";
 	const findings = reader.findings.length > 0 ? reader.findings.map(renderFinding) : ["The second reader listed no problems."];
@@ -98,11 +100,13 @@ export function renderPullRequestBody({ issueNumber, summary, files, run, reader
 		`- Attempts: ${Number.isInteger(run.attempts) ? run.attempts : line(run.attempts, 10)}`,
 		`- Checkpoints: ${checkpoints}`,
 		...(fixInterrupted ? ["- Fix round interrupted by a restart; findings left open."] : []),
+		...(fixRound ? [`- A fix round ran for ${fixRound.blocking} blocking finding${fixRound.blocking === 1 ? "" : "s"} of the first read.`] : []),
 		"",
 		"## Second reader's findings (not an approval)",
 		"",
 		"A model of another family read the issue and the diff. It lists problems. It does not decide anything: please read the diff yourself.",
 		"",
+		...(fixRound && !fixRound.finalRead ? ["The second reader could not read the final version. The findings below are about the first version.", ""] : []),
 		...findings,
 		"",
 		`Not checked: ${notChecked || "nothing stated."}`,
