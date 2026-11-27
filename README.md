@@ -97,8 +97,8 @@ and so are your own. The GitHub OAuth grant covers your whole account, so narrow
 
 Each connector's access policy names the sprite label `night-shift`, and Night Shift's Sprite carries
 that label. For the GitHub connector, also set an endpoint allow-list through the Sprites API, so the
-agent can touch this one repository and not its hooks, keys, collaborators, or Actions secrets and
-variables:
+agent can touch this one repository and not its hooks, keys, collaborators or Actions settings. Night
+Shift calls no Actions endpoint, so the whole Actions API is blocked:
 
 ```json
 {
@@ -109,8 +109,7 @@ variables:
       "/repos/OWNER/REPO/hooks", "/repos/OWNER/REPO/hooks/*",
       "/repos/OWNER/REPO/keys", "/repos/OWNER/REPO/keys/*",
       "/repos/OWNER/REPO/collaborators", "/repos/OWNER/REPO/collaborators/*",
-      "/repos/OWNER/REPO/actions/secrets", "/repos/OWNER/REPO/actions/secrets/*",
-      "/repos/OWNER/REPO/actions/variables", "/repos/OWNER/REPO/actions/variables/*"
+      "/repos/OWNER/REPO/actions", "/repos/OWNER/REPO/actions/*"
     ]
   }
 }
