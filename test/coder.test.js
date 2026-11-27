@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn as nodeSpawn } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
@@ -426,9 +426,9 @@ const failingTaskkill = async () => ({ code: 1, out: "ERROR: The process with PI
 // has started its helper, so a slow start under load cannot make a test read a pid file that is not there yet.
 const taskkillAfterHelperStarted = (dir, answer) => async (pid) => {
 	const file = join(dir, ".fake-grandchild-pid");
-	for (let waited = 0; !existsSync(file) && waited < 20_000; waited += 25) await new Promise((resolve) => setTimeout(resolve, 25));
-	// The helper's pid is written right after it starts; give the write a moment to finish.
-	await new Promise((resolve) => setTimeout(resolve, 50));
+	// The file appears empty before the pid is written into it, so wait for the digits, not for the file.
+	const written = () => existsSync(file) && /^\d+$/.test(readFileSync(file, "utf8").trim());
+	for (let waited = 0; !written() && waited < 20_000; waited += 25) await new Promise((resolve) => setTimeout(resolve, 25));
 	return typeof answer === "function" ? answer(pid) : answer;
 };
 
@@ -529,16 +529,18 @@ test("exit 128 with a root that has exited is unconfirmed cleanup for either way
 		dead,
 		{ pid: dead.pid, exitCode: null, signalCode: "SIGKILL", kill() {} },
 		{ pid: dead.pid, exitCode: 1, signalCode: null, kill() {} },
+		// taskkill answered before Node delivered the exit event: 128 alone says the root is gone.
+		{ pid: dead.pid, exitCode: null, signalCode: null, kill() {} },
 	];
 	for (const child of shapes) {
 		const outcome = await killTreeDetailed(child, { platform: "win32", taskkill: noSuchProcess, waitMs: 500 });
 		assert.equal(outcome.stopped, false);
 		assert.match(outcome.detail, /root process had exited.*descendants could not be verified/);
 	}
-	// A root that is still running when taskkill finds nothing gets the general message.
+	// Any other failure of taskkill says nothing about the root, so it gets the general message.
 	const running = nodeSpawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
 	try {
-		const outcome = await killTreeDetailed({ pid: running.pid, exitCode: null, signalCode: null, kill() {} }, { platform: "win32", taskkill: noSuchProcess, waitMs: 200 });
+		const outcome = await killTreeDetailed({ pid: running.pid, exitCode: null, signalCode: null, kill() {} }, { platform: "win32", taskkill: async () => ({ code: 1, out: "" }), waitMs: 200 });
 		assert.equal(outcome.stopped, false);
 		assert.match(outcome.detail, /could not be stopped/);
 	} finally {

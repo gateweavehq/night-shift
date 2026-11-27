@@ -86,13 +86,14 @@ export async function commitAndOpenPullRequest({ gateway, repo, issueNumber, bas
 
 	if (new Set(prepared.map((file) => file.path)).size !== prepared.length) throw new CommitError("the same path is listed twice");
 
-	// The pull request must be ours: this exact repository, head and base.
+	// The pull request must be ours: this repository, head and base. Owner and repository names are
+	// case-insensitive on GitHub; ref names are case-sensitive and compared exactly.
 	const owner = repo.split("/")[0];
 	const listOpen = async () => {
 		const open = await github("GET", `/pulls?state=open&head=${owner}:${branch}`);
 		return Array.isArray(open) ? open : [];
 	};
-	const isOurs = (pull) => pull?.head?.ref === branch && pull.head.repo?.full_name === repo && pull.base?.ref === base;
+	const isOurs = (pull) => pull?.head?.ref === branch && pull.head.repo?.full_name?.toLowerCase() === repo.toLowerCase() && pull.base?.ref === base;
 
 	// Look at the branch before anything is uploaded, so a refusal leaves nothing behind. An existing
 	// branch is reused only when its head is a commit this run made, as the caller recorded it. Having

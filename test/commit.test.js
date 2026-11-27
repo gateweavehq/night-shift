@@ -321,3 +321,20 @@ test("a symbolic link is one blob holding the target bytes and a tree entry with
 	assert.equal(Buffer.from(blobs[0].body.content, "base64").toString(), "../releases/v2");
 	assert.deepEqual(gateway.calls.find((call) => call.path.endsWith("/git/trees")).body.tree, [{ path: "docs/latest", mode: "120000", type: "blob", sha: "blob-1" }]);
 });
+
+test("owner and repository names are compared without regard to case, ref names exactly", async () => {
+	const mixed = ourPull({ head: { ref: "night-shift/issue-5", repo: { full_name: "O/R" } } });
+	// A pull request that reports the repository in another case is ours: the branch may move and the pull request is reused.
+	const moved = fakeGithub({ refHead: "old-head", pulls: [mixed] });
+	await assert.doesNotReject(commitAndOpenPullRequest(input(moved, { ownedCommits: ["old-head"], baseTree: "base-tree" })));
+	assert.ok(moved.calls.some((call) => call.method === "PATCH" && call.path.includes("/git/refs/")));
+
+	const reused = fakeGithub({ pullReply: DUPLICATE, pulls: [mixed] });
+	assert.equal((await commitAndOpenPullRequest(input(reused))).pullNumber, 7);
+
+	// Ref names stay case-sensitive.
+	for (const other of [{ head: { ref: "Night-Shift/issue-5", repo: { full_name: "o/r" } } }, { base: { ref: "Main" } }]) {
+		const gateway = fakeGithub({ pullReply: DUPLICATE, pulls: [ourPull(other)] });
+		await assert.rejects(commitAndOpenPullRequest(input(gateway)), /POST \/pulls failed with status 422/);
+	}
+});
