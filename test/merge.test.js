@@ -79,6 +79,20 @@ test("/close without a reason records a generic lesson", async () => {
 	assert.equal(declined.lesson, "The owner declined the pull request for issue #5 and gave no reason.");
 });
 
+test("/close keeps a reason's own sentence end and adds a period only when it has none", async () => {
+	for (const [typed, lesson] of [
+		["the demo uses fresh issues.", "The owner declined the pull request for issue #5: the demo uses fresh issues."],
+		["not like this!", "The owner declined the pull request for issue #5: not like this!"],
+		["why this?", "The owner declined the pull request for issue #5: why this?"],
+		["too thin", "The owner declined the pull request for issue #5: too thin."],
+	]) {
+		const { gateway, build } = await asked();
+		assert.equal((await build().onIssueComment(commentEvent(`/close ${typed}`))).result, "closed");
+		const declined = readLedger(gateway.commentsOn(5), { login: "owner" }).find((e) => e.step === "declined");
+		assert.equal(declined.lesson, lesson);
+	}
+});
+
 test("a branch of a fork is left alone", async () => {
 	const { gateway, build } = await asked();
 	gateway.state.pulls.get(7).head.repo.full_name = "someone/fork";

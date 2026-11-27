@@ -1,3 +1,18 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/logo-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/logo-light.svg">
+    <img alt="Night Shift" src="docs/assets/logo-light.svg" height="72">
+  </picture>
+</p>
+
+<p align="center">A coding agent that works your issues at night and asks before it merges.</p>
+
+<p align="center">
+  <a href="https://github.com/gateweavehq/night-shift/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/gateweavehq/night-shift/actions/workflows/ci.yml/badge.svg?branch=main"></a>
+  <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-blue.svg"></a>
+</p>
+
 # Night Shift
 
 Night Shift is a personal coding agent that sleeps on a [Fly.io Sprite](https://sprites.dev), wakes when
@@ -264,6 +279,10 @@ npm test
 
 The tests use fakes only: no Sprite, no network, no keys. See `AGENTS.md` for the layout and the
 contracts between modules.
+
+## Author
+
+Yiğit Tanrıverdi ([@xgame92](https://github.com/xgame92))
 
 ## License
 
