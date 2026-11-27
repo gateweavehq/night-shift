@@ -1,6 +1,7 @@
 // The Sprite adapter: checkpoints through the `sprite-env` CLI, tasks through the management socket.
 // Both are injected, so the module runs on any machine with fakes.
 import { execFile } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import http from "node:http";
 
 export class SpriteEnvError extends Error {
@@ -63,65 +64,6 @@ function idNumber(id) {
 function describe(result) {
 	const text = (result.stderr || result.stdout || "").trim();
 	return text === "" ? `exit code ${result.code}` : text.slice(-500);
-}
-
-function escapeRegExp(text) {
-	return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
-
-// The lines that report the new checkpoint, tried in this order. Each names the id by its place in
-// the sentence, never as "any v<digits> token": the CLI may echo the comment, and a comment can
-// look like an id ("v1", "v12").
-const CREATED_PATTERNS = [
-	/\b(?:created|saved)\b(?:\s+(?:new\s+)?checkpoint)?\s*(?:id)?\s*[:=]?\s*(v\d+)\b/i,
-	/\bcheckpoint\s+(?:id\s*[:=]?\s*)?(v\d+)\s+(?:was\s+)?(?:created|saved)\b/i,
-	/^\s*(?:checkpoint\s+)?(?:id|name)\s*[:=]\s*["']?(v\d+)["']?\s*$/i,
-];
-
-function createdIdFromJson(text) {
-	const trimmed = text.trim();
-	if (!trimmed.startsWith("{")) return null;
-	try {
-		const parsed = JSON.parse(trimmed);
-		const id = parsed?.id ?? parsed?.checkpoint_id ?? parsed?.checkpoint?.id;
-		return typeof id === "string" && ID.test(id) ? id : null;
-	} catch {
-		return null;
-	}
-}
-
-function createdIdFromLines(output, comment) {
-	for (const line of output.split(/\r?\n/)) {
-		for (const pattern of CREATED_PATTERNS) {
-			const found = pattern.exec(line);
-			if (found) return found[1];
-		}
-		// A line that holds nothing but an id, unless that is the comment echoed on its own line.
-		const bare = /^\s*(v\d+)\s*$/.exec(line);
-		if (bare && bare[1] !== comment.trim()) return bare[1];
-	}
-	return null;
-}
-
-/**
- * The id a `checkpoints create` call reported. The echoed comment is blanked out first, so a comment
- * such as "created v99" cannot pass for the result; if that leaves no result line (the comment is
- * "v12" and the line reads "Checkpoint created: v12"), the raw output is read as it is. Returns null
- * when the output reports no id.
- */
-function readCreatedId(stdout, stderr, comment) {
-	for (const text of [stdout, stderr]) {
-		const fromJson = createdIdFromJson(text);
-		if (fromJson !== null) return fromJson;
-	}
-	const raw = `${stdout}\n${stderr}`;
-	let masked = raw;
-	for (const echoed of new Set([comment, comment.trim()])) {
-		const before = /^\w/.test(echoed) ? "(?<!\w)" : "";
-		const after = /\w$/.test(echoed) ? "(?!\w)" : "";
-		masked = masked.replace(new RegExp(`${before}${escapeRegExp(echoed)}${after}`, "g"), " ");
-	}
-	return createdIdFromLines(masked, comment) ?? createdIdFromLines(raw, comment);
 }
 
 function parseCheckpointList(text) {
@@ -188,19 +130,21 @@ export function createSpriteEnv({ run = defaultRun, socket = defaultSocket, comm
 	}
 
 	async function checkpoint(comment) {
-		if (typeof comment !== "string" || comment.trim() === "") throw new SpriteEnvError("a checkpoint needs a comment");
-		const { stdout, stderr } = await cli(["checkpoints", "create", "--comment", comment]);
-		const created = readCreatedId(stdout, stderr, comment);
-		if (created !== null) return created;
-		// The output named no id, so take the newest checkpoint that carries our comment.
-		// An exact match beats a newer near match: a list may print a separator in front of the comment
-		// ("- retry"), and a later checkpoint with that comment must not win over the real one.
+		if (typeof comment !== "string" || comment === "" || comment !== comment.trim() || /[\r\n]/.test(comment)) {
+			throw new SpriteEnvError("a checkpoint comment must be one line, not empty, with no leading or trailing whitespace");
+		}
+		// The format of the create output is not known until a real Sprite prints it, so the id is never
+		// read from it. A random tag makes the comment unique, and the list tells us which checkpoint it is.
+		const tagged = `${comment} [${randomBytes(4).toString("hex")}]`;
+		const created = await cli(["checkpoints", "create", "--comment", tagged]);
 		const rows = await listCheckpoints();
-		const wanted = comment.trim();
-		const exact = rows.filter((row) => row.comment === comment || row.comment === wanted);
-		const near = rows.filter((row) => row.comment.replace(/^[-|:,]\s+/, "") === wanted);
-		const matches = exact.length > 0 ? exact : near;
-		if (matches.length === 0) throw new SpriteEnvError("the checkpoint was created but its id could not be found");
+		// listCheckpoints sorts oldest first, so the last exact match is the newest. No trimming: the
+		// comment must equal what we sent.
+		const matches = rows.filter((row) => row.comment === tagged);
+		if (matches.length === 0) {
+			const output = `${created.stdout}${created.stderr}`.trim().slice(0, 500);
+			throw new SpriteEnvError(`the checkpoint was created but its id could not be found in the list. Create output: ${output}`);
+		}
 		return matches[matches.length - 1].id;
 	}
 
