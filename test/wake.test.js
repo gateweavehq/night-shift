@@ -171,6 +171,46 @@ test("a restore that returns while the hold is taken gets a 503, starts nothing 
 	}
 });
 
+test("a delivery is recorded and started in one step, so a restore cannot come between the two", async () => {
+	let halted = false;
+	const ids = new Set();
+	// The record queues the restore's return, so it lands right after the record, before anything that waits.
+	const deliveries = {
+		has: (id) => ids.has(id),
+		add(id) {
+			ids.add(id);
+			Promise.resolve().then(() => {
+				halted = true;
+			});
+		},
+		size: () => ids.size,
+	};
+	const enqueued = [];
+	const queue = {
+		enqueue(number) {
+			enqueued.push({ number, halted });
+			return true;
+		},
+		idle: () => Promise.resolve(),
+	};
+	const handler = createWebhookHandler({
+		secret: SECRET,
+		label: "night-shift",
+		repo: REPO,
+		queue,
+		log: createLog({ write: () => {} }),
+		deliveries,
+		halted: () => halted,
+		wake: { hold: async () => async () => {} },
+	});
+	const rawBody = Buffer.from(JSON.stringify(labeled(5)));
+	const headers = { "x-github-event": "issues", "x-github-delivery": "d-race", "x-hub-signature-256": sign(SECRET, rawBody) };
+	const answer = await handler.handle({ headers, rawBody });
+	assert.equal(answer.status, 202);
+	assert.deepEqual(enqueued, [{ number: 5, halted: false }], "the issue was queued before the restore returned");
+	assert.equal(ids.has("d-race"), true);
+});
+
 test("the task ends after the queued job finishes", async () => {
 	const t = await setup();
 	try {

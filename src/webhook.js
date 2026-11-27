@@ -106,25 +106,6 @@ export function createWebhookHandler({ secret, label, repo, queue, onComment = a
 	// come again, and a copy that arrives while they wait is still a repeat.
 	const taking = new Set();
 
-	// Takes the hold, then looks at `halted` again: a restore may have returned while the hold was taken. Gives
-	// the release, or null after a restore, with the hold given back and the delivery left unrecorded.
-	async function holdFor(deliveryId) {
-		if (deliveryId) taking.add(deliveryId);
-		let release;
-		try {
-			release = await wake.hold();
-		} finally {
-			if (deliveryId) taking.delete(deliveryId);
-		}
-		if (halted()) {
-			await release();
-			log.info("webhook not taken: this process is about to restart", { delivery: deliveryId });
-			return null;
-		}
-		if (deliveryId) seen.add(deliveryId);
-		return release;
-	}
-
 	// headers: lower-case names, as node:http gives them. rawBody: the Buffer as it arrived.
 	async function handle({ headers, rawBody }) {
 		if (!verifySignature(secret, rawBody, first(headers["x-hub-signature-256"]))) {
@@ -150,8 +131,22 @@ export function createWebhookHandler({ secret, label, repo, queue, onComment = a
 			if (deliveryId) seen.add(deliveryId);
 			return response;
 		}
-		const release = await holdFor(deliveryId);
-		if (!release) return { status: 503, body: { error: "restarting" } };
+		if (deliveryId) taking.add(deliveryId);
+		let release;
+		try {
+			release = await wake.hold();
+		} finally {
+			if (deliveryId) taking.delete(deliveryId);
+		}
+		// From here to `start` nothing waits. A restore may have returned while the hold was taken, but none can return
+		// between this look at `halted`, the record and the start, and no copy of this delivery can slip in between the
+		// end of `taking` and the record.
+		if (halted()) {
+			log.info("webhook not taken: this process is about to restart", { delivery: deliveryId });
+			await release();
+			return { status: 503, body: { error: "restarting" } };
+		}
+		if (deliveryId) seen.add(deliveryId);
 		start(release);
 		return response;
 	}
