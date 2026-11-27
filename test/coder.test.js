@@ -5,7 +5,7 @@ import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promis
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { after, before, test } from "node:test";
-import { buildEnv, buildPrompt, createCoder, killTree, runProcess, taskkill } from "../src/coder/index.js";
+import { buildEnv, buildPrompt, createCoder, killTree, killTreeDetailed, runProcess, taskkill } from "../src/coder/index.js";
 import { resolveInside } from "../src/coder/edit-loop.js";
 import { createModelClient } from "../src/models.js";
 import { chatReply, createScriptedGateway } from "./fakes/scripted-gateway.js";
@@ -422,12 +422,22 @@ test("a link inside the repository to Git metadata is refused for reads and writ
 // tree is not known to be gone. Both a failing program and a missing one must be reported.
 const failingTaskkill = async () => ({ code: 1, out: "ERROR: The process with PID 1 could not be terminated.\nReason: Access is denied.\n" });
 
+// A fake taskkill for a run in `dir`. It runs when the time limit fires and first waits until the fake agent
+// has started its helper, so a slow start under load cannot make a test read a pid file that is not there yet.
+const taskkillAfterHelperStarted = (dir, answer) => async (pid) => {
+	const file = join(dir, ".fake-grandchild-pid");
+	for (let waited = 0; !existsSync(file) && waited < 20_000; waited += 25) await new Promise((resolve) => setTimeout(resolve, 25));
+	// The helper's pid is written right after it starts; give the write a moment to finish.
+	await new Promise((resolve) => setTimeout(resolve, 50));
+	return typeof answer === "function" ? answer(pid) : answer;
+};
+
 test("a failed tree kill is reported as a cleanup failure, never as a clean timeout, and the coder says so", async () => {
-	for (const kill of [failingTaskkill, async () => ({ code: null, out: "" })]) {
+	for (const answer of [await failingTaskkill(), { code: null, out: "" }]) {
 		const dir = await workdir();
 		let grandchild;
 		try {
-			const coder = createCoder(claudeConfig, { baseUrl, parentEnv: parentEnv(), spawn: spawnFromPath, wallClockMs: 4000, platform: "win32", taskkill: kill });
+			const coder = createCoder(claudeConfig, { baseUrl, parentEnv: parentEnv(), spawn: spawnFromPath, wallClockMs: 1500, platform: "win32", taskkill: taskkillAfterHelperStarted(dir, answer) });
 			const result = await coder.run({ issue: { ...issue, title: "SPAWN-GRANDCHILD" }, workdir: dir });
 
 			grandchild = Number(await readFile(join(dir, ".fake-grandchild-pid"), "utf8"));
@@ -488,14 +498,14 @@ test("taskkill exit 128 after a timeout is unconfirmed cleanup: the root had exi
 	const dir = await workdir();
 	let grandchild;
 	// A fake taskkill that finds nothing: the root has already died by the time it runs.
-	const rootAlreadyGone = async (pid) => {
+	const rootAlreadyGone = taskkillAfterHelperStarted(dir, async (pid) => {
 		process.kill(pid, "SIGKILL");
 		while (isAlive(pid)) await new Promise((resolve) => setTimeout(resolve, 20));
 		await new Promise((resolve) => setTimeout(resolve, 200));
 		return { code: 128, out: `ERROR: The process "${pid}" not found.\n` };
-	};
+	});
 	try {
-		const coder = createCoder(claudeConfig, { baseUrl, parentEnv: parentEnv(), spawn: spawnFromPath, wallClockMs: 4000, platform: "win32", taskkill: rootAlreadyGone });
+		const coder = createCoder(claudeConfig, { baseUrl, parentEnv: parentEnv(), spawn: spawnFromPath, wallClockMs: 1500, platform: "win32", taskkill: rootAlreadyGone });
 		const result = await coder.run({ issue: { ...issue, title: "SPAWN-GRANDCHILD" }, workdir: dir });
 		grandchild = Number(await readFile(join(dir, ".fake-grandchild-pid"), "utf8"));
 		assert.equal(result.ok, false);
@@ -505,5 +515,33 @@ test("taskkill exit 128 after a timeout is unconfirmed cleanup: the root had exi
 	} finally {
 		if (grandchild && isAlive(grandchild)) process.kill(grandchild, "SIGKILL");
 		await rm(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+	}
+});
+
+// A child ended by a signal has exitCode null and a signalCode on Linux; on Windows it has an exit code.
+// Both mean the root has exited, whatever the OS the test runs on.
+test("exit 128 with a root that has exited is unconfirmed cleanup for either way a child can end", async () => {
+	const dead = nodeSpawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+	dead.kill("SIGKILL");
+	await new Promise((resolve) => dead.once("exit", resolve));
+	const noSuchProcess = async () => ({ code: 128, out: "" });
+	const shapes = [
+		dead,
+		{ pid: dead.pid, exitCode: null, signalCode: "SIGKILL", kill() {} },
+		{ pid: dead.pid, exitCode: 1, signalCode: null, kill() {} },
+	];
+	for (const child of shapes) {
+		const outcome = await killTreeDetailed(child, { platform: "win32", taskkill: noSuchProcess, waitMs: 500 });
+		assert.equal(outcome.stopped, false);
+		assert.match(outcome.detail, /root process had exited.*descendants could not be verified/);
+	}
+	// A root that is still running when taskkill finds nothing gets the general message.
+	const running = nodeSpawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+	try {
+		const outcome = await killTreeDetailed({ pid: running.pid, exitCode: null, signalCode: null, kill() {} }, { platform: "win32", taskkill: noSuchProcess, waitMs: 200 });
+		assert.equal(outcome.stopped, false);
+		assert.match(outcome.detail, /could not be stopped/);
+	} finally {
+		running.kill("SIGKILL");
 	}
 });

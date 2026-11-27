@@ -129,7 +129,9 @@ export async function killTreeDetailed(child, { waitMs = STOP_WAIT_MS, platform 
 			result = { code: null, out: "" };
 		}
 		const treeEnded = result.code === 0;
-		const rootExited = result.code === 128 && child.exitCode !== null && child.exitCode !== undefined;
+		// A child ended by a signal has no exit code on Linux, only a signal name.
+		const exited = (child.exitCode ?? null) !== null || (child.signalCode ?? null) !== null;
+		const rootExited = result.code === 128 && exited;
 		const pids = new Set([pid]);
 		// Each line names the ended process first and its parent after it: "PID 12 (child process of PID 7)".
 		for (const row of String(result.out).split(/\r?\n/)) {
