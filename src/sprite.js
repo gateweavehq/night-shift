@@ -1,0 +1,183 @@
+// The Sprite adapter: checkpoints through the `sprite-env` CLI, tasks through the management socket.
+// Both are injected, so the module runs on any machine with fakes.
+import { execFile } from "node:child_process";
+import http from "node:http";
+
+export class SpriteEnvError extends Error {
+	constructor(message) {
+		super(message);
+		this.name = "SpriteEnvError";
+	}
+}
+
+const ID = /^v\d+$/;
+const ID_IN_TEXT = /\bv(\d+)\b/g;
+const DATE_IN_TEXT = /\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?/;
+
+/** Runs a command without a shell. Resolves with the exit code instead of rejecting on a non-zero one. */
+export function defaultRun(file, args, options = {}) {
+	return new Promise((resolve, reject) => {
+		execFile(file, args, { encoding: "utf8", maxBuffer: 8 * 1024 * 1024, windowsHide: true, ...options }, (error, stdout, stderr) => {
+			if (error && typeof error.code !== "number") {
+				reject(new SpriteEnvError(`could not run ${file}: ${error.message}`));
+				return;
+			}
+			resolve({ code: error ? error.code : 0, stdout: String(stdout), stderr: String(stderr) });
+		});
+	});
+}
+
+/** Talks plain HTTP/JSON to the management socket. Resolves with { status, data }. */
+export function defaultSocket({ method, path, body }, { socketPath = "/.sprite/api.sock", timeoutMs = 15_000 } = {}) {
+	return new Promise((resolve, reject) => {
+		const payload = body === undefined ? undefined : JSON.stringify(body);
+		const headers = { Host: "sprite" };
+		if (payload !== undefined) {
+			headers["Content-Type"] = "application/json";
+			headers["Content-Length"] = Buffer.byteLength(payload);
+		}
+		const req = http.request({ socketPath, method, path, headers, timeout: timeoutMs }, (res) => {
+			const chunks = [];
+			res.on("data", (chunk) => chunks.push(chunk));
+			res.on("end", () => {
+				const text = Buffer.concat(chunks).toString("utf8");
+				let data = text;
+				try {
+					data = text === "" ? null : JSON.parse(text);
+				} catch {
+					// Keep the text: an error page is still worth showing.
+				}
+				resolve({ status: res.statusCode ?? 0, data });
+			});
+		});
+		req.on("timeout", () => req.destroy(new Error("the management socket timed out")));
+		req.on("error", reject);
+		if (payload !== undefined) req.write(payload);
+		req.end();
+	});
+}
+
+function idNumber(id) {
+	return Number(String(id).slice(1));
+}
+
+function describe(result) {
+	const text = (result.stderr || result.stdout || "").trim();
+	return text === "" ? `exit code ${result.code}` : text.slice(-500);
+}
+
+function parseCheckpointList(text) {
+	const trimmed = text.trim();
+	if (trimmed === "") return [];
+	if (trimmed.startsWith("[") || trimmed.startsWith("{")) {
+		const parsed = JSON.parse(trimmed);
+		const rows = Array.isArray(parsed) ? parsed : (parsed.checkpoints ?? []);
+		return rows
+			.map((row) => ({
+				id: String(row.id ?? row.checkpoint_id ?? row.name ?? ""),
+				comment: String(row.comment ?? ""),
+				createdAt: String(row.createdAt ?? row.created_at ?? row.created ?? ""),
+			}))
+			.filter((row) => ID.test(row.id));
+	}
+	// Plain text: one checkpoint per line, with the id first. The exact layout is not documented,
+	// so read it loosely.
+	const rows = [];
+	for (const line of trimmed.split(/\r?\n/)) {
+		const anchored = /^\s*(?:[*-]\s+)?(v\d+)\b/.exec(line);
+		const id = anchored ? anchored[1] : (/\b(v\d+)\b/.exec(line)?.[1] ?? null);
+		if (!id) continue;
+		const date = DATE_IN_TEXT.exec(line)?.[0] ?? "";
+		let rest = line.replace(id, " ");
+		if (date) rest = rest.replace(date, " ");
+		const comment = rest.replace(/^[\s|:,-]+|[\s|:,-]+$/g, "").replace(/^(["'])(.*)\1$/, "$2");
+		rows.push({ id, comment, createdAt: date });
+	}
+	return rows;
+}
+
+/**
+ * @param {object} [deps]
+ * @param {(file: string, args: string[]) => Promise<{code: number, stdout: string, stderr: string}>} [deps.run]
+ * @param {(request: {method: string, path: string, body?: object}) => Promise<{status: number, data: any}>} [deps.socket]
+ * @param {string} [deps.command] the CLI to run
+ * @param {string} [deps.defaultExpire] how long a task holds the Sprite when no expiry is given
+ */
+export function createSpriteEnv({ run = defaultRun, socket = defaultSocket, command = "sprite-env", defaultExpire = "5m" } = {}) {
+	const expiries = new Map();
+
+	async function cli(args) {
+		const result = await run(command, args);
+		if (result.code !== 0) throw new SpriteEnvError(`${command} ${args.slice(0, 2).join(" ")} failed: ${describe(result)}`);
+		return result;
+	}
+
+	async function listCheckpoints() {
+		const { stdout } = await cli(["checkpoints", "list"]);
+		let rows;
+		try {
+			rows = parseCheckpointList(stdout);
+		} catch (error) {
+			throw new SpriteEnvError(`could not read the checkpoint list: ${error.message}`);
+		}
+		return rows.sort((a, b) => idNumber(a.id) - idNumber(b.id));
+	}
+
+	async function checkpoint(comment) {
+		if (typeof comment !== "string" || comment.trim() === "") throw new SpriteEnvError("a checkpoint needs a comment");
+		const { stdout, stderr } = await cli(["checkpoints", "create", "--comment", comment]);
+		// The CLI may echo the comment, and a comment can hold text like "v2": look past it.
+		const output = `${stdout}\n${stderr}`.split(comment).join(" ");
+		const found = [...output.matchAll(ID_IN_TEXT)];
+		if (found.length > 0) return `v${found[found.length - 1][1]}`;
+		// The output named no id, so take the newest checkpoint that carries our comment.
+		const matches = (await listCheckpoints()).filter((row) => row.comment === comment || row.comment === comment.trim());
+		if (matches.length === 0) throw new SpriteEnvError("the checkpoint was created but its id could not be found");
+		return matches[matches.length - 1].id;
+	}
+
+	async function restore(id) {
+		if (typeof id !== "string" || !ID.test(id)) throw new SpriteEnvError(`not a checkpoint id: ${String(id)}`);
+		// On a real Sprite the process is killed during this call.
+		await cli(["checkpoints", "restore", id]);
+	}
+
+	async function taskCall(method, path, body, { allowMissing = false } = {}) {
+		const { status, data } = await socket({ method, path, ...(body === undefined ? {} : { body }) });
+		if (status === 404 && allowMissing) return;
+		if (status < 200 || status >= 300) {
+			const detail = typeof data === "string" ? data : JSON.stringify(data ?? "");
+			throw new SpriteEnvError(`tasks API ${method} ${path} answered ${status}: ${detail.slice(0, 300)}`);
+		}
+	}
+
+	function taskName(name) {
+		if (typeof name !== "string" || !/^[\w.-]+$/.test(name)) throw new SpriteEnvError(`not a valid task name: ${String(name)}`);
+		return name;
+	}
+
+	return {
+		checkpoint,
+		restore,
+		listCheckpoints,
+		task: {
+			async start(name, expire = defaultExpire) {
+				taskName(name);
+				await taskCall("POST", "/v1/tasks", { name, expire });
+				expiries.set(name, expire);
+			},
+			async refresh(name, expire) {
+				taskName(name);
+				const next = expire ?? expiries.get(name) ?? defaultExpire;
+				await taskCall("PUT", `/v1/tasks/${name}`, { expire: next });
+				expiries.set(name, next);
+			},
+			async end(name) {
+				taskName(name);
+				expiries.delete(name);
+				// A task that already expired is already ended.
+				await taskCall("DELETE", `/v1/tasks/${name}`, undefined, { allowMissing: true });
+			},
+		},
+	};
+}
