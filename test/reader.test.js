@@ -151,3 +151,12 @@ test("a phrase split by a line break or other whitespace is found, asked for aga
 	assert.equal(result.findings[0].claim, "[removed]");
 	assert.equal(result.notChecked, "[removed]");
 });
+
+test("the words guard catches spellings with markup or punctuation inside", () => {
+	for (const text of ["LG*TM", "L.G.T.M", "l_g_t_m", "app`rove", "looks*good", "ready-to-merge", "LG\u00adTM"]) {
+		assert.equal(hasBannedWords(text), true, text);
+		assert.equal(hasBannedWords(stripBannedWords(text)), false, text);
+	}
+	assert.equal(hasBannedWords("a logistics team"), false);
+	assert.equal(hasBannedWords("the proof of the approach"), false);
+});

@@ -5,7 +5,7 @@ import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promis
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { after, before, test } from "node:test";
-import { buildEnv, buildPrompt, createCoder, runProcess } from "../src/coder/index.js";
+import { buildEnv, buildPrompt, createCoder, killTree, runProcess, taskkill } from "../src/coder/index.js";
 import { resolveInside } from "../src/coder/edit-loop.js";
 import { createModelClient } from "../src/models.js";
 import { chatReply, createScriptedGateway } from "./fakes/scripted-gateway.js";
@@ -415,5 +415,69 @@ test("a link inside the repository to Git metadata is refused for reads and writ
 		assert.equal(await readFile(join(dir, "hello.txt"), "utf8"), "original\n");
 	} finally {
 		await rm(dir, { recursive: true, force: true });
+	}
+});
+
+// taskkill can fail (Access denied) while the process it was asked about is still running, so the
+// tree is not known to be gone. Both a failing program and a missing one must be reported.
+const failingTaskkill = async () => ({ code: 1, out: "ERROR: The process with PID 1 could not be terminated.\nReason: Access is denied.\n" });
+
+test("a failed tree kill is reported as a cleanup failure, never as a clean timeout, and the coder says so", async () => {
+	for (const kill of [failingTaskkill, async () => ({ code: null, out: "" })]) {
+		const dir = await workdir();
+		let grandchild;
+		try {
+			const coder = createCoder(claudeConfig, { baseUrl, parentEnv: parentEnv(), spawn: spawnFromPath, wallClockMs: 4000, platform: "win32", taskkill: kill });
+			const result = await coder.run({ issue: { ...issue, title: "SPAWN-GRANDCHILD" }, workdir: dir });
+
+			grandchild = Number(await readFile(join(dir, ".fake-grandchild-pid"), "utf8"));
+			assert.equal(result.ok, false);
+			assert.equal(result.timedOut, true);
+			assert.equal(result.cleanupFailed, true);
+			assert.match(result.detail, /could not be stopped.*may still be running/);
+			// The fake taskkill did nothing, so the process the coder started is still there: the report is true.
+			assert.equal(isAlive(grandchild), true);
+		} finally {
+			if (grandchild && isAlive(grandchild)) process.kill(grandchild, "SIGKILL");
+			await rm(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+		}
+	}
+});
+
+test("runProcess reports a failed tree kill too, and a good one stays clean", async () => {
+	const dir = await workdir();
+	const hang = { command: process.execPath, args: ["-e", "setInterval(() => {}, 1000)"], cwd: dir, env: parentEnv(), wallClockMs: 300, platform: "win32" };
+	try {
+		const failed = await runProcess({ ...hang, taskkill: failingTaskkill });
+		assert.equal(failed.timedOut, true);
+		assert.equal(failed.cleanupFailed, true);
+		assert.match(failed.error, /could not be stopped/);
+
+		const clean = await runProcess({ ...hang, taskkill: async () => ({ code: 0, out: "" }) });
+		assert.equal(clean.timedOut, true);
+		assert.equal(clean.cleanupFailed, undefined);
+		assert.equal(clean.error, undefined);
+	} finally {
+		await rm(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+	}
+});
+
+test("killTree on Windows needs taskkill to succeed: a missing program or a failing one is a failure", async () => {
+	const start = () => nodeSpawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+	// A program that is not there: the real taskkill wrapper must say it could not start.
+	assert.equal((await taskkill(process.pid, "no-such-taskkill-program")).code, null);
+
+	for (const [run, expected] of [
+		[failingTaskkill, false],
+		[async () => ({ code: null, out: "" }), false],
+		[async () => ({ code: 0, out: "" }), true],
+		[async () => { throw new Error("spawn failed"); }, false],
+	]) {
+		const child = start();
+		try {
+			assert.equal(await killTree(child, { platform: "win32", taskkill: run, waitMs: 2000 }), expected);
+		} finally {
+			child.kill("SIGKILL");
+		}
 	}
 });

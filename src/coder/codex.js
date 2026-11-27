@@ -9,7 +9,7 @@ import { buildEnv, DEFAULT_WALL_CLOCK_MS, runProcess, tail } from "./index.js";
  * @param {string} [options.model]
  * @param {Record<string, string>} [options.env] extra variables, for how codex reaches the gateway
  */
-export function createCodexCoder({ model, env: extraEnv = {}, wallClockMs, command = "codex", parentEnv = process.env, spawn }) {
+export function createCodexCoder({ model, env: extraEnv = {}, wallClockMs, command = "codex", parentEnv = process.env, spawn, platform, taskkill }) {
 	return {
 		async run({ prompt, workdir }) {
 			// codex writes its last message to this file, which is easier to read than its event stream.
@@ -23,6 +23,8 @@ export function createCodexCoder({ model, env: extraEnv = {}, wallClockMs, comma
 					cwd: workdir,
 					env: buildEnv(parentEnv, extraEnv),
 					spawn,
+					platform,
+					taskkill,
 					wallClockMs: wallClockMs ?? DEFAULT_WALL_CLOCK_MS,
 				});
 				const summary = await readFile(outFile, "utf8").catch(() => "");
@@ -31,6 +33,7 @@ export function createCodexCoder({ model, env: extraEnv = {}, wallClockMs, comma
 					ok: !failed,
 					summary: tail(summary),
 					timedOut: run.timedOut,
+				...(run.cleanupFailed ? { cleanupFailed: true } : {}),
 					exitCode: run.exitCode,
 					durationMs: run.durationMs,
 					...(failed ? { detail: tail(run.error ?? run.stderr) } : {}),

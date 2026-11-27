@@ -10,26 +10,25 @@ const ourPull = (extra = {}) => ({
 	...extra,
 });
 
-// A small in-memory GitHub: it numbers what it creates, and tests can make the ref or the pull exist already.
-function fakeGithub({ refExists = false, refParent = "base-sha", refMissing = false, pullExists = false, pulls } = {}) {
+const DUPLICATE = { status: 422, data: { message: "Validation Failed", errors: [{ message: "A pull request already exists for o:night-shift/issue-5." }] } };
+
+// A small in-memory GitHub: it numbers what it creates, and tests can leave a branch or a pull request there already.
+// `refHead` is the commit the branch points at, or undefined when there is no branch. `headTree` is that commit's tree.
+function fakeGithub({ refHead, headTree = "old-tree", refStatus = 201, patch = {}, pullReply, pulls } = {}) {
 	let blobs = 0;
 	return createScriptedGateway(({ method, path }) => {
 		if (method === "GET" && path.endsWith("/git/commits/base-sha")) return { data: { sha: "base-sha", tree: { sha: "base-tree" } } };
-		if (method === "GET" && path.endsWith("/git/commits/old-head")) return { data: { sha: "old-head", parents: [{ sha: refParent }] } };
+		if (method === "GET" && refHead && path.endsWith(`/git/commits/${refHead}`)) return { data: { sha: refHead, tree: { sha: headTree }, parents: [{ sha: "base-sha" }] } };
 		if (method === "GET" && path.endsWith("/git/ref/heads/night-shift/issue-5")) {
-			return refMissing ? { status: 404, data: { message: "Not Found" } } : { data: { object: { type: "commit", sha: "old-head" } } };
+			return refHead ? { data: { object: { type: "commit", sha: refHead } } } : { status: 404, data: { message: "Not Found" } };
 		}
 		if (method === "POST" && path.endsWith("/git/blobs")) return { status: 201, data: { sha: `blob-${++blobs}` } };
 		if (method === "POST" && path.endsWith("/git/trees")) return { status: 201, data: { sha: "new-tree" } };
 		if (method === "POST" && path.endsWith("/git/commits")) return { status: 201, data: { sha: "new-commit" } };
-		if (method === "POST" && path.endsWith("/git/refs")) return refExists ? { status: 422, data: { message: "Reference already exists" } } : { status: 201, data: {} };
-		if (method === "PATCH" && path.includes("/git/refs/heads/")) return { data: {} };
-		if (method === "POST" && path.endsWith("/pulls")) {
-			return pullExists
-				? { status: 422, data: { message: "Validation Failed", errors: [{ message: "A pull request already exists" }] } }
-				: { status: 201, data: { number: 7, html_url: "https://github.com/o/r/pull/7" } };
-		}
-		if (method === "GET" && path.includes("/pulls?")) return { data: pulls ?? (pullExists ? [ourPull()] : []) };
+		if (method === "POST" && path.endsWith("/git/refs")) return refStatus === 201 ? { status: 201, data: {} } : { status: refStatus, data: { message: "Reference already exists" } };
+		if (method === "PATCH" && path.includes("/git/refs/heads/")) return patch;
+		if (method === "POST" && path.endsWith("/pulls")) return pullReply ?? { status: 201, data: { number: 7, html_url: "https://github.com/o/r/pull/7" } };
+		if (method === "GET" && path.includes("/pulls?")) return { data: pulls ?? [] };
 		if (method === "PATCH" && path.endsWith("/pulls/7")) return { data: { number: 7, html_url: "https://github.com/o/r/pull/7" } };
 		return undefined;
 	});
@@ -68,6 +67,7 @@ test("it makes one blob per kept file, a tree on the base tree, one commit on th
 	assert.deepEqual(
 		gateway.calls.map((call) => `${call.method} ${call.path.replace("/repos/o/r", "")}`),
 		[
+			"GET /git/ref/heads/night-shift/issue-5",
 			"GET /git/commits/base-sha",
 			"POST /git/blobs",
 			"POST /git/blobs",
@@ -82,8 +82,8 @@ test("it makes one blob per kept file, a tree on the base tree, one commit on th
 
 	const body = (path) => gateway.calls.find((call) => call.path.endsWith(path)).body;
 	assert.deepEqual(gateway.calls.filter((call) => call.path.endsWith("/git/blobs")).map((call) => call.body.encoding), ["base64", "base64", "base64"]);
-	assert.equal(Buffer.from(gateway.calls[1].body.content, "base64").toString(), "export const a = 1;\n");
-	assert.deepEqual([...Buffer.from(gateway.calls[3].body.content, "base64")], [0, 255, 128, 7]);
+	assert.equal(Buffer.from(gateway.calls[2].body.content, "base64").toString(), "export const a = 1;\n");
+	assert.deepEqual([...Buffer.from(gateway.calls[4].body.content, "base64")], [0, 255, 128, 7]);
 
 	assert.equal(body("/git/trees").base_tree, "base-tree");
 	assert.deepEqual(body("/git/trees").tree, [
@@ -101,29 +101,62 @@ test("it makes one blob per kept file, a tree on the base tree, one commit on th
 test("a given base tree saves the lookup", async () => {
 	const gateway = fakeGithub();
 	await commitAndOpenPullRequest(input(gateway, { baseTree: "given-tree" }));
-	assert.equal(gateway.calls[0].path, "/repos/o/r/git/blobs");
+	assert.equal(gateway.calls[1].path, "/repos/o/r/git/blobs");
 	assert.equal(gateway.calls.find((call) => call.path.endsWith("/git/trees")).body.base_tree, "given-tree");
 });
 
-test("a branch left by an earlier run is moved to the new commit instead of failing", async () => {
-	const gateway = fakeGithub({ refExists: true });
-	const result = await commitAndOpenPullRequest(input(gateway));
-	const patch = gateway.calls.find((call) => call.method === "PATCH");
+const noWrites = (gateway) => {
+	const writes = gateway.calls.filter((call) => call.method !== "GET");
+	assert.deepEqual(writes, [], "nothing was written to GitHub");
+};
+
+test("a branch whose head this run recorded is moved with a plain update on a commit built on that head", async () => {
+	const gateway = fakeGithub({ refHead: "old-head", pulls: [ourPull()] });
+	const result = await commitAndOpenPullRequest(input(gateway, { ownedCommits: ["old-head"], baseTree: "base-tree" }));
+	const patch = gateway.calls.find((call) => call.method === "PATCH" && call.path.includes("/git/refs/"));
 	assert.equal(patch.path, "/repos/o/r/git/refs/heads/night-shift/issue-5");
-	assert.deepEqual(patch.body, { sha: "new-commit", force: true });
-	assert.equal(result.pullNumber, 7);
-	// It looked at the branch before it moved it.
-	assert.ok(gateway.calls.some((call) => call.method === "GET" && call.path.endsWith("/git/ref/heads/night-shift/issue-5")));
+	assert.deepEqual(patch.body, { sha: "new-commit", force: false });
+	assert.deepEqual(gateway.calls.find((call) => call.path.endsWith("/git/commits") && call.method === "POST").body.parents, ["old-head"]);
+	assert.equal(gateway.calls.some((call) => call.path.endsWith("/git/refs") && call.method === "POST"), false);
+	assert.equal(result.commitSha, "new-commit");
 });
 
-test("a branch that exists but was not made from the base is not replaced", async () => {
-	const gateway = fakeGithub({ refExists: true, refParent: "someone-elses-commit" });
-	await assert.rejects(commitAndOpenPullRequest(input(gateway)), /not made from base-sha/);
-	assert.equal(gateway.calls.some((call) => call.method === "PATCH"), false);
+test("a branch that already holds the same work is left where it is", async () => {
+	const gateway = fakeGithub({ refHead: "old-head", headTree: "new-tree", pulls: [ourPull()], pullReply: DUPLICATE });
+	const result = await commitAndOpenPullRequest(input(gateway, { ownedCommits: ["old-head"], baseTree: "base-tree" }));
+	assert.equal(result.commitSha, "old-head");
+	assert.equal(gateway.calls.some((call) => call.path.includes("/git/refs") && call.method !== "GET"), false);
+	assert.equal(gateway.calls.some((call) => call.path.endsWith("/git/commits") && call.method === "POST"), false);
 });
 
-test("a 422 for the ref is not taken for an existing branch when the branch is not there", async () => {
-	const gateway = fakeGithub({ refExists: true, refMissing: true });
+test("a branch whose head this run did not make is refused and left alone, whatever its parent is", async () => {
+	// The fake's head commit has the base as its parent: a shared parent proves nothing.
+	for (const ownedCommits of [undefined, [], ["some-other-commit"]]) {
+		const gateway = fakeGithub({ refHead: "old-head" });
+		await assert.rejects(commitAndOpenPullRequest(input(gateway, { ownedCommits })), (error) => {
+			assert.ok(error instanceof CommitError);
+			assert.match(error.message, /old-head is not a commit this run made, so it is not moved/);
+			return true;
+		});
+		noWrites(gateway);
+	}
+});
+
+test("a branch that moved is never overwritten: a refused plain update is an error, with no forced retry", async () => {
+	const gateway = fakeGithub({ refHead: "old-head", patch: { status: 422, data: { message: "Update is not a fast forward" } } });
+	await assert.rejects(commitAndOpenPullRequest(input(gateway, { ownedCommits: ["old-head"], baseTree: "base-tree" })), (error) => {
+		assert.equal(error.status, 422);
+		assert.match(error.message, /not a fast forward/);
+		return true;
+	});
+	const patches = gateway.calls.filter((call) => call.method === "PATCH");
+	assert.equal(patches.length, 1);
+	assert.equal(patches[0].body.force, false);
+	assert.equal(gateway.calls.some((call) => call.path.endsWith("/pulls")), false);
+});
+
+test("a branch that appears between the check and the create is left as it is", async () => {
+	const gateway = fakeGithub({ refStatus: 422 });
 	await assert.rejects(commitAndOpenPullRequest(input(gateway)), (error) => {
 		assert.ok(error instanceof CommitError);
 		assert.equal(error.status, 422);
@@ -133,23 +166,46 @@ test("a 422 for the ref is not taken for an existing branch when the branch is n
 	assert.equal(gateway.calls.some((call) => call.method === "PATCH"), false);
 });
 
+test("a failed branch lookup stops the run before anything is uploaded", async () => {
+	const gateway = createScriptedGateway(({ method, path }) => (method === "GET" && path.includes("/git/ref/") ? { status: 500, data: { message: "boom" } } : undefined));
+	await assert.rejects(commitAndOpenPullRequest(input(gateway)), /500.*boom/);
+	assert.equal(gateway.calls.length, 1);
+});
+
+test("a 422 that is not the duplicate-pull-request answer is an error, even when a matching pull request is open", async () => {
+	const others = [
+		{ status: 422, data: { message: "Validation Failed", errors: [{ message: "something else is wrong" }] } },
+		{ status: 422, data: { message: "Validation Failed", errors: [{ message: "A pull request already exists for other:branch." }] } },
+		{ status: 422, data: { message: "Validation Failed", errors: [{ message: "No commits between main and night-shift/issue-5" }] } },
+	];
+	for (const pullReply of others) {
+		const gateway = fakeGithub({ pullReply, pulls: [ourPull()] });
+		await assert.rejects(commitAndOpenPullRequest(input(gateway)), /POST \/pulls failed with status 422/);
+		assert.equal(gateway.calls.some((call) => call.method === "PATCH"), false);
+	}
+});
+
 test("generic 422 answers from every call end in an error, with no force update and no pull request edit", async () => {
 	const gateway = createScriptedGateway(({ method, path }) => {
+		if (method === "GET" && path.includes("/git/ref/")) return { status: 404, data: {} };
 		if (method === "POST" && path.endsWith("/git/blobs")) return { status: 201, data: { sha: "b" } };
 		if (method === "POST" && path.endsWith("/git/trees")) return { status: 201, data: { sha: "t" } };
 		if (method === "POST" && path.endsWith("/git/commits")) return { status: 201, data: { sha: "c" } };
 		return { status: 422, data: { message: "Validation Failed", errors: [{ message: "something else is wrong" }] } };
 	});
-	await assert.rejects(commitAndOpenPullRequest(input(gateway, { baseTree: "t" })), /422.*Validation Failed/);
+	await assert.rejects(commitAndOpenPullRequest(input(gateway, { baseTree: "t" })), /refused to create.*Validation Failed/);
 	assert.equal(gateway.calls.some((call) => call.method === "PATCH"), false);
 });
 
-test("an open pull request into another base is neither edited nor given a moved branch", async () => {
-	for (const refExists of [true, false]) {
-		const gateway = fakeGithub({ refExists, pullExists: !refExists, pulls: [ourPull({ base: { ref: "release" } })] });
-		await assert.rejects(commitAndOpenPullRequest(input(gateway)), CommitError, `refExists ${refExists}`);
-		assert.equal(gateway.calls.some((call) => call.method === "PATCH"), false, `refExists ${refExists}`);
-	}
+test("an open pull request into another base keeps the branch where it is and is not edited", async () => {
+	// The branch is ours, but a pull request from it targets another base.
+	const gateway = fakeGithub({ refHead: "old-head", pulls: [ourPull({ base: { ref: "release" } })] });
+	await assert.rejects(commitAndOpenPullRequest(input(gateway, { ownedCommits: ["old-head"] })), CommitError);
+	noWrites(gateway);
+
+	const duplicate = fakeGithub({ pullReply: DUPLICATE, pulls: [ourPull({ base: { ref: "release" } })] });
+	await assert.rejects(commitAndOpenPullRequest(input(duplicate)), CommitError);
+	assert.equal(duplicate.calls.some((call) => call.method === "PATCH"), false);
 });
 
 test("a pull request from another repository or branch with the same name is not reused", async () => {
@@ -159,14 +215,14 @@ test("a pull request from another repository or branch with the same name is not
 		{ head: { ref: "night-shift/issue-5", repo: null } },
 	];
 	for (const other of others) {
-		const gateway = fakeGithub({ pullExists: true, pulls: [ourPull(other)] });
-		await assert.rejects(commitAndOpenPullRequest(input(gateway)), /POST \/pulls failed with status 422.*Validation Failed/);
+		const gateway = fakeGithub({ pullReply: DUPLICATE, pulls: [ourPull(other)] });
+		await assert.rejects(commitAndOpenPullRequest(input(gateway)), /POST \/pulls failed with status 422.*already exists/);
 		assert.equal(gateway.calls.some((call) => call.method === "PATCH"), false);
 	}
 });
 
-test("a pull request that is already open gets the new text", async () => {
-	const gateway = fakeGithub({ pullExists: true });
+test("a pull request that is already open gets the new text, when GitHub says it exists for this head", async () => {
+	const gateway = fakeGithub({ pullReply: DUPLICATE, pulls: [ourPull()] });
 	const result = await commitAndOpenPullRequest(input(gateway));
 	assert.equal(result.pullNumber, 7);
 	assert.ok(gateway.calls.some((call) => call.method === "GET" && call.path.includes("head=o%3Anight-shift%2Fissue-5")));
@@ -174,7 +230,7 @@ test("a pull request that is already open gets the new text", async () => {
 });
 
 test("a GitHub failure stops the run with the status", async () => {
-	const gateway = createScriptedGateway([{ status: 201, data: { sha: "b" } }, { status: 403, data: { message: "Resource not accessible" } }]);
+	const gateway = createScriptedGateway([{ status: 404, data: {} }, { status: 201, data: { sha: "b" } }, { status: 403, data: { message: "Resource not accessible" } }]);
 	await assert.rejects(commitAndOpenPullRequest(input(gateway, { baseTree: "t", files: [files[0]] })), (error) => {
 		assert.ok(error instanceof CommitError);
 		assert.equal(error.status, 403);

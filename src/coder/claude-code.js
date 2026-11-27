@@ -11,7 +11,7 @@ const BASE_TOOLS = ["Read", "Edit", "Write", "Glob", "Grep"];
  * @param {number} [options.wallClockMs]
  * @param {string} [options.command]
  */
-export function createClaudeCodeCoder({ model, baseUrl, maxTurns = 40, wallClockMs, command = "claude", parentEnv = process.env, spawn }) {
+export function createClaudeCodeCoder({ model, baseUrl, maxTurns = 40, wallClockMs, command = "claude", parentEnv = process.env, spawn, platform, taskkill }) {
 	if (!model) throw new TypeError("the Claude Code coder needs a model");
 	if (!baseUrl) throw new TypeError("the Claude Code coder needs the gateway baseUrl");
 
@@ -31,7 +31,7 @@ export function createClaudeCodeCoder({ model, baseUrl, maxTurns = 40, wallClock
 			];
 			// The token is a placeholder: the gateway adds the real credential.
 			const env = buildEnv(parentEnv, { ANTHROPIC_BASE_URL: baseUrl, ANTHROPIC_AUTH_TOKEN: "sprites-gateway", ANTHROPIC_API_KEY: "" });
-			const run = await runProcess({ command, args, cwd: workdir, env, spawn, wallClockMs: wallClockMs ?? DEFAULT_WALL_CLOCK_MS });
+			const run = await runProcess({ command, args, cwd: workdir, env, spawn, platform, taskkill, wallClockMs: wallClockMs ?? DEFAULT_WALL_CLOCK_MS });
 
 			let reply = null;
 			try {
@@ -45,6 +45,7 @@ export function createClaudeCodeCoder({ model, baseUrl, maxTurns = 40, wallClock
 				ok: !failed,
 				summary: tail(summary),
 				timedOut: run.timedOut,
+				...(run.cleanupFailed ? { cleanupFailed: true } : {}),
 				exitCode: run.exitCode,
 				durationMs: run.durationMs,
 				...(failed ? { detail: tail(run.error ?? run.stderr) } : {}),

@@ -10,11 +10,16 @@ const SEVERITIES = new Set(["blocking", "should-fix", "nit"]);
  * what is left. Filtering last means collapsing cannot build a phrase, and the cut cannot leave a
  * half word that matches one.
  */
-function line(value, max = MAX_TEXT) {
-	const flat = String(value ?? "")
-		.replace(/[\u0000-\u001f\u007f\u0085]/g, " ")
-		.replace(/\s+/g, " ")
-		.trim();
+function line(value, max = MAX_TEXT, edit = (text) => text) {
+	// `edit` is a field's own clean-up, such as dropping markup characters. It runs here, as part of
+	// the normalizing, so nothing is rewritten after the filter has run and "LG*TM" cannot turn into
+	// "LGTM" behind it.
+	const flat = edit(
+		String(value ?? "")
+			.replace(/[\u0000-\u001f\u007f\u0085]/g, " ")
+			.replace(/\s+/g, " ")
+			.trim(),
+	).trim();
 	let text = flat.length > max ? flat.slice(0, max) : flat;
 	for (let pass = 0; pass < 3; pass++) {
 		const next = stripBannedWords(text);
@@ -37,7 +42,7 @@ function plain(value, max) {
 // Free text could hold backticks, which would end the code span early.
 function code(value) {
 	// A comment opener is neutralised even inside the span, so no raw scan of the body finds a forged marker.
-	const text = line(value, 300).replaceAll("`", "'").replaceAll("<!", "&lt;!");
+	const text = line(value, 300, (flat) => flat.replaceAll("`", "'").replaceAll("<!", "&lt;!"));
 	return `\`${text === "" ? "(empty)" : text}\``;
 }
 
@@ -51,9 +56,11 @@ export function formatDuration(ms) {
 
 function renderFinding(finding) {
 	const where = finding.file ? ` ${code(finding.line ? `${finding.file}:${finding.line}` : finding.file)}` : "";
-	const severity = SEVERITIES.has(finding.severity) ? finding.severity : line(finding.severity, 40).replaceAll("*", "") || "unknown";
-	const state = finding.status ? ` (${line(finding.status, 40).replace(/[()*]/g, "")})` : "";
-	const rank = Number.isFinite(finding.rank) ? finding.rank : line(finding.rank, 10).replace(/\D/g, "");
+	const bare = (flat) => flat.replace(/[()*]/g, "");
+	const severity = SEVERITIES.has(finding.severity) ? finding.severity : line(finding.severity, 40, bare) || "unknown";
+	const status = finding.status ? line(finding.status, 40, bare) : "";
+	const state = status ? ` (${status})` : "";
+	const rank = Number.isFinite(finding.rank) ? finding.rank : line(finding.rank, 10, (flat) => flat.replace(/\D/g, ""));
 	const lines = [`${rank}. **${severity}**${state}${where}: ${plain(finding.claim)}`];
 	if (finding.evidence) lines.push(`   - Evidence: ${plain(finding.evidence)}`);
 	if (finding.fix) lines.push(`   - Suggested fix: ${plain(finding.fix)}`);

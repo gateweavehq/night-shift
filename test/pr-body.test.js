@@ -118,3 +118,35 @@ test("free text cannot add a heading, a rule, a list or a hidden comment", () =>
 		assert.doesNotMatch(body, /^(?:- |\d+\. )item/m, JSON.stringify(text));
 	}
 });
+
+// What a reader sees once Markdown marks and soft characters are ignored.
+const squashedClean = (body) => !/\blgtm\b|\bapprov(?:e|es|ed|ing)\b|looks\s+good|ready\s+to\s+merge/i.test(body.replace(/[*_~`'.\-\u00ad\u200b]/g, ""));
+
+test("a spelling with markup inside is caught in every rendered field, status and severity included", () => {
+	for (const spelled of ["LG*TM", "L*G*T*M", "lg~tm", "L.G.T.M", "L_G_T_M", "app*rove", "looks*good", "ready*to*merge", "LG\u00adTM", "LG\u200bTM"]) {
+		const body = renderPullRequestBody({
+			summary: spelled,
+			files: [{ path: `a/${spelled}.js`, status: spelled }],
+			run: { ...run, command: spelled, checkpoints: [spelled] },
+			reader: {
+				findings: [{ rank: 1, severity: spelled, status: spelled, file: spelled, line: 1, claim: spelled, evidence: spelled, fix: spelled }],
+				notChecked: spelled,
+			},
+		});
+		assert.ok(squashedClean(body), `${JSON.stringify(spelled)}:\n${body}`);
+	}
+});
+
+test("the status and severity are cleaned before they are filtered, not after", () => {
+	// "LG*TM" is only "LGTM" once the asterisk is dropped: the drop must come before the filter.
+	for (const text of ["LG*TM", "LG(TM", "LG)TM", "app(rove", "app*roved"]) {
+		const body = renderPullRequestBody({
+			summary: "s",
+			files,
+			run,
+			reader: { findings: [{ rank: 1, severity: text, status: text, file: "a.js", line: 1, claim: "c", evidence: "e", fix: "f" }], notChecked: "n" },
+		});
+		assert.ok(squashedClean(body), `${JSON.stringify(text)}:\n${body}`);
+		assert.doesNotMatch(body, /\bLGTM\b/i);
+	}
+});

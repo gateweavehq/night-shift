@@ -1,14 +1,29 @@
 // The second reader lists problems and never approves. Its output must not sound like an approval,
 // so these phrases are asked for again once and then stripped.
 
-// Words inside a phrase may be split by any run of whitespace, including a line break or a
-// zero-width character, so "looks\ngood" is the same phrase as "looks good".
-const GAP = "[\\s\\u200b-\\u200d\\u2060\\ufeff]+";
-const phrase = (...words) => words.join(GAP);
+// Characters that can sit inside a word without changing how it reads: Markdown marks ("LG*TM"),
+// dots and hyphens ("L.G.T.M"), a soft hyphen and zero-width characters.
+const DECOR = "*_~`'\\-.\\u00ad\\u200b-\\u200d\\u2060\\ufeff";
+// Words inside a phrase may be split by any run of whitespace or such characters, including a line
+// break, so "looks\ngood" and "looks*good" are the same phrase as "looks good".
+const GAP = `[\\s${DECOR}]+`;
+const INNER = `[${DECOR}]*`;
+
+// "lgtm" becomes l, g, t, m with optional decoration between the letters.
+const word = (text) => [...text].join(INNER);
+const phrase = (...words) => words.map(word).join(GAP);
 
 // A fresh regex per call: a shared /g regex keeps state between .test() calls.
 const pattern = () =>
-	new RegExp(`\\bapprov(?:e|es|ed|ing)\\b|\\blgtm\\b|\\b${phrase("looks", "good")}\\b|\\b${phrase("ready", "to", "merge")}\\b`, "gi");
+	new RegExp(
+		[
+			`\\b(?:${["approves", "approved", "approving", "approve"].map(word).join("|")})\\b`,
+			`\\b${word("lgtm")}\\b`,
+			`\\b${phrase("looks", "good")}\\b`,
+			`\\b${phrase("ready", "to", "merge")}\\b`,
+		].join("|"),
+		"gi",
+	);
 
 export const REMOVED = "[removed]";
 

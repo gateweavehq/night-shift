@@ -57,7 +57,6 @@ export function buildEnv(parentEnv, extra = {}) {
 	return { HOME: find("HOME") ?? homedir(), PATH: find("PATH") ?? "", ...extra };
 }
 
-const isWindows = process.platform === "win32";
 const STOP_WAIT_MS = 5000;
 
 function alive(pid) {
@@ -79,57 +78,85 @@ async function allGone(pids, waitMs) {
 	}
 }
 
-// taskkill walks the whole tree from the root and names every process it ended.
-function taskkill(pid) {
+/**
+ * Runs `taskkill /T /F` on the tree under `pid`. It names every process it ended, so the caller
+ * learns the pids. `code` is null when the program could not be started at all.
+ * @returns {Promise<{ code: number|null, out: string }>}
+ */
+export function taskkill(pid, command = "taskkill") {
 	return new Promise((resolve) => {
 		let out = "";
+		let done = false;
+		const end = (code) => {
+			if (!done) {
+				done = true;
+				resolve({ code, out });
+			}
+		};
 		try {
-			const killer = nodeSpawn("taskkill", ["/PID", String(pid), "/T", "/F"], { windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
+			const killer = nodeSpawn(command, ["/PID", String(pid), "/T", "/F"], { windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
 			killer.stdout.on("data", (chunk) => (out += chunk));
 			killer.stderr.on("data", (chunk) => (out += chunk));
-			killer.on("error", () => resolve(out));
-			killer.on("close", () => resolve(out));
+			killer.on("error", () => end(null));
+			killer.on("close", (code) => end(code));
 		} catch {
-			resolve(out);
+			end(null);
 		}
 	});
 }
 
 /**
  * Ends a child and everything it started, then waits until none of it is left. On Windows that is
- * `taskkill /T`; elsewhere the child leads its own process group (see `spawn` below), so one signal
- * reaches the group.
- * @returns {Promise<boolean>} false when something was still running after the wait
+ * `taskkill /T`; elsewhere the child leads its own process group (see `runProcess`), so one signal
+ * reaches the group. Without a working tree kill the descendants are unknown, so a failed taskkill
+ * or a failed group signal is a failure even when the direct child is gone.
+ * @param {{ platform?: string, taskkill?: (pid: number) => Promise<{ code: number|null, out: string }> }} [options]
+ * @returns {Promise<boolean>} false when something may still be running
  */
-export async function killTree(child, waitMs = STOP_WAIT_MS) {
+export async function killTree(child, { waitMs = STOP_WAIT_MS, platform = process.platform, taskkill: runTaskkill = taskkill } = {}) {
 	const pid = child.pid;
 	if (pid === undefined) return true;
-	if (isWindows) {
-		const out = await taskkill(pid);
+	if (platform === "win32") {
+		let result;
+		try {
+			result = await runTaskkill(pid);
+		} catch {
+			result = { code: null, out: "" };
+		}
+		const exited = child.exitCode !== null && child.exitCode !== undefined;
+		// 128 is "no such process": fine when the child had already exited by itself.
+		const treeEnded = result.code === 0 || (result.code === 128 && exited);
 		const pids = new Set([pid]);
 		// Each line names the ended process first and its parent after it: "PID 12 (child process of PID 7)".
-		for (const row of out.split(/\r?\n/)) {
+		for (const row of String(result.out).split(/\r?\n/)) {
 			const match = /\bPID\s+(\d+)/i.exec(row);
 			if (match && Number(match[1]) !== process.pid) pids.add(Number(match[1]));
 		}
 		child.kill("SIGKILL");
-		return allGone([...pids], waitMs);
+		const gone = await allGone([...pids], waitMs);
+		return treeEnded && gone;
 	}
+	let groupSignalled = true;
 	try {
 		process.kill(-pid, "SIGKILL");
-	} catch {
+	} catch (error) {
+		// ESRCH: the group is already empty. Anything else means the group could not be signalled.
+		groupSignalled = error.code === "ESRCH";
 		child.kill("SIGKILL");
 	}
-	return allGone([-pid], waitMs);
+	const gone = await allGone([-pid], waitMs);
+	return groupSignalled && gone;
 }
 
 /**
  * Runs a process with stdin closed and stops it at the wall-clock limit. At the limit the whole
  * process tree is ended, and the result is only returned once it has exited. If some of it cannot be
- * ended, `error` says so.
- * @returns {Promise<{ exitCode: number|null, signal: string|null, timedOut: boolean, durationMs: number, stdout: string, stderr: string, error?: string }>}
+ * ended, or that cannot be confirmed, `error` says so: a timeout with a possible leftover is never
+ * reported as a clean one.
+ * @returns {Promise<{ exitCode: number|null, signal: string|null, timedOut: boolean, durationMs: number, stdout: string, stderr: string, error?: string, cleanupFailed?: boolean }>}
  */
-export function runProcess({ command, args, cwd, env, spawn = nodeSpawn, wallClockMs = DEFAULT_WALL_CLOCK_MS, maxOutputBytes = 1_000_000, kill = killTree }) {
+export function runProcess({ command, args, cwd, env, spawn = nodeSpawn, wallClockMs = DEFAULT_WALL_CLOCK_MS, maxOutputBytes = 1_000_000, platform = process.platform, taskkill: runTaskkill, kill }) {
+	const stopTree = kill ?? ((child) => killTree(child, { platform, ...(runTaskkill ? { taskkill: runTaskkill } : {}) }));
 	return new Promise((resolve) => {
 		const started = Date.now();
 		let stdout = "";
@@ -150,7 +177,7 @@ export function runProcess({ command, args, cwd, env, spawn = nodeSpawn, wallClo
 
 		try {
 			// Off Windows the child gets its own process group, so the group can be ended as one.
-			child = spawn(command, args, { cwd, env, stdio: ["ignore", "pipe", "pipe"], windowsHide: true, detached: !isWindows });
+			child = spawn(command, args, { cwd, env, stdio: ["ignore", "pipe", "pipe"], windowsHide: true, detached: platform !== "win32" });
 		} catch (error) {
 			finish({ error: error.message });
 			return;
@@ -169,11 +196,11 @@ export function runProcess({ command, args, cwd, env, spawn = nodeSpawn, wallClo
 			child.stderr.destroy();
 			let stopped = false;
 			try {
-				stopped = await kill(child);
+				stopped = await stopTree(child);
 			} catch {
 				stopped = false;
 			}
-			finish(stopped ? exit : { ...exit, error: "the coding agent's processes could not be stopped at the time limit" });
+			finish(stopped ? exit : { ...exit, cleanupFailed: true, error: "the coding agent's processes could not be stopped at the time limit, so some may still be running" });
 		}, wallClockMs);
 	});
 }
@@ -185,12 +212,12 @@ export function tail(text, max = 2000) {
 /**
  * @param {{ coder: { kind: string, model: string } }} config
  * @param {object} [deps] `baseUrl` is the model gateway's base URL for Claude Code; `models` is the
- *   client from src/models.js for the edit loop; `spawn`, `parentEnv` and `wallClockMs` are for tests.
+ *   client from src/models.js for the edit loop; `spawn`, `parentEnv`, `wallClockMs`, `platform` and `taskkill` are for tests.
  * @returns {{ kind: string, family: string, run: (task: object) => Promise<object> }}
  */
 export function createCoder(config, deps = {}) {
 	const { kind, model, family } = config.coder;
-	const options = { model, wallClockMs: deps.wallClockMs, spawn: deps.spawn, parentEnv: deps.parentEnv };
+	const options = { model, wallClockMs: deps.wallClockMs, spawn: deps.spawn, parentEnv: deps.parentEnv, platform: deps.platform, taskkill: deps.taskkill };
 	let adapter;
 	if (kind === "claude-code") adapter = createClaudeCodeCoder({ ...options, baseUrl: deps.baseUrl, maxTurns: deps.maxTurns, command: deps.command });
 	else if (kind === "codex") adapter = createCodexCoder({ ...options, env: deps.env, command: deps.command });
