@@ -264,6 +264,15 @@ function changedPaths(before, after) {
 // signal, or timed out, has still run the command.
 const startedCommand = (result) => result.started === true;
 
+// A log line is never worth a failed run: a log that throws is ignored, as in src/ledger.js.
+function quietly(write) {
+	try {
+		write();
+	} catch {
+		// Nothing to do: logging is never retried.
+	}
+}
+
 /**
  * @param {object} deps
  * @param {object} deps.config the parsed config (repo, agentLogin, coder.family, reader.family, limits)
@@ -419,6 +428,7 @@ export function createRunner({
 		// The heartbeat ends before a restore: nothing may follow it.
 		async function restoreLast(id) {
 			await heartbeat.stop();
+			quietly(() => log.info("restoring checkpoint", { issue: number, checkpoint: id }));
 			await spriteEnv.restore(id);
 			restored = true;
 			return { status: "restored", checkpoint: id };
@@ -583,14 +593,62 @@ export function createRunner({
 			return { status: "pull-request", pullRequest, headSha: result.commitSha };
 		}
 
-		async function runCoder(workspace, command, task) {
+		// Two log lines frame the run, because the coder is silent for as long as it works. They carry only the short
+		// fields (no summary, no error, no model text): the ledger holds what the coder said. The start line and the
+		// clock come right before `coder.run`, after the lessons are read and the sandbox is entered, and the clock
+		// stops when `coder.run` settles: a run that fails before that writes neither line, and the scan of the changed
+		// files is not part of the duration.
+		// Returns `{ result, changed }`. `changed` is the one read of the changed files made afterwards, `{ files }` or
+		// `{ error }`, or null when the coder never ran: the caller uses it instead of reading the working copy again.
+		async function runCoder(workspace, command, task, { attempt, phase }) {
 			await heartbeat.beat();
+			const where = { issue: number, attempt, ...(phase ? { phase } : {}) };
+			let started = false;
+			let startedAt = 0;
+			let endedAt = 0;
+			let result;
 			try {
 				const lessons = await journal.lessons();
-				return await sandboxed(workspace.dir, () => coder.run({ ...task, lessons, testCommand: command, workdir: workspace.dir }));
+				result = await sandboxed(workspace.dir, async () => {
+					started = true;
+					quietly(() => log.info("coding agent started", { ...where, kind: config.coder.kind }));
+					startedAt = Date.now();
+					try {
+						return await coder.run({ ...task, lessons, testCommand: command, workdir: workspace.dir });
+					} finally {
+						endedAt = Date.now();
+					}
+				});
 			} catch (error) {
-				return { ok: false, error: `the coding agent could not run: ${error.message}` };
+				result = { ok: false, error: `the coding agent could not run: ${error.message}` };
 			}
+			if (!started) return { result, changed: null };
+			let changed;
+			try {
+				changed = { files: await workspace.changedFiles() };
+			} catch (error) {
+				changed = { error };
+			}
+			// The count is of changed paths and does not depend on reading blobs or on a supported mode, so a change the
+			// full read refuses is still counted. A count that cannot be made is null, never 0.
+			let count = changed.files ? changed.files.length : null;
+			if (count === null) {
+				try {
+					count = await workspace.changedPathCount();
+				} catch {
+					// Left null: the line says the count could not be made.
+				}
+			}
+			quietly(() => log.info("coding agent finished", { ...where, durationMs: endedAt - startedAt, files: Number.isInteger(count) ? count : null, ok: result?.ok === true }));
+			return { result, changed };
+		}
+
+		// The changed files runCoder read, or the same read made now when it made none. A read that failed fails here,
+		// with the same error, where the caller used to read the files itself.
+		async function changedAfter(workspace, changed) {
+			if (!changed) return workspace.changedFiles();
+			if (changed.error) throw changed.error;
+			return changed.files;
 		}
 
 		// Runs the tests, then looks again at the change: a test that rewrites a file of it is reported in `touched`.
@@ -616,11 +674,11 @@ export function createRunner({
 				...issue,
 				body: `${issue.body}\n\nA reader found these blocking problems in your change. Fix them:\n${problems}`,
 			};
-			const fix = await runCoder(workspace, command, { issue: fixIssue });
+			const { result: fix, changed: fixChanged } = await runCoder(workspace, command, { issue: fixIssue }, { attempt, phase: "fix" });
 			if (!fix.ok) {
 				return failAttempt({ attempt, checkpoint: greenId, phase: "fix", lesson: fixLesson(coderLesson(attempt, fix)) });
 			}
-			const fixedFiles = await workspace.changedFiles();
+			const fixedFiles = await changedAfter(workspace, fixChanged);
 			const retested = fixedFiles.length === 0 ? null : await testChange(workspace, command, fixedFiles);
 			if (retested === null || retested.exitCode !== 0 || retested.touched.length > 0) {
 				const lesson =
@@ -794,11 +852,11 @@ export function createRunner({
 		// A command with a key-shaped value stays off the ledger: it is chosen again from the repository next time.
 		const learned = chosen.source === "journal" || safe(chosen.command) !== chosen.command ? {} : { testCommand: chosen.command };
 
-		const first = await runCoder(workspace, chosen.command, { issue });
+		const { result: first, changed: firstChanged } = await runCoder(workspace, chosen.command, { issue }, { attempt });
 		// A coder that says outright it made no edit (the edit loop: `ok: false`, `files: []`, no error) changed no file.
 		const noEdit = !first.ok && !first.timedOut && !first.error && Array.isArray(first.files) && first.files.length === 0;
 		if (!first.ok && !noEdit) return failAttempt({ attempt, checkpoint: startId, lesson: coderLesson(attempt, first) });
-		const files = noEdit ? [] : await workspace.changedFiles();
+		const files = noEdit ? [] : await changedAfter(workspace, firstChanged);
 		if (files.length === 0) {
 			// The coder's own words say why it changed nothing, and the next attempt can use them. They are untrusted
 			// text: redacted before the cut, and they reach the next attempt only through the lessons digest.
@@ -879,6 +937,7 @@ export function createRunner({
 		const pending = await readRollback();
 		if (pending) {
 			log.warn("an earlier restore did not finish, so it is done again first", { issue: pending.issue, checkpoint: pending.checkpoint });
+			quietly(() => log.info("restoring checkpoint", { issue: pending.issue, checkpoint: pending.checkpoint }));
 			await spriteEnv.restore(pending.checkpoint);
 			restored = true;
 			return { status: "restored", checkpoint: pending.checkpoint };

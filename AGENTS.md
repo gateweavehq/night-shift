@@ -323,6 +323,7 @@ hooks.onIssueComment(event);
   `attempt-failed`. The marker is on the disk a checkpoint covers, so the restore removes it. A run that
   finds one restores that checkpoint first and starts no work. Jobs wait for start-up recovery
   (`runner.recover()`) before they read the journal.
+- The runner's own `log.info` lines, besides `ledger: <step>`: `coding agent started` (`issue`, `attempt`, `phase` for a fix round only, `kind`; written right before `coder.run`, so a setup failure writes neither line), `coding agent finished` (`issue`, `attempt`, `phase`, `durationMs` of the `coder.run` call alone, `files` the number of changed paths, or `null` when they cannot be counted, `ok`; a timeout or crash is `ok: false`) and `restoring checkpoint` (`issue`, `checkpoint`), written just before every `spriteEnv.restore`. They carry no summary, lesson, output or model text.
 - After `restore` the runner does nothing: a restarted run reads the ledger and carries on. Anything
   a hook needs to survive a restore belongs in the ledger, not on disk or in memory.
 - On a real Sprite `restore` answers at once and the environment restarts about a second later. Once it has returned,

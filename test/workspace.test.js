@@ -383,6 +383,25 @@ test("a nested repository the coder adds is refused instead of reported as a fil
 	});
 });
 
+test("changedPathCount counts the paths without reading blobs or checking modes, so it counts a change changedFiles refuses", async () => {
+	const { gateway } = fakeGitHub(sample);
+	await withDir(async (dir) => {
+		const ws = await createWorkspace({ gateway, repo: REPO, dir });
+		assert.equal(await ws.changedPathCount(), 0);
+		await writeFile(path.join(dir, "README.md"), "# Changed\n");
+		await writeFile(path.join(dir, "added.txt"), "new\n");
+		assert.equal(await ws.changedPathCount(), 2);
+		const nested = path.join(dir, "nested");
+		await mkdir(nested);
+		await writeFile(path.join(nested, "a.txt"), "a");
+		await defaultRunGit(["init", "--quiet"], { cwd: nested });
+		await defaultRunGit(["add", "."], { cwd: nested });
+		await defaultRunGit(["-c", "user.name=x", "-c", "user.email=", "commit", "-qm", "inner"], { cwd: nested });
+		await assert.rejects(ws.changedFiles(), /nested has mode 160000/);
+		assert.equal(await ws.changedPathCount(), 3);
+	});
+});
+
 test("a later process opens the same working copy again with the two saved commits", async () => {
 	const { gateway } = fakeGitHub(sample);
 	await withDir(async (dir) => {
