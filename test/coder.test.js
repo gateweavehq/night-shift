@@ -245,18 +245,23 @@ test("Codex runs exec in the workspace-write sandbox with stdin closed", async (
 	}
 });
 
+test("Codex accepts a missing last-message file as an empty summary", async () => {
+	const coder = createCoder({ coder: { kind: "codex", model: "", family: "openai" } }, { parentEnv: {}, spawn: textSpawn({}) });
+	const result = await coder.run({ issue, workdir: "." });
+	assert.equal(result.ok, true);
+	assert.equal(result.summary, "");
+	assert.equal(result.detail, undefined);
+});
+
 test("Codex refuses a last-message path that is not a regular file", async () => {
 	const out = (args) => args[args.indexOf("-o") + 1];
 	const replace = (make) => (args) => {
 		try { unlinkSync(out(args)); } catch {}
 		make(out(args));
 	};
-	const cases = [
-		["missing", () => {}],
-		...(process.platform === "win32" ? [] : [
-			["link", replace((path) => symlinkSync("/etc/passwd", path))],
-			["FIFO", replace((path) => execFileSync("mkfifo", [path]))],
-		]),
+	const cases = process.platform === "win32" ? [] : [
+		["link", replace((path) => symlinkSync("/etc/passwd", path))],
+		["FIFO", replace((path) => execFileSync("mkfifo", [path]))],
 	];
 	for (const [kind, prepare] of cases) {
 		const coder = createCoder({ coder: { kind: "codex", model: "", family: "openai" } }, { parentEnv: {}, spawn: textSpawn({ onSpawn: prepare }) });
@@ -264,6 +269,21 @@ test("Codex refuses a last-message path that is not a regular file", async () =>
 		assert.equal(result.ok, false, kind);
 		assert.match(result.detail, /not leave its last message in a regular file/, kind);
 	}
+});
+
+test("Codex keeps the output diagnostic ahead of a long stderr tail", async () => {
+	if (process.platform === "win32") return;
+	const out = (args) => args[args.indexOf("-o") + 1];
+	const makeFifo = (args) => {
+		try { unlinkSync(out(args)); } catch {}
+		execFileSync("mkfifo", [out(args)]);
+	};
+	const coder = createCoder({ coder: { kind: "codex", model: "", family: "openai" } }, { parentEnv: {}, spawn: textSpawn({ stderr: "e".repeat(3000), code: 1, onSpawn: makeFifo }) });
+	const result = await coder.run({ issue, workdir: "." });
+	const diagnostic = "Codex did not leave its last message in a regular file.";
+	assert.equal(result.ok, false);
+	assert.equal(result.detail.startsWith(`${diagnostic}\n`), true);
+	assert.ok(result.detail.length <= 2000);
 });
 
 test("an unknown coder kind is refused", () => {
