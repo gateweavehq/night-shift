@@ -47,6 +47,9 @@ export function createFakeWorkspaceFactory(repos, { calls = [], baseSha = "base-
 			baseSha: "local-baseline",
 			commitSha: baseSha,
 			changedFiles,
+			async changedPathCount() {
+				return (await changedFiles()).length;
+			},
 			async diff() {
 				return show(await changedFiles());
 			},
