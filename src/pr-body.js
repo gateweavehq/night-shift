@@ -1,0 +1,109 @@
+// The pull request body: what changed, what ran, and what the second reader listed.
+import { stripBannedWords } from "./words-guard.js";
+
+const MAX_TEXT = 1000;
+const SEVERITIES = new Set(["blocking", "should-fix", "nit"]);
+
+/**
+ * One line of safe text. Every field that reaches the body goes through here: line breaks and
+ * control characters are collapsed first, then the text is cut, then banned phrases are removed from
+ * what is left. Filtering last means collapsing cannot build a phrase, and the cut cannot leave a
+ * half word that matches one.
+ */
+function line(value, max = MAX_TEXT, edit = (text) => text) {
+	// `edit` is a field's own clean-up, such as dropping markup characters. It runs here, as part of
+	// the normalizing, so nothing is rewritten after the filter has run and "LG*TM" cannot turn into
+	// "LGTM" behind it.
+	const flat = edit(
+		String(value ?? "")
+			.replace(/[\u0000-\u001f\u007f\u0085]/g, " ")
+			.replace(/\s+/g, " ")
+			.trim(),
+	).trim();
+	let text = flat.length > max ? flat.slice(0, max) : flat;
+	for (let pass = 0; pass < 3; pass++) {
+		const next = stripBannedWords(text);
+		if (next === text) break;
+		text = next;
+	}
+	return flat.length > max ? `${text}...` : text;
+}
+
+/**
+ * Free text for a paragraph or list item. It cannot open a heading, list, quote, rule or code fence
+ * at the start of a line, and it cannot open an HTML comment (a forged ledger marker would be one).
+ */
+function plain(value, max) {
+	return line(value, max)
+		.replace(/^(?=[#>+\-*=|~]|\d+[.)]|`{3})/, "\\")
+		.replaceAll("<", "&lt;");
+}
+
+// Free text could hold backticks, which would end the code span early.
+function code(value) {
+	// A comment opener is neutralised even inside the span, so no raw scan of the body finds a forged marker.
+	const text = line(value, 300, (flat) => flat.replaceAll("`", "'").replaceAll("<!", "&lt;!"));
+	return `\`${text === "" ? "(empty)" : text}\``;
+}
+
+/** 12000 -> "12 s", 65000 -> "1 min 5 s". */
+export function formatDuration(ms) {
+	const seconds = Math.max(0, Math.round(ms / 1000));
+	if (seconds < 60) return `${seconds} s`;
+	const minutes = Math.floor(seconds / 60);
+	return `${minutes} min ${seconds % 60} s`;
+}
+
+function renderFinding(finding) {
+	const where = finding.file ? ` ${code(finding.line ? `${finding.file}:${finding.line}` : finding.file)}` : "";
+	const bare = (flat) => flat.replace(/[()*]/g, "");
+	const severity = SEVERITIES.has(finding.severity) ? finding.severity : line(finding.severity, 40, bare) || "unknown";
+	const status = finding.status ? line(finding.status, 40, bare) : "";
+	const state = status ? ` (${status})` : "";
+	const rank = Number.isFinite(finding.rank) ? finding.rank : line(finding.rank, 10, (flat) => flat.replace(/\D/g, ""));
+	const lines = [`${rank}. **${severity}**${state}${where}: ${plain(finding.claim)}`];
+	if (finding.evidence) lines.push(`   - Evidence: ${plain(finding.evidence)}`);
+	if (finding.fix) lines.push(`   - Suggested fix: ${plain(finding.fix)}`);
+	return lines.join("\n");
+}
+
+/**
+ * @param {object} input
+ * @param {number} [input.issueNumber]
+ * @param {string} input.summary what the coder says it did
+ * @param {Array<{ path: string, status: string }>} input.files
+ * @param {{ command: string, passed: boolean, durationMs: number, attempts: number, checkpoints: string[] }} input.run
+ * @param {{ findings: object[], notChecked: string }} input.reader findings as src/reader.js returns them
+ */
+export function renderPullRequestBody({ issueNumber, summary, files, run, reader }) {
+	const changed = files.map((file) => `- ${line(file.status, 40)} ${code(file.path)}`);
+	const checkpoints = run.checkpoints?.length ? run.checkpoints.map(code).join(", ") : "none";
+	const findings = reader.findings.length > 0 ? reader.findings.map(renderFinding) : ["The second reader listed no problems."];
+	const summaryText = plain(summary);
+	const notChecked = plain(reader.notChecked);
+	return [
+		"## What changed",
+		"",
+		summaryText || "The coding agent did not describe its change.",
+		"",
+		...changed,
+		...(Number.isInteger(issueNumber) ? ["", `Closes #${issueNumber}.`] : []),
+		"",
+		"## What ran",
+		"",
+		`- Command: ${code(run.command)}`,
+		`- Result: ${run.passed ? "passed" : "failed"}`,
+		`- Duration: ${formatDuration(run.durationMs)}`,
+		`- Attempts: ${Number.isInteger(run.attempts) ? run.attempts : line(run.attempts, 10)}`,
+		`- Checkpoints: ${checkpoints}`,
+		"",
+		"## Second reader's findings (not an approval)",
+		"",
+		"A model of another family read the issue and the diff. It lists problems. It does not decide anything: please read the diff yourself.",
+		"",
+		...findings,
+		"",
+		`Not checked: ${notChecked || "nothing stated."}`,
+		"",
+	].join("\n");
+}

@@ -1,0 +1,162 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { createModelClient } from "../src/models.js";
+import { assertFamilies, createReader, cutDiff, MAX_DIFF_BYTES } from "../src/reader.js";
+import { hasBannedWords, stripBannedWords } from "../src/words-guard.js";
+import { chatReply, createScriptedGateway } from "./fakes/scripted-gateway.js";
+
+const issue = { title: "slugify drops digits", body: "slugify('a1') returns 'a'." };
+const finding = (rank, extra = {}) => ({
+	rank,
+	severity: "should-fix",
+	file: "src/slug.js",
+	line: 3,
+	claim: `claim ${rank}`,
+	evidence: "evidence",
+	fix: "fix",
+	...extra,
+});
+
+function setup(replies) {
+	const gateway = createScriptedGateway(replies);
+	const models = createModelClient({ gateway, retryDelayMs: 0, sleep: async () => {} });
+	return { gateway, reader: createReader({ models, model: "test/reader" }) };
+}
+
+test("the request holds only the issue title, the issue body and the diff", async () => {
+	const { gateway, reader } = setup([chatReply({ findings: [], not_checked: "" })]);
+	await reader.review({ issue: { ...issue, number: 5, labels: ["x"], author: "someone" }, diff: "diff --git a/x b/x\n" });
+
+	const [call] = gateway.calls;
+	assert.deepEqual(Object.keys(call.body).sort(), ["messages", "model", "response_format", "temperature"]);
+	assert.equal(call.body.temperature, 0);
+	assert.deepEqual(call.body.messages.map((message) => message.role), ["system", "user"]);
+	assert.deepEqual(JSON.parse(call.body.messages[1].content), { title: issue.title, body: issue.body, diff: "diff --git a/x b/x\n" });
+});
+
+test("the response schema has no verdict or approval field", async () => {
+	const { gateway, reader } = setup([chatReply({ findings: [], not_checked: "" })]);
+	await reader.review({ issue, diff: "d" });
+	const schema = gateway.calls[0].body.response_format.json_schema.schema;
+	assert.deepEqual(Object.keys(schema.properties), ["findings", "not_checked"]);
+	assert.doesNotMatch(JSON.stringify(schema), /verdict|approv/i);
+});
+
+test("a diff over 60 KB is cut and the reader is told", async () => {
+	const { gateway, reader } = setup([chatReply({ findings: [], not_checked: "" })]);
+	await reader.review({ issue, diff: "x".repeat(MAX_DIFF_BYTES + 5000) });
+
+	const sent = JSON.parse(gateway.calls[0].body.messages[1].content).diff;
+	assert.match(sent, /the diff was cut here: only the first 61440 of 66440 bytes are shown/);
+	assert.ok(sent.startsWith("x".repeat(MAX_DIFF_BYTES)));
+	assert.ok(sent.length < MAX_DIFF_BYTES + 200);
+	assert.match(gateway.calls[0].body.messages[0].content, /cut/);
+});
+
+test("a diff at the limit is sent whole, and a cut never splits a character", () => {
+	assert.equal(cutDiff("x".repeat(MAX_DIFF_BYTES)).truncated, false);
+	const cut = cutDiff("eé".repeat(10), 4);
+	assert.equal(cut.truncated, true);
+	assert.doesNotMatch(cut.text, /�/);
+});
+
+test("findings come back sorted by rank in the shared shape, with no verdict", async () => {
+	const { reader } = setup([
+		chatReply({ findings: [finding(2), finding(1, { severity: "blocking" })], not_checked: "the tests" }),
+	]);
+	const result = await reader.review({ issue, diff: "d" });
+
+	assert.deepEqual(Object.keys(result).sort(), ["findings", "notChecked"]);
+	assert.deepEqual(result.findings.map((item) => item.rank), [1, 2]);
+	assert.deepEqual(Object.keys(result.findings[0]), ["rank", "severity", "file", "line", "claim", "evidence", "fix"]);
+	assert.equal(result.findings[0].severity, "blocking");
+	assert.equal(result.notChecked, "the tests");
+});
+
+test("output with an approval phrase is asked for again once", async () => {
+	for (const phrase of ["I approve this", "LGTM", "This looks good", "It is ready to merge"]) {
+		const { gateway, reader } = setup([
+			chatReply({ findings: [finding(1, { claim: phrase })], not_checked: "" }),
+			chatReply({ findings: [finding(1, { claim: "empty input crashes" })], not_checked: "" }),
+		]);
+		const result = await reader.review({ issue, diff: "d" });
+		assert.equal(gateway.calls.length, 2, phrase);
+		assert.equal(result.findings[0].claim, "empty input crashes");
+		// The second request repeats the first and adds a reminder: it does not echo the banned text.
+		assert.equal(gateway.calls[1].body.messages.length, 3);
+		assert.deepEqual(gateway.calls[1].body.messages.slice(0, 2), gateway.calls[0].body.messages);
+	}
+});
+
+test("a second hit is stripped, and the reader is not asked a third time", async () => {
+	const { gateway, reader } = setup([
+		chatReply({ findings: [finding(1, { claim: "LGTM" })], not_checked: "" }),
+		chatReply({ findings: [finding(1, { claim: "Ready to merge, I approve", fix: "looks good" })], not_checked: "lgtm otherwise" }),
+	]);
+	const result = await reader.review({ issue, diff: "d" });
+
+	assert.equal(gateway.calls.length, 2);
+	assert.equal(hasBannedWords(result), false);
+	assert.equal(result.findings[0].claim, "[removed], I [removed]");
+	assert.equal(result.notChecked, "[removed] otherwise");
+});
+
+test("the words guard matches whole phrases only", () => {
+	assert.equal(hasBannedWords("this removes the approval step"), false);
+	assert.equal(hasBannedWords("a disapproved change"), false);
+	assert.equal(hasBannedWords("Approved by the bot"), true);
+	assert.equal(hasBannedWords({ deep: [{ text: "ok", more: "LGTM!" }] }), true);
+	assert.deepEqual(stripBannedWords({ a: ["it looks good", 3] }), { a: ["it [removed]", 3] });
+	// The same regex must give the same answer on every call.
+	assert.equal(hasBannedWords("LGTM"), true);
+	assert.equal(hasBannedWords("LGTM"), true);
+});
+
+test("assertFamilies throws when the reader and the coder share a family", () => {
+	const config = (coder, reader) => ({ coder: { kind: "claude-code", model: "m", family: coder }, reader: { model: "r", family: reader } });
+	assert.throws(() => assertFamilies(config("anthropic", "anthropic")), /different model family/);
+	assert.throws(() => assertFamilies(config("OpenAI", "openai")), /different model family/);
+	assert.doesNotThrow(() => assertFamilies(config("anthropic", "openai")));
+	assert.throws(() => assertFamilies({ coder: { family: "anthropic" } }), /family/);
+});
+
+test("an approval phrase in a field the shape drops is still asked for again", async () => {
+	const { gateway, reader } = setup([
+		{ ...chatReply({ findings: [finding(1)], not_checked: "", verdict: "LGTM" }) },
+		chatReply({ findings: [finding(1, { claim: "empty input crashes" })], not_checked: "" }),
+	]);
+	const result = await reader.review({ issue, diff: "d" });
+	assert.equal(gateway.calls.length, 2);
+	assert.equal(result.findings[0].claim, "empty input crashes");
+	assert.deepEqual(Object.keys(result).sort(), ["findings", "notChecked"]);
+
+	// A key can say it too.
+	const keyed = setup([chatReply({ findings: [], not_checked: "", "looks good": true }), chatReply({ findings: [], not_checked: "" })]);
+	await keyed.reader.review({ issue, diff: "d" });
+	assert.equal(keyed.gateway.calls.length, 2);
+});
+
+test("a phrase split by a line break or other whitespace is found, asked for again and stripped", async () => {
+	for (const split of ["looks\ngood", "looks \r\n good", "looks good", "looks​good", "ready\tto\nmerge", "Ready to\n\nmerge"]) {
+		assert.equal(hasBannedWords(split), true, JSON.stringify(split));
+		assert.equal(stripBannedWords(split), "[removed]", JSON.stringify(split));
+	}
+	const { gateway, reader } = setup([
+		chatReply({ findings: [finding(1, { claim: "it looks\ngood" })], not_checked: "" }),
+		chatReply({ findings: [finding(1, { claim: "ready to\nmerge", fix: "I approve" }), finding(2, { evidence: "LGTM" })], not_checked: "looks\r\ngood" }),
+	]);
+	const result = await reader.review({ issue, diff: "d" });
+	assert.equal(gateway.calls.length, 2);
+	assert.equal(hasBannedWords(result), false);
+	assert.equal(result.findings[0].claim, "[removed]");
+	assert.equal(result.notChecked, "[removed]");
+});
+
+test("the words guard catches spellings with markup or punctuation inside", () => {
+	for (const text of ["LG*TM", "L.G.T.M", "l_g_t_m", "app`rove", "looks*good", "ready-to-merge", "LG\u00adTM"]) {
+		assert.equal(hasBannedWords(text), true, text);
+		assert.equal(hasBannedWords(stripBannedWords(text)), false, text);
+	}
+	assert.equal(hasBannedWords("a logistics team"), false);
+	assert.equal(hasBannedWords("the proof of the approach"), false);
+});

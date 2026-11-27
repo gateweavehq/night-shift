@@ -1,0 +1,55 @@
+// Claude Code in headless mode, pointed at the model gateway with a placeholder token.
+import { buildEnv, DEFAULT_WALL_CLOCK_MS, runProcess, tail } from "./index.js";
+
+const BASE_TOOLS = ["Read", "Edit", "Write", "Glob", "Grep"];
+
+/**
+ * @param {object} options
+ * @param {string} options.model
+ * @param {string} options.baseUrl the model gateway's base URL, without /v1
+ * @param {number} [options.maxTurns]
+ * @param {number} [options.wallClockMs]
+ * @param {string} [options.command]
+ */
+export function createClaudeCodeCoder({ model, baseUrl, maxTurns = 40, wallClockMs, command = "claude", parentEnv = process.env, spawn, platform, taskkill }) {
+	if (!model) throw new TypeError("the Claude Code coder needs a model");
+	if (!baseUrl) throw new TypeError("the Claude Code coder needs the gateway baseUrl");
+
+	// Only the test command and read-only git may run in the shell.
+	const allowedTools = (testCommand) =>
+		[...BASE_TOOLS, ...(testCommand ? [`Bash(${testCommand}:*)`] : []), "Bash(git diff:*)", "Bash(git status:*)"].join(",");
+
+	return {
+		async run({ prompt, workdir, testCommand }) {
+			const args = [
+				"-p", prompt,
+				"--output-format", "json",
+				"--model", model,
+				"--max-turns", String(maxTurns),
+				"--permission-mode", "acceptEdits",
+				"--allowedTools", allowedTools(testCommand),
+			];
+			// The token is a placeholder: the gateway adds the real credential.
+			const env = buildEnv(parentEnv, { ANTHROPIC_BASE_URL: baseUrl, ANTHROPIC_AUTH_TOKEN: "sprites-gateway", ANTHROPIC_API_KEY: "" });
+			const run = await runProcess({ command, args, cwd: workdir, env, spawn, platform, taskkill, wallClockMs: wallClockMs ?? DEFAULT_WALL_CLOCK_MS });
+
+			let reply = null;
+			try {
+				reply = JSON.parse(run.stdout);
+			} catch {
+				// Not JSON: the process failed or was killed before it printed its result.
+			}
+			const failed = run.timedOut || run.error !== undefined || run.exitCode !== 0 || reply?.is_error === true;
+			const summary = typeof reply?.result === "string" ? reply.result : "";
+			return {
+				ok: !failed,
+				summary: tail(summary),
+				timedOut: run.timedOut,
+				...(run.cleanupFailed ? { cleanupFailed: true } : {}),
+				exitCode: run.exitCode,
+				durationMs: run.durationMs,
+				...(failed ? { detail: tail(run.error ?? run.stderr) } : {}),
+			};
+		},
+	};
+}
