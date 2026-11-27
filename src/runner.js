@@ -72,6 +72,27 @@ function ownedFromLedger(entries) {
 	});
 }
 
+/**
+ * Why a run gave up, told from the attempts the ledger holds. Pure.
+ * An entry names its own kind ("no-change", "red-tests", "launch"), written before the lesson was cut.
+ * An older entry has none, and its kind is read from the start of its lesson.
+ */
+export function giveUpReason(entries, failedAttempts) {
+	const kindOf = (e) => {
+		if (typeof e.kind === "string") return e.kind;
+		const lesson = String(e.lesson ?? "");
+		if (/^Attempt \d+: the coding agent changed no file\b/.test(lesson)) return "no-change";
+		if (/^Attempt \d+: `.*` (failed with exit code|timed out)\b/.test(lesson)) return "red-tests";
+		return "other";
+	};
+	const kinds = entries.filter((e) => e.step === "attempt-failed" && e.phase !== "fix").map(kindOf);
+	const n = failedAttempts;
+	const attempts = `${n} attempt${n === 1 ? "" : "s"}`;
+	if (kinds.length > 0 && kinds.every((k) => k === "no-change")) return `the coding agent changed no file in ${attempts}.`;
+	if (kinds.length > 0 && kinds.every((k) => k === "red-tests")) return `${attempts} ended with red tests.`;
+	return `${attempts} failed.`;
+}
+
 /** What a run needs from the ledger to decide where to go on. Pure. */
 export function planFromLedger(entries, { maxAttempts }) {
 	if (isFinal(entries)) return { kind: "final" };
@@ -377,7 +398,7 @@ export function createRunner({
 		//
 		// `interrupted` is a fix round that a restart cut short. It is not a failure and teaches nothing, so it
 		// carries a reason instead of a lesson, and the journal never sees it.
-		async function failAttempt({ attempt, checkpoint, phase, lesson, output = "", testCommand, interrupted = false, reason = "" }) {
+		async function failAttempt({ attempt, checkpoint, phase, lesson, kind, output = "", testCommand, interrupted = false, reason = "" }) {
 			const cleanLesson = interrupted ? "" : headBytes(oneLine(safe(lesson)), LESSON_BYTES);
 			const cleanReason = headBytes(oneLine(safe(reason)), LESSON_BYTES);
 			const cleanOutput = tailBytes(safe(output), OUTPUT_TAIL_BYTES);
@@ -402,6 +423,7 @@ export function createRunner({
 					...(phase ? { phase } : {}),
 					checkpoint,
 					...(interrupted ? { interrupted: true, reason: cleanReason } : { lesson: cleanLesson }),
+					...(kind ? { kind } : {}),
 					output: cleanOutput,
 					...(testCommand ? { testCommand } : {}),
 				},
@@ -655,7 +677,7 @@ export function createRunner({
 
 		// ---- the routes ----
 
-		if (plan.kind === "give-up") return closeWithGaveUp(`${plan.failedAttempts} attempts ended with red tests.`);
+		if (plan.kind === "give-up") return closeWithGaveUp(giveUpReason(entries, plan.failedAttempts));
 
 		if (plan.kind === "unfinished") {
 			const { current } = plan;
@@ -702,17 +724,23 @@ export function createRunner({
 		const learned = chosen.source === "journal" || safe(chosen.command) !== chosen.command ? {} : { testCommand: chosen.command };
 
 		const first = await runCoder(workspace, chosen.command, { issue });
-		if (!first.ok) return failAttempt({ attempt, checkpoint: startId, lesson: coderLesson(attempt, first) });
-		const files = await workspace.changedFiles();
+		// A coder that says outright it made no edit (the edit loop: `ok: false`, `files: []`, no error) changed no file.
+		const noEdit = !first.ok && !first.timedOut && !first.error && Array.isArray(first.files) && first.files.length === 0;
+		if (!first.ok && !noEdit) return failAttempt({ attempt, checkpoint: startId, lesson: coderLesson(attempt, first) });
+		const files = noEdit ? [] : await workspace.changedFiles();
 		if (files.length === 0) {
-			return failAttempt({ attempt, checkpoint: startId, lesson: `Attempt ${attempt}: the coding agent changed no file.` });
+			// The coder's own words say why it changed nothing, and the next attempt can use them. They are untrusted
+			// text: redacted before the cut, and they reach the next attempt only through the lessons digest.
+			const said = headBytes(oneLine(safe(first.summary)), 300);
+			const lesson = `Attempt ${attempt}: the coding agent changed no file.${said ? ` It said: ${said}` : ""}`;
+			return failAttempt({ attempt, checkpoint: startId, lesson, kind: "no-change" });
 		}
 
 		const tested = await testChange(workspace, chosen.command, files);
 		// The command is learned once, on this first run, and only when it really started.
 		const record = startedCommand(tested) ? learned : {};
 		if (tested.exitCode !== 0) {
-			return failAttempt({ attempt, checkpoint: startId, lesson: testLesson(attempt, tested), output: tested.output, ...record });
+			return failAttempt({ attempt, checkpoint: startId, lesson: testLesson(attempt, tested), kind: tested.started === false ? "launch" : "red-tests", output: tested.output, ...record });
 		}
 		if (tested.touched.length > 0) {
 			return failAttempt({ attempt, checkpoint: startId, lesson: touchedLesson(attempt, tested.touched), output: tested.output, ...record });
