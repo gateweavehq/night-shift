@@ -24,7 +24,7 @@ opens a pull request and asks its owner once before it merges. Keys stay in Spri
 ## Layout
 
 ```
-bin/night-shift.js     the command: serve, doctor, reconcile, setup
+bin/night-shift.js     the command: serve, doctor, setup
 src/                   one small module per concern
 src/coder/             the coding-agent adapters
 test/                  *.test.js files
@@ -55,6 +55,17 @@ const { status, data, headers } = await gateway.call(provider, method, path, bod
   key. Our own calls still send no `Authorization` header.
 - OpenRouter error bodies carry the account's `user_id`. Log or post only `error.message`, never a
   raw error body.
+- `gateway.baseUrl(provider)` gives a connector's base URL from the same list `call` reads. Claude Code's
+  base is, in this order, `config.coder.baseUrl`, `NIGHT_SHIFT_MODEL_BASE_URL`, then the `openrouter` base
+  (`modelBaseUrl` in src/gateway.js). Nothing else fetches the list.
+- `redactingGateway(gateway, redact)` is the one choke point for what is posted to GitHub. `serve` wraps the real
+  gateway in it, so every module's writes pass through it. For every POST, PATCH, PUT and DELETE to `github`, each
+  string of the JSON body goes through the redactor from `createRedactor` (the webhook secret and key shapes): comments,
+  pull request titles and bodies, commit messages. File content is the exception: a blob, a contents-API file or inline
+  tree content (and a tree path or request address) that holds the exact webhook secret is refused with a
+  `SecretInContentError` (`code: "secret-in-content"`), and file content is never rewritten, because test fixtures may
+  hold fake keys on purpose. The runner turns that error into a failed attempt with a plain lesson. The runner's own
+  redaction stays; this is defence in depth.
 
 ### Ledger markers (src/ledger.js)
 
@@ -100,7 +111,7 @@ There is no verdict field. The reader lists problems and never approves.
 ### Config (src/config.js)
 
 `~/.night-shift/config.json`, with the path overridable:
-`{ repo, label, agentLogin, ownerLogin, ownerEmail, coder: { kind, model, family },
+`{ repo, label, agentLogin, ownerLogin, coder: { kind, model, family },
 reader: { model, family }, limits: { maxAttempts, coderMinutes, testMinutes } }`.
 The webhook secret is the one secret on the Sprite, in `~/.night-shift/webhook-secret` (mode 600).
 
@@ -108,6 +119,32 @@ The webhook secret is the one secret on the Sprite, in `~/.night-shift/webhook-s
 
 `createLog({ secrets, write })` returns `{ info, warn, error }`, each taking `(message, fields)`. It
 redacts the given secrets and anything shaped like a key (`sk-`, `ghp_`, `gho_`, `github_pat_`, `xox`).
+
+### The command (bin/night-shift.js)
+
+- `night-shift serve` runs the service. Without `hooks` it wires `createAskAndMerge` from src/ask.js into the runner:
+  `afterPullRequest` asks the owner once, and `issue_comment` webhooks reach `onIssueComment`. Mail is not part of v1.
+- `night-shift doctor` checks that no key or signed-in coding agent is on the Sprite.
+- `night-shift setup` is `node src/setup.js` (`setup` and `parseSetupArgs` from src/setup.js): both make the webhook secret,
+  write the config and create the service. `node src/setup.js` keeps working.
+- `main(argv, { env, stdout, stderr, hooks, deps })`: `deps` is for tests (`gateway`, `spriteEnv`, `coder`, `reader`,
+  `runnerOptions`, `retry`, `logWrite`, `onListening`).
+
+### Threat model
+
+- The coder runs as the same user as Night Shift, so a hostile issue can make it read `~/.night-shift/webhook-secret` and
+  leak it in a form no exact-match redaction catches. Anyone holding the secret can forge signed webhook events.
+- So a webhook body is a hint and GitHub is the truth. No decision rests on what a signed body claims when GitHub can
+  confirm it through the connector, which acts as the owner:
+  - Before an issue is claimed, it is read again (`GET /repos/{repo}/issues/{n}`). It must be open, carry the label now
+    and not be a pull request.
+  - Before a `/merge` or `/close` is acted on, the comment is read again (`GET /repos/{repo}/issues/comments/{id}`). Its
+    author must be the owner, its body must parse to the same command and it must sit on that pull request.
+  - Otherwise the event is ignored with the reason "not confirmed by GitHub". A failed read ignores it too, and logs it.
+- The first filters on the signed body stay. A merge still needs the head the owner was asked about.
+- Nothing posted to GitHub can carry the exact secret (the choke point above), and the Sprite holds no other secret.
+- Limits: a secret changed beyond exact matching (split, encoded) is not caught, and a forger with the secret can still
+  make Night Shift look at a real labelled issue.
 
 ### Runner hooks (src/runner.js)
 
@@ -156,3 +193,7 @@ hooks.onIssueComment(event);
   (`runner.recover()`) before they read the journal.
 - After `restore` the runner does nothing: a restarted run reads the ledger and carries on. Anything
   a hook needs to survive a restore belongs in the ledger, not on disk or in memory.
+- On a real Sprite `restore` answers at once and the environment restarts about a second later. Once it has returned,
+  `runner.halted()` is true: `run` starts nothing, `onIssueComment` does nothing, the queue starts no more jobs (what it
+  holds waits) and the webhook handler answers 503 without recording the delivery or starting work. The next process
+  rebuilds the queue from GitHub.

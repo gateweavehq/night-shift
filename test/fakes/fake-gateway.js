@@ -69,6 +69,11 @@ export async function startFakeGateway({ repo = "acme/widgets", agentLogin = "ni
 			);
 			return json(res, 200, paginate(wanted));
 		}
+		const one = /^\/issues\/(\d+)$/.exec(rest);
+		if (req.method === "GET" && one) {
+			const issue = state.issues.find((i) => i.number === Number(one[1]));
+			return issue ? json(res, 200, issue) : json(res, 404, { message: "not found" });
+		}
 		const match = /^\/issues\/(\d+)\/comments$/.exec(rest);
 		if (match) {
 			const number = Number(match[1]);

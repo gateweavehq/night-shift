@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createAskAndMerge, renderAsk } from "../src/ask.js";
 import { readLedger } from "../src/ledger.js";
-import { SHA, world } from "./fakes/ask-world.js";
+import { SHA, commentEvent, world } from "./fakes/ask-world.js";
 
 const reader = {
 	findings: [
@@ -106,7 +106,7 @@ test("recovery records the head that was asked about, and a later /merge asks ag
 	const answer = await build().onIssueComment({
 		action: "created",
 		issue: { number: 7, pull_request: {} },
-		comment: { body: "/merge", user: { login: "owner" } },
+		comment: { id: commentEvent("/merge").comment.id, body: "/merge", user: { login: "owner" } },
 		sender: { login: "owner" },
 		repository: { full_name: "acme/widgets" },
 	});

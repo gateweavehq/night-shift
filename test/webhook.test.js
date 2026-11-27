@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { appendFileSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { createGateway } from "../src/gateway.js";
 import { createLog } from "../src/log.js";
@@ -18,6 +18,7 @@ async function setup(extra = {}, fakeOptions = {}) {
 	const fake = await startFakeGateway({ issues: [{ number: 5, labels: [{ name: "night-shift" }] }], ...fakeOptions });
 	const logs = [];
 	const log = createLog({ secrets: [SECRET], write: (line) => logs.push(line) });
+	const deliveriesFile = join(mkdtempSync(join(tmpdir(), "ns-hook-")), "deliveries.jsonl");
 	const onIssueCalls = [];
 	const onCommentCalls = [];
 	const app = createApp({
@@ -27,6 +28,7 @@ async function setup(extra = {}, fakeOptions = {}) {
 		log,
 		onIssue: async (job) => void onIssueCalls.push(job.number),
 		onComment: async (payload) => void onCommentCalls.push(payload.comment.body),
+		deliveriesPath: deliveriesFile,
 		...extra,
 	});
 	const { port } = await app.listen(0, "127.0.0.1");
@@ -41,12 +43,13 @@ async function setup(extra = {}, fakeOptions = {}) {
 		return { status: res.status, ms: performance.now() - started };
 	}
 	return {
-		app, fake, logs, post, onIssueCalls, onCommentCalls,
+		app, fake, logs, post, deliveriesFile, onIssueCalls, onCommentCalls,
 		async stop() {
 			await app.queue.idle();
 			app.server.closeAllConnections();
 			await app.close();
 			await fake.close();
+			rmSync(dirname(deliveriesFile), { recursive: true, force: true });
 		},
 	};
 }
@@ -408,5 +411,55 @@ test("a failure that will not pass is logged after the retries, and a 4xx is not
 		assert.equal(denied.fake.state.requests.filter((r) => r.path.endsWith("/comments")).length, 1);
 	} finally {
 		await denied.stop();
+	}
+});
+
+test("after a restore the handler answers 503 and starts nothing, and a halted queue keeps what it holds", async () => {
+	let halted = false;
+	const t = await setup({ halted: () => halted });
+	try {
+		assert.equal((await t.post("issues", labeled(5))).status, 202);
+		await t.app.queue.idle();
+		assert.deepEqual(t.onIssueCalls, [5]);
+
+		halted = true;
+		const deliveries = readFileSync(t.deliveriesFile, "utf8").length;
+		assert.equal((await t.post("issues", labeled(5), { delivery: "after-restore" })).status, 503);
+		assert.equal((await t.post("issue_comment", { action: "created", repository, issue: { number: 5 }, comment: { body: "/merge" } })).status, 503);
+		assert.equal((await t.post("issues", labeled(5), { signature: "sha256=00" })).status, 401);
+		assert.equal(readFileSync(t.deliveriesFile, "utf8").length, deliveries);
+		assert.deepEqual(t.onCommentCalls, []);
+
+		// The same queue, halted, holds an item and starts nothing.
+		const worked = [];
+		const queue = (await import("../src/queue.js")).createQueue({ process: async (n) => void worked.push(n), log: { error() {} }, halted: () => halted });
+		assert.equal(queue.enqueue(7), true);
+		await new Promise((resolve) => setTimeout(resolve, 30));
+		assert.deepEqual(worked, []);
+		assert.deepEqual(queue.pending(), [7]);
+	} finally {
+		await t.stop();
+	}
+});
+
+test("a forged labeled delivery for an issue GitHub shows without the label, closed, or as a pull request makes no claim", async () => {
+	const t = await setup({}, {
+		issues: [
+			{ number: 5, labels: [{ name: "night-shift" }] },
+			{ number: 6, labels: [] },
+			{ number: 7, labels: [{ name: "night-shift" }], state: "closed" },
+			{ number: 8, labels: [{ name: "night-shift" }], pull_request: { url: "x" } },
+		],
+	});
+	try {
+		for (const number of [6, 7, 8, 404, 5]) {
+			assert.equal((await t.post("issues", labeled(number))).status, 202);
+			await t.app.queue.idle();
+		}
+		assert.deepEqual(t.onIssueCalls, [5]);
+		for (const number of [6, 7, 8, 404]) assert.deepEqual(t.fake.commentsOn(number), []);
+		assert.match(t.logs.join(""), /not confirmed by GitHub/);
+	} finally {
+		await t.stop();
 	}
 });

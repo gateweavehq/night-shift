@@ -123,14 +123,15 @@ function numberOf(value, name) {
  * @param {object} deps.config parsed config; ownerLogin is needed
  * @param {object} deps.log
  * @param {{ append: Function }} [deps.journal] optional: where a lesson is also written at once
+ * @param {object} [deps.retry] `{ delays, sleep }` for the GitHub reads and writes
  */
-export function createAskAndMerge({ gateway, config, log, journal, github, pulls }) {
+export function createAskAndMerge({ gateway, config, log, journal, github, pulls, retry }) {
 	if (!config?.ownerLogin) throw new Error('ask: config needs "ownerLogin"');
 
 	github ??= createGithub({ gateway, repo: config.repo });
 	pulls ??= createPulls({ gateway, repo: config.repo });
 	const store = createAskStore({ github, config });
-	const merger = createMerger({ github, pulls, config, log, journal });
+	const merger = createMerger({ github, pulls, config, log, journal, retry });
 	const owner = String(config.ownerLogin).toLowerCase();
 	const asking = new Map(); // pull request -> promise, so two calls cannot both send
 
@@ -175,13 +176,38 @@ export function createAskAndMerge({ gateway, config, log, journal, github, pulls
 			askedSha = posted.sha;
 		} else {
 			const comment = [`@${config.ownerLogin}`, text.subject, text.body, askLine(prNumber, headSha)].join("\n\n");
-			await withRetry(() => github.createComment(prNumber, comment), { log, what: `ask on pull request ${prNumber}` });
+			await withRetry(() => github.createComment(prNumber, comment), { log, what: `ask on pull request ${prNumber}`, ...retry });
 		}
 		const record = { pr: prNumber, issue: issueNumber, sha: askedSha };
 		const note = `Asked the owner on pull request #${prNumber} whether to merge it. Waiting for the answer.\n\n${marker("asked", record)}`;
-		await withRetry(() => github.createComment(issueNumber, note), { log, what: `record the ask for issue ${issueNumber}` });
+		await withRetry(() => github.createComment(issueNumber, note), { log, what: `record the ask for issue ${issueNumber}`, ...retry });
 		log?.info("asked the owner", { issue: issueNumber, pullRequest: prNumber });
 		return { asked: true };
+	}
+
+	// A signed webhook body is a hint. Before anything is merged or closed, GitHub is asked what the comment really
+	// is: its author must be the owner, its body must be the same command, and it must sit on this pull request.
+	// A read that fails ignores the event and never acts.
+	async function confirmed(event, command) {
+		const id = event.comment?.id;
+		if (!Number.isInteger(id)) return false;
+		let real;
+		try {
+			real = await withRetry(() => github.getComment(id), { log, what: `confirm comment ${id}`, ...retry });
+		} catch (error) {
+			log?.error("comment ignored: GitHub could not confirm it", { pullRequest: event.issue.number, reason: "not confirmed by GitHub", error });
+			return false;
+		}
+		const again = parseCommentCommand(real?.body);
+		const issueUrl = /\/issues\/(\d+)$/.exec(String(real?.issue_url ?? ""));
+		return (
+			String(real?.user?.login ?? "").toLowerCase() === owner &&
+			again !== null &&
+			again.action === command.action &&
+			again.reason === command.reason &&
+			issueUrl !== null &&
+			Number(issueUrl[1]) === event.issue.number
+		);
 	}
 
 	return {
@@ -209,6 +235,7 @@ export function createAskAndMerge({ gateway, config, log, journal, github, pulls
 			if (author !== owner || sender !== owner) return { result: "ignored", reason: "not the owner" };
 			const command = parseCommentCommand(event.comment?.body);
 			if (!command) return { result: "ignored", reason: "not a command" };
+			if (!(await confirmed(event, command))) return { result: "ignored", reason: "not confirmed by GitHub" };
 			const found = await store.find(event.issue.number);
 			if (!found) return { result: "ignored", reason: "no open ask for this pull request" };
 			log?.info("the owner answered on the pull request", { pullRequest: found.ask.pr, action: command.action });

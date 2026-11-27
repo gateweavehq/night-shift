@@ -131,11 +131,11 @@ function clip(text, max) {
  * Carries out the owner's answer. It never trusts who answered: callers check that first.
  * `journal` is optional; the lesson is also in the ledger, which rebuilds the journal after a restore.
  */
-export function createMerger({ github, pulls, config, log, journal }) {
+export function createMerger({ github, pulls, config, log, journal, retry }) {
 	const busy = new Set();
 
 	async function post(number, body) {
-		return withRetry(() => github.createComment(number, body), { log, what: `comment on ${number}` });
+		return withRetry(() => github.createComment(number, body), { log, what: `comment on ${number}`, ...retry });
 	}
 
 	// One comment per distinct text: a repeated /merge or /close must not repeat it.

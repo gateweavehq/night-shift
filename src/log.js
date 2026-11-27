@@ -45,6 +45,8 @@ export function createRedactor({ secrets = [] } = {}) {
 	}
 	// How far a capture window must reach past its limit; see `boundedRedacted`.
 	redactText.maxSecretLength = needles.reduce((max, needle) => Math.max(max, needle.length), 0);
+	// The raw secrets, for a check that a text holds one exactly. The gateway uses it to refuse file content.
+	redactText.secrets = Object.freeze([...new Set(raw)]);
 	return redactText;
 }
 

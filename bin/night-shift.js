@@ -1,19 +1,21 @@
 #!/usr/bin/env node
-// The night-shift command: `serve` and `doctor`.
+// The night-shift command: `serve`, `doctor` and `setup`.
 
 import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { createAskAndMerge } from "../src/ask.js";
 import { configPaths, isValidWebhookSecret, loadConfig, WEBHOOK_SECRET_PROBLEM } from "../src/config.js";
 import { createCoder } from "../src/coder/index.js";
-import { createGateway } from "../src/gateway.js";
+import { createGateway, modelBaseUrl, redactingGateway } from "../src/gateway.js";
 import { createJournal } from "../src/journal.js";
 import { createLog, createRedactor, hasKeyShape } from "../src/log.js";
 import { createModelClient } from "../src/models.js";
-import { createReader } from "../src/reader.js";
+import { assertFamilies, createReader } from "../src/reader.js";
 import { createRunner } from "../src/runner.js";
 import { createApp } from "../src/server.js";
+import { main as setupMain } from "../src/setup.js";
 import { createSpriteEnv } from "../src/sprite.js";
 
 const CREDENTIAL_FILES = {
@@ -54,33 +56,53 @@ export function doctor({ env = process.env, claudeDir, codexDir, home = homedir(
 	return { ok: problems.length === 0, problems };
 }
 
-// `hooks` ({ afterPullRequest, onIssueComment }) is how later slices plug in; see AGENTS.md.
-async function serve({ env, stdout, hooks }) {
+/**
+ * `hooks` ({ afterPullRequest, onIssueComment }) replaces the ask and merge hooks; without it serve wires
+ * src/ask.js in. `deps` is for tests only; each part defaults to the real one:
+ * `gateway` (the raw gateway, before the secret filter is put around it), `spriteEnv`, `coder`, `coderOptions`
+ * (passed to createCoder), `reader`, `runnerOptions` (passed to createRunner), `retry`, `logWrite` and
+ * `onListening({ app, runner, port, close })`. With `onListening`, serve installs no signal handlers.
+ */
+async function serve({ env, stdout, hooks, deps = {} }) {
 	const { config, webhookSecret } = await loadConfig({ env });
-	const log = createLog({ secrets: [webhookSecret] });
+	// Before anything is built, so a bad config is reported for what it is.
+	assertFamilies(config);
+	const log = createLog({ secrets: [webhookSecret], write: deps.logWrite });
 	// What the coder or the reader wrote is cleaned with the same secrets as the log, before any text is cut.
 	const redact = createRedactor({ secrets: [webhookSecret] });
-	const gateway = createGateway();
+	// Every GitHub write of every module goes through this one filter, as defence in depth behind the redaction the
+	// runner already does. The model calls pass through it unchanged.
+	const gateway = redactingGateway(deps.gateway ?? createGateway(), redact);
 	const models = createModelClient({ gateway, redact });
 	const stateDir = dirname(configPaths({ env }).configPath);
 	const minute = 60_000;
+	const journal = createJournal({ dir: join(stateDir, "journal"), redact });
+	const coder =
+		deps.coder ??
+		createCoder(config, {
+			models,
+			redact,
+			// Claude Code needs the base URL; the others do not look at it.
+			baseUrl: config.coder?.kind === "claude-code" ? await modelBaseUrl({ config, env, gateway }) : undefined,
+			wallClockMs: (config.limits?.coderMinutes ?? 15) * minute,
+			...deps.coderOptions,
+		});
+	// The owner's yes or no is read from the pull request. Mail is not part of the first version.
+	const ask = hooks ? null : createAskAndMerge({ gateway, config, log, journal, retry: deps.retry });
 	// The runner checks that the reader's model family differs from the coder's, and refuses to start if not.
 	const runner = createRunner({
 		config,
 		gateway,
-		spriteEnv: createSpriteEnv({ redact }),
-		coder: createCoder(config, {
-			models,
-			redact,
-			baseUrl: config.coder?.baseUrl ?? env.NIGHT_SHIFT_MODEL_BASE_URL,
-			wallClockMs: (config.limits?.coderMinutes ?? 15) * minute,
-		}),
-		reader: createReader({ models, model: config.reader?.model, redact }),
-		journal: createJournal({ dir: join(stateDir, "journal"), redact }),
+		spriteEnv: deps.spriteEnv ?? createSpriteEnv({ redact }),
+		coder,
+		reader: deps.reader ?? createReader({ models, model: config.reader?.model, redact }),
+		journal,
 		dataDir: join(stateDir, "runs"),
 		log,
 		redact,
-		hooks,
+		retry: deps.retry,
+		hooks: hooks ?? { afterPullRequest: ask.afterPullRequest, onIssueComment: ask.onIssueComment },
+		...deps.runnerOptions,
 	});
 	// The journal is rebuilt from the ledger first, because a restore rolled it back. It starts before the
 	// server listens, so no job can start without it: `runner.run` waits for a recovery that has begun, and
@@ -93,26 +115,35 @@ async function serve({ env, stdout, hooks }) {
 		gateway,
 		log,
 		deliveriesPath: configPaths({ env }).deliveriesPath,
+		retry: deps.retry,
+		// After a restore returns, the restart is coming: no job starts and no delivery is taken.
+		halted: () => runner.halted(),
 		onIssue: ({ number }) => runner.run({ number }),
 		onComment: (event) => runner.onIssueComment(event),
 	});
-	const port = Number(env.PORT ?? config.port ?? 8080);
-	await app.listen(port);
+	const { port } = await app.listen(Number(env.PORT ?? config.port ?? 8080));
 	log.info("listening", { port, repo: config.repo, label: config.label });
 	stdout.write(`night-shift is listening on port ${port}\n`);
 
 	// After listen, so a delivery that arrives while we catch up is not lost, and after the journal is rebuilt.
 	recovery.then(() => app.reconcile()).catch((error) => log.error("reconcile failed", { error }));
 
-	const stop = () => {
+	const close = async () => {
 		app.server.closeAllConnections?.();
-		app.close().then(() => process.exit(0));
+		await app.close();
+	};
+	if (deps.onListening) {
+		deps.onListening({ app, runner, port, close, recovery });
+		return;
+	}
+	const stop = () => {
+		close().then(() => process.exit(0));
 	};
 	process.once("SIGTERM", stop);
 	process.once("SIGINT", stop);
 }
 
-export async function main(argv, { env = process.env, stdout = process.stdout, stderr = process.stderr, hooks } = {}) {
+export async function main(argv, { env = process.env, stdout = process.stdout, stderr = process.stderr, hooks, deps } = {}) {
 	const command = argv[0];
 	if (command === "doctor") {
 		const { ok, problems } = doctor({ env });
@@ -120,11 +151,15 @@ export async function main(argv, { env = process.env, stdout = process.stdout, s
 		for (const problem of problems) stderr.write(`night-shift doctor: ${problem}\n`);
 		return ok ? 0 : 1;
 	}
+	if (command === "setup") {
+		// The same code as `node src/setup.js`: it prints its own usage and returns the exit code.
+		return setupMain(argv.slice(1), { env, stdout, stderr, ...deps?.setup });
+	}
 	if (command === "serve") {
-		await serve({ env, stdout, hooks });
+		await serve({ env, stdout, hooks, deps });
 		return null; // keeps running
 	}
-	stderr.write("usage: night-shift <serve|doctor>\n");
+	stderr.write("usage: night-shift <serve|doctor|setup>\n");
 	return 2;
 }
 

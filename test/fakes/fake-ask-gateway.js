@@ -2,7 +2,9 @@
 // (issue comments, the open labelled issues, pull requests, the merge, the branch refs). It keeps what
 // was done, so a test can count it.
 
-export function createFakeAskGateway({ repo = "acme/widgets", agentLogin = "night-shift-bot" } = {}) {
+// `published` is a Map of comment id -> the comment as GitHub shows it, for comments a test made up (see commentEvent
+// in ask-world.js). A comment this gateway stored itself is found by its id as well.
+export function createFakeAskGateway({ repo = "acme/widgets", agentLogin = "night-shift-bot", published = new Map() } = {}) {
 	const state = {
 		issues: [], // { number, labels: [{ name }], state }
 		comments: new Map(), // number -> [{ id, user, body }]
@@ -19,7 +21,7 @@ export function createFakeAskGateway({ repo = "acme/widgets", agentLogin = "nigh
 	const root = `/repos/${repo}`;
 
 	function addComment(number, login, body) {
-		const comment = { id: state.nextId++, user: { login }, body };
+		const comment = { id: state.nextId++, user: { login }, body, issue_url: `https://api.github.com/repos/${repo}/issues/${number}` };
 		state.comments.set(number, [...(state.comments.get(number) ?? []), comment]);
 		return comment;
 	}
@@ -34,7 +36,14 @@ export function createFakeAskGateway({ repo = "acme/widgets", agentLogin = "nigh
 				const open = state.issues.filter((issue) => issue.state === "open" && issue.labels.some((l) => l.name === url.searchParams.get("labels")));
 				return { status: 200, data: Number(url.searchParams.get("page") ?? 1) === 1 ? open : [] };
 			}
-			let match = /^\/issues\/(\d+)\/comments$/.exec(rest);
+			let match = /^\/issues\/comments\/(\d+)$/.exec(rest);
+			if (match && method === "GET") {
+				const id = Number(match[1]);
+				const stored = [...state.comments.values()].flat().find((comment) => comment.id === id);
+				const shown = published.get(id) ?? stored;
+				return shown ? { status: 200, data: structuredClone(shown) } : { status: 404, data: { message: "Not Found" } };
+			}
+			match = /^\/issues\/(\d+)\/comments$/.exec(rest);
 			if (match) {
 				const number = Number(match[1]);
 				if (method === "GET") {

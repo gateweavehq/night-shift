@@ -1,0 +1,425 @@
+// `main(["serve"])` end to end, with fakes and no network: the webhook, the claim, the runner, the ask, the merge,
+// the filter in front of every GitHub write and the stop after a restore.
+import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
+import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { test } from "node:test";
+import { main } from "../bin/night-shift.js";
+import { readLedger } from "../src/ledger.js";
+import { sign } from "../src/webhook.js";
+import { createFakeGithub } from "./fakes/fake-github.js";
+import { createFakeWorkspaceFactory } from "./fakes/fake-workspace.js";
+
+const OWNER = "owner";
+const REPO = "acme/widgets";
+// 64 hex characters, as setup makes it. Its 8-character pieces do not occur in ordinary text.
+const SECRET = "9f3c1b7ad25e46808fb1c7d3e5a2940b6d18c3f7a5e2b9046c1d8f3a7e5b2c90";
+const KEY = "sk-test-not-a-key";
+const FILES = { "package.json": '{"scripts":{"test":"node --test"}}', "src/app.js": "export const value = 1;\n" };
+const green = { exitCode: 0, output: "all good" };
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+async function until(check, what = "the condition") {
+	for (let i = 0; i < 400; i++) {
+		if (await check()) return;
+		await sleep(10);
+	}
+	throw new Error(`timed out waiting for ${what}`);
+}
+
+const pieces = (secret) => Array.from({ length: secret.length - 7 }, (_, i) => secret.slice(i, i + 8));
+// Every place a secret or a piece of it could be.
+const leaks = (text) => [SECRET, KEY, ...pieces(SECRET)].filter((needle) => text.includes(needle));
+
+const writesOf = (github, { blobs = false } = {}) =>
+	github.state.requests
+		.filter((r) => ["POST", "PATCH", "PUT"].includes(r.method) && r.body !== undefined)
+		.filter((r) => blobs || !r.path.endsWith("/git/blobs"))
+		.map((r) => `${r.method} ${r.path} ${JSON.stringify(r.body)}`);
+
+const writeApp = (content) => async ({ workdir }) => {
+	await writeFile(path.join(workdir, "src", "app.js"), content);
+	return { ok: true, summary: "Changed the value." };
+};
+
+/** Starts `main(["serve"])` over an in-memory GitHub, a Sprite whose restore returns at once, and scripted coder, tests and reader. */
+async function startService({ coderKind = "edit-loop", configExtra = {}, deps: extraDeps = {}, issues = {}, baseUrl } = {}) {
+	const dir = mkdtempSync(path.join(tmpdir(), "ns-serve-e2e-"));
+	const config = {
+		repo: REPO,
+		label: "night-shift",
+		agentLogin: OWNER,
+		ownerLogin: OWNER,
+		coder: { kind: coderKind, model: "coder-model", family: "alpha" },
+		reader: { model: "reader-model", family: "beta" },
+		limits: { maxAttempts: 2, coderMinutes: 1, testMinutes: 1 },
+		...configExtra,
+	};
+	writeFileSync(path.join(dir, "config.json"), JSON.stringify(config));
+	writeFileSync(path.join(dir, "webhook-secret"), SECRET);
+	const github = createFakeGithub({ agentLogin: OWNER, issues, hexShas: true });
+	const script = { coder: [], tests: [], reviews: [] };
+	const seen = { coder: [], tests: [], restores: [], checkpoints: 0, logs: [] };
+	const sprite = {
+		checkpoint: async () => `v${seen.checkpoints++}`,
+		// A real restore answers at once and the process is replaced about a second later. This one only answers.
+		restore: async (id) => void seen.restores.push(id),
+		listCheckpoints: async () => [],
+		task: { start: async () => {}, refresh: async () => {}, end: async () => {} },
+	};
+	const workspaces = createFakeWorkspaceFactory({ default: FILES });
+	let live;
+	const deps = {
+		// With `baseUrl`, the gateway can also say where a connector lives, as the real one does.
+		gateway: baseUrl ? { call: github.call, baseUrl } : github,
+		spriteEnv: sprite,
+		reader: { review: async () => script.reviews.shift() ?? { findings: [], notChecked: "runtime behaviour" } },
+		retry: { delays: [], sleep: async () => {} },
+		logWrite: (line) => seen.logs.push(line),
+		runnerOptions: {
+			createWorkspace: async (options) => workspaces(options),
+			openWorkspace: async (options) => workspaces.open(options),
+			runTests: async (options) => {
+				seen.tests.push(options);
+				const next = script.tests.shift() ?? green;
+				return { source: "given", timedOut: false, cleanup: null, started: true, durationMs: 1200, ...next, command: options.command };
+			},
+		},
+		onListening: (handle) => void (live = handle),
+		...extraDeps,
+	};
+	if (coderKind === "edit-loop" && !extraDeps.coderOptions) {
+		deps.coder = {
+			run: async (task) => {
+				seen.coder.push(task);
+				return (script.coder.shift() ?? writeApp("export const value = 2;\n"))(task);
+			},
+		};
+	}
+	const env = {
+		NIGHT_SHIFT_CONFIG: path.join(dir, "config.json"),
+		NIGHT_SHIFT_WEBHOOK_SECRET_FILE: path.join(dir, "webhook-secret"),
+		PORT: "0",
+	};
+	const stdout = { write() {} };
+	assert.equal(await main(["serve"], { env, stdout, deps }), null);
+	let counter = 0;
+	const service = {
+		dir,
+		github,
+		script,
+		seen,
+		sprite,
+		app: live.app,
+		runner: live.runner,
+		deliveriesFile: path.join(dir, "deliveries.jsonl"),
+		ledger: (number) => readLedger(github.commentsOn(number), { login: OWNER }),
+		steps: (number) => readLedger(github.commentsOn(number), { login: OWNER }).map((e) => e.step),
+		async post(event, payload, { signature, delivery = `d-${++counter}` } = {}) {
+			const raw = JSON.stringify(payload);
+			const res = await fetch(`http://127.0.0.1:${live.port}/webhook`, {
+				method: "POST",
+				headers: {
+					"content-type": "application/json",
+					"x-github-event": event,
+					"x-github-delivery": delivery,
+					"x-hub-signature-256": signature ?? sign(SECRET, raw),
+				},
+				body: raw,
+			});
+			return res.status;
+		},
+		label: (number) => service.post("issues", { action: "labeled", label: { name: "night-shift" }, issue: { number }, repository: { full_name: REPO } }),
+		// A comment as GitHub delivers it. `shown` is what is really on GitHub; by default the comment is stored there as the event says.
+		async comment(body, { login = OWNER, sender = login, number = 101, shown } = {}) {
+			const stored = shown === null ? { id: 987_654 } : github.addComment(number, shown?.body ?? body, shown?.login ?? login);
+			return service.post("issue_comment", {
+				action: "created",
+				issue: { number, pull_request: {} },
+				comment: { id: stored.id, body, user: { login } },
+				sender: { login: sender },
+				repository: { full_name: REPO },
+			});
+		},
+		issue: (number, extra = {}) =>
+			github.state.issues.set(number, { number, state: "open", labels: [{ name: "night-shift" }], title: "Fix the value", body: "Make the value 2.", ...extra }),
+		async stop() {
+			await live.app.queue.idle();
+			await live.close();
+			rmSync(dir, { recursive: true, force: true });
+		},
+	};
+	return service;
+}
+
+async function withService(options, fn) {
+	const service = await startService(options);
+	try {
+		await fn(service);
+	} finally {
+		await service.stop();
+	}
+}
+
+// ---- the whole path ----
+
+test("a signed issues.labeled webhook ends in an open pull request and one ask, and the owner's /merge merges the asked head", async () => {
+	await withService({}, async (t) => {
+		t.issue(1);
+		assert.equal(await t.label(1), 202);
+		await until(() => t.steps(1).includes("asked"), "the ask");
+
+		assert.deepEqual(t.steps(1), ["claimed", "checkpoint", "green", "review", "publishing", "pull-request", "asked"]);
+		assert.equal(t.github.state.pulls.length, 1);
+		const pull = t.github.state.pulls[0];
+		assert.equal(pull.state, "open");
+		const asks = t.github.commentsOn(101).filter((c) => /asks once/.test(c.body));
+		assert.equal(asks.length, 1);
+		assert.match(asks[0].body, /^@owner\n/);
+		assert.match(asks[0].body, /Comment \/merge/);
+		const asked = t.ledger(1).find((e) => e.step === "asked");
+		assert.deepEqual([asked.pr, asked.sha], [101, pull.head.sha]);
+
+		// Another login's /merge does nothing, even when the event says it came from the owner.
+		assert.equal(await t.comment("/merge", { login: "mallory" }), 202);
+		assert.equal(await t.comment("/merge", { login: OWNER, shown: { login: "mallory" } }), 202);
+		assert.equal(await t.comment("/merge", { login: OWNER, shown: { body: "thanks, looks fine" } }), 202);
+		assert.equal(await t.comment("/merge", { login: OWNER, shown: null }), 202);
+		await until(() => t.github.state.requests.filter((r) => r.path.includes("/issues/comments/")).length >= 3, "the reads of the forged comments");
+		await sleep(50);
+		assert.deepEqual(t.github.state.merges, []);
+		assert.equal(t.steps(1).includes("merged"), false);
+
+		// The owner's own /merge, which GitHub shows as the owner's, merges the head that was asked about.
+		assert.equal(await t.comment("/merge"), 202);
+		await until(() => t.steps(1).includes("merged"), "the merge");
+		assert.deepEqual(t.github.state.merges, [{ number: 101, sha: pull.head.sha }]);
+		assert.equal(pull.merged, true);
+	});
+});
+
+test("a /merge from another login does nothing", async () => {
+	await withService({}, async (t) => {
+		t.issue(1);
+		await t.label(1);
+		await until(() => t.steps(1).includes("asked"), "the ask");
+		const reads = () => t.github.state.requests.length;
+		const before = reads();
+		assert.equal(await t.comment("/merge", { login: "mallory" }), 202);
+		await sleep(100);
+		assert.deepEqual(t.github.state.merges, []);
+		// The signed body is the first filter: GitHub is not even asked.
+		assert.equal(t.github.state.requests.slice(before).filter((r) => r.path.includes("/issues/comments/")).length, 0);
+		assert.equal(t.steps(1).at(-1), "asked");
+	});
+});
+
+test("a forged, correctly signed issues.labeled for an issue GitHub shows without the label makes no claim", async () => {
+	await withService({}, async (t) => {
+		t.issue(2, { labels: [] });
+		t.issue(3, { state: "closed" });
+		t.issue(4, { pull_request: { url: "x" } });
+		for (const number of [2, 3, 4, 99]) {
+			assert.equal(await t.label(number), 202);
+			await t.app.queue.idle();
+		}
+		for (const number of [2, 3, 4, 99]) assert.deepEqual(t.github.commentsOn(number), [], `issue ${number}`);
+		assert.equal(t.seen.coder.length, 0);
+		assert.equal(t.seen.checkpoints, 0);
+		assert.match(t.seen.logs.join(""), /not confirmed by GitHub/);
+	});
+});
+
+// ---- the filter in front of GitHub ----
+
+const LEAKY = `The failing test printed ${SECRET} and ${KEY}`;
+
+test("the coder's output, the reader's findings and the issue text leave no secret in any GitHub write", async () => {
+	await withService({}, async (t) => {
+		t.issue(1, { title: `Fix the value ${SECRET}`, body: `Token ${KEY} and ${SECRET}` });
+		t.script.coder.push(async ({ workdir }) => {
+			await writeFile(path.join(workdir, "src", "app.js"), "export const value = 2;\n");
+			return { ok: true, summary: LEAKY };
+		});
+		t.script.tests.push({ exitCode: 0, output: LEAKY });
+		t.script.reviews.push({
+			findings: [{ rank: 1, severity: "nit", file: "src/app.js", line: 1, claim: LEAKY, evidence: LEAKY, fix: LEAKY }],
+			notChecked: LEAKY,
+		});
+		await t.label(1);
+		await until(() => t.steps(1).includes("asked"), "the ask");
+		// The owner pastes the secret into a /close reason. Nothing upstream cleaned that text.
+		assert.equal(await t.comment(`/close it printed ${SECRET} and ${KEY}`), 202);
+		await until(() => t.steps(1).includes("declined"), "the decline");
+
+		const writes = writesOf(t.github);
+		assert.ok(writes.length > 8);
+		assert.deepEqual(leaks(writes.join("\n")), []);
+		assert.deepEqual(t.github.state.blobs.filter((b) => leaks(b.toString("utf8")).length > 0), []);
+		assert.match(t.github.state.pulls[0].title, /^Fix the value/);
+	});
+});
+
+test("red tests that print the secret leave it out of the ledger and the lesson", async () => {
+	await withService({}, async (t) => {
+		t.issue(1);
+		t.script.tests.push({ exitCode: 1, output: `${LEAKY}\nnot ok 1 - value` });
+		await t.label(1);
+		await until(() => t.seen.restores.length === 1, "the restore");
+		assert.deepEqual(t.steps(1), ["claimed", "checkpoint", "attempt-failed"]);
+		assert.deepEqual(leaks(writesOf(t.github).join("\n")), []);
+		assert.match(t.github.commentsOn(1).at(-1).body, /not ok 1 - value/);
+	});
+});
+
+test("a coder that writes the secret into a file gets its blob write refused and the attempt failed", async () => {
+	await withService({}, async (t) => {
+		t.issue(1);
+		t.script.coder.push(async ({ workdir }) => {
+			await writeFile(path.join(workdir, "src", "app.js"), `export const leaked = "${SECRET}";\n`);
+			return { ok: true, summary: "Changed the value." };
+		});
+		await t.label(1);
+		await until(() => t.seen.restores.length === 1, "the restore");
+
+		assert.deepEqual(t.steps(1), ["claimed", "checkpoint", "green", "review", "attempt-failed"]);
+		assert.equal(t.github.state.blobs.length, 0, "the blob was never stored");
+		assert.deepEqual(t.github.state.pulls, []);
+		assert.deepEqual(t.github.state.commits, []);
+		assert.equal(t.github.state.requests.filter((r) => r.path.endsWith("/git/blobs")).length, 0, "the write was refused before it reached GitHub");
+		const failed = t.ledger(1).at(-1);
+		assert.match(failed.lesson, /held the webhook secret/);
+		assert.deepEqual(leaks(JSON.stringify(t.github.commentsOn(1))), []);
+		assert.deepEqual(leaks(t.seen.logs.join("")), []);
+	});
+});
+
+test("a file with a fake key in it is committed as it is: file content is never rewritten", async () => {
+	await withService({}, async (t) => {
+		const content = `export const fixture = "${KEY}";\n`;
+		t.issue(1);
+		t.script.coder.push(writeApp(content));
+		await t.label(1);
+		await until(() => t.steps(1).includes("asked"), "the ask");
+		assert.equal(t.github.state.blobs.length, 1);
+		assert.equal(t.github.state.blobs[0].toString("utf8"), content);
+	});
+});
+
+// ---- after a restore ----
+
+test("after a restore returns, the process takes no new work, writes nothing and answers webhooks without starting work", async () => {
+	await withService({}, async (t) => {
+		t.issue(1);
+		t.issue(2);
+		let release;
+		const gate = new Promise((resolve) => (release = resolve));
+		t.script.coder.push(async () => {
+			await gate;
+			return { ok: false, error: "gave up" };
+		});
+		// Both deliveries arrive while the first issue is being worked on.
+		assert.equal(await t.label(1), 202);
+		await until(() => t.seen.coder.length === 1, "the coder");
+		assert.equal(await t.label(2), 202);
+		release();
+		await until(() => t.seen.restores.length === 1, "the restore");
+		await t.app.queue.idle();
+		assert.equal(t.runner.halted(), true);
+
+		// The queued issue waits. It was not claimed and no coder ran for it.
+		assert.deepEqual(t.app.queue.pending(), [2]);
+		assert.deepEqual(t.github.commentsOn(2), []);
+		assert.equal(t.seen.coder.length, 1);
+		assert.equal(t.seen.checkpoints, 1);
+
+		// A new webhook is answered, starts nothing and leaves no trace.
+		const requests = t.github.state.requests.length;
+		const deliveries = statSync(t.deliveriesFile).size;
+		t.issue(3);
+		assert.equal(await t.label(3), 503);
+		assert.equal(await t.comment("/merge"), 503);
+		assert.equal(await t.post("ping", {}), 503);
+		assert.equal(await t.post("issues", {}, { signature: "sha256=00" }), 401, "a bad signature is still refused");
+		await sleep(100);
+		assert.equal(t.github.state.requests.length, requests, "GitHub was not asked or written to");
+		assert.equal(statSync(t.deliveriesFile).size, deliveries);
+		assert.deepEqual(t.app.queue.pending(), [2]);
+		assert.deepEqual(t.github.commentsOn(3), []);
+		assert.equal(t.seen.restores.length, 1);
+
+		// The runner itself refuses a job and ignores a comment.
+		assert.deepEqual(await t.runner.run({ number: 2 }), { status: "halted" });
+		assert.equal(await t.runner.onIssueComment({ action: "created" }), undefined);
+		assert.deepEqual(t.github.commentsOn(2), []);
+	});
+});
+
+// ---- the model base URL ----
+
+// A stand-in for the `claude` program: it records its environment and changes a file in the working copy.
+function fakeClaude(captured) {
+	return (command, args, options) => {
+		const child = new EventEmitter();
+		child.stdout = new EventEmitter();
+		child.stderr = new EventEmitter();
+		setImmediate(async () => {
+			captured.push({ command, env: options.env });
+			await writeFile(path.join(options.cwd, "src", "app.js"), "export const value = 2;\n");
+			child.stdout.emit("data", JSON.stringify({ type: "result", is_error: false, result: "Changed the value." }));
+			child.emit("close", 0, null);
+		});
+		return child;
+	};
+}
+
+test("Claude Code gets the openrouter base from the gateway list when none is configured", async () => {
+	const captured = [];
+	const asked = [];
+	const service = await startService({
+		coderKind: "claude-code",
+		baseUrl: async (provider) => {
+			asked.push(provider);
+			return "https://api.example.test/v1/gateway/openrouter/conn-1";
+		},
+		deps: { coderOptions: { spawn: fakeClaude(captured), parentEnv: { HOME: tmpdir(), PATH: "" } } },
+	});
+	try {
+		assert.deepEqual(asked, ["openrouter"]);
+		service.issue(1);
+		assert.equal(await service.label(1), 202);
+		await until(() => captured.length === 1, "Claude Code");
+		assert.equal(captured[0].env.ANTHROPIC_BASE_URL, "https://api.example.test/v1/gateway/openrouter/conn-1");
+		assert.equal(captured[0].env.ANTHROPIC_AUTH_TOKEN, "sprites-gateway");
+		await until(() => service.steps(1).includes("asked"), "the ask");
+		assert.equal(asked.length, 1, "the list is read once");
+	} finally {
+		await service.stop();
+	}
+});
+
+test("serve fails clearly when Claude Code has no base URL anywhere", async () => {
+	const dir = mkdtempSync(path.join(tmpdir(), "ns-serve-nourl-"));
+	try {
+		writeFileSync(
+			path.join(dir, "config.json"),
+			JSON.stringify({
+				repo: REPO,
+				label: "night-shift",
+				agentLogin: OWNER,
+				ownerLogin: OWNER,
+				coder: { kind: "claude-code", model: "m", family: "alpha" },
+				reader: { model: "m", family: "beta" },
+			}),
+		);
+		writeFileSync(path.join(dir, "webhook-secret"), SECRET);
+		const env = { NIGHT_SHIFT_CONFIG: path.join(dir, "config.json"), NIGHT_SHIFT_WEBHOOK_SECRET_FILE: path.join(dir, "webhook-secret"), PORT: "0" };
+		const gateway = { call: async () => ({ status: 404, data: {} }), baseUrl: async () => Promise.reject(new Error("no gateway connector for provider \"openrouter\"")) };
+		await assert.rejects(() => main(["serve"], { env, stdout: { write() {} }, deps: { gateway, logWrite() {} } }), /no gateway connector/);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});

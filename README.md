@@ -70,7 +70,7 @@ On the Sprite, in a checkout of this repository:
 node src/setup.js --repo OWNER/REPO --owner-login YOUR_LOGIN --url https://YOUR_SPRITE_URL
 ```
 
-`node src/setup.js --help` lists every option. `setup`:
+`node src/setup.js --help` lists every option, and `node bin/night-shift.js setup ...` runs the same code. `setup`:
 
 - makes `~/.night-shift/webhook-secret`: 32 random bytes as hex, mode 600, with no trailing newline.
   It is never printed, and a second run keeps it.

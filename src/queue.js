@@ -4,7 +4,9 @@
 import { withRetry } from "./github.js";
 import { isFinal, readLedger } from "./ledger.js";
 
-export function createQueue({ process: work, log }) {
+// `halted` says the process is about to be replaced (a checkpoint was restored). A halted queue starts nothing:
+// what is waiting stays waiting, and the next process rebuilds the queue from GitHub.
+export function createQueue({ process: work, log, halted = () => false }) {
 	const waiting = [];
 	const known = new Set();
 	let running = false;
@@ -13,7 +15,7 @@ export function createQueue({ process: work, log }) {
 
 	async function drain() {
 		try {
-			while (waiting.length > 0) {
+			while (waiting.length > 0 && !halted()) {
 				const number = waiting.shift();
 				try {
 					await work(number);
@@ -34,7 +36,7 @@ export function createQueue({ process: work, log }) {
 			if (known.has(number)) return false;
 			known.add(number);
 			waiting.push(number);
-			if (!running) {
+			if (!running && !halted()) {
 				running = true;
 				drained = new Promise((resolve) => {
 					release = resolve;

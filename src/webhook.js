@@ -88,7 +88,9 @@ function first(value) {
 	return Array.isArray(value) ? value[0] : value;
 }
 
-export function createWebhookHandler({ secret, label, repo, queue, onComment = async () => {}, log, deliveries }) {
+// `halted` says a checkpoint was restored and this process is about to be replaced. Until then a delivery gets
+// a 503 and starts nothing, and is not recorded as handled: GitHub or the owner can send it again.
+export function createWebhookHandler({ secret, label, repo, queue, onComment = async () => {}, log, deliveries, halted = () => false }) {
 	if (!secret) throw new Error("a webhook secret is required");
 	if (!repo) throw new Error("the repository is required");
 	const wanted = String(label).toLowerCase();
@@ -104,6 +106,11 @@ export function createWebhookHandler({ secret, label, repo, queue, onComment = a
 		}
 		const event = first(headers["x-github-event"]);
 		const deliveryId = first(headers["x-github-delivery"]);
+
+		if (halted()) {
+			log.info("webhook not taken: this process is about to restart", { event, delivery: deliveryId });
+			return { status: 503, body: { error: "restarting" } };
+		}
 
 		// Before any event is dispatched, a ping included: a redelivery must never do the work twice.
 		if (deliveryId) {

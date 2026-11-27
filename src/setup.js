@@ -1,6 +1,6 @@
 // `night-shift setup`: make the webhook secret, write the config, create the service, and say how to
 // tell GitHub the secret without printing it. Everything outside the process is injected.
-// Run it as `node src/setup.js --repo OWNER/NAME --owner-login LOGIN ...`.
+// Run it as `night-shift setup --repo OWNER/NAME --owner-login LOGIN ...` or `node src/setup.js ...`.
 
 import { randomBytes as nodeRandomBytes } from "node:crypto";
 import { chmod as nodeChmod, mkdir as nodeMkdir, writeFile as nodeWriteFile } from "node:fs/promises";
@@ -163,7 +163,8 @@ export async function setup(
 	return { configPath, secretPath, config, newSecret, newService, webhookUrl };
 }
 
-const USAGE = `usage: node src/setup.js --repo OWNER/NAME --owner-login LOGIN [options]
+const USAGE = `usage: night-shift setup --repo OWNER/NAME --owner-login LOGIN [options]
+       (the same as: node src/setup.js --repo OWNER/NAME --owner-login LOGIN [options])
 
   --label NAME           the issue label that wakes Night Shift (default night-shift)
   --agent-login LOGIN    the login the agent posts as (default: the owner's)

@@ -5,14 +5,15 @@ import { createHash } from "node:crypto";
 
 const json = (status, data) => ({ status, data, headers: {} });
 
-export function createFakeGithub({ repo = "acme/widgets", agentLogin = "night-shift-bot", issues = {}, label = "night-shift" } = {}) {
+export function createFakeGithub({ repo = "acme/widgets", agentLogin = "night-shift-bot", issues = {}, label = "night-shift", hexShas = false } = {}) {
 	const state = {
 		issues: new Map(Object.entries(issues).map(([number, issue]) => [Number(number), { number: Number(number), state: "open", labels: [{ name: label }], body: "", ...issue }])),
 		comments: new Map(),
 		branches: new Map(), // branch -> head sha
 		commits: [], // [{ sha, tree, parents, message }]
 		blobs: [],
-		pulls: [], // [{ number, title, body, head, base }]
+		merges: [], // [{ number, sha }]
+		pulls: [], // [{ number, title, body, head, base, state, merged }]
 		requests: [],
 		nextCommentId: 1,
 		onComment: () => {},
@@ -20,7 +21,7 @@ export function createFakeGithub({ repo = "acme/widgets", agentLogin = "night-sh
 	const root = `/repos/${repo}`;
 
 	function addComment(number, body, login = agentLogin) {
-		const comment = { id: state.nextCommentId++, user: { login }, body };
+		const comment = { id: state.nextCommentId++, user: { login }, body, issue_url: `https://api.github.com/repos/${repo}/issues/${number}` };
 		state.comments.set(number, [...(state.comments.get(number) ?? []), comment]);
 		const match = /<!-- night-shift:v1 (\{.*\}) -->\s*$/.exec(body);
 		if (match) state.onComment(JSON.parse(match[1]).step, comment);
@@ -38,9 +39,16 @@ export function createFakeGithub({ repo = "acme/widgets", agentLogin = "night-sh
 		const paginate = (list) => list.slice((page - 1) * perPage, page * perPage);
 
 		if (method === "GET" && rest === "/issues") {
-			return json(200, paginate([...state.issues.values()].filter((i) => i.state === "open")));
+			const wanted = params.get("labels");
+			const listed = [...state.issues.values()].filter((i) => i.state === "open" && (!wanted || i.labels.some((l) => l.name === wanted)));
+			return json(200, paginate(listed));
 		}
-		let match = /^\/issues\/(\d+)$/.exec(rest);
+		let match = /^\/issues\/comments\/(\d+)$/.exec(rest);
+		if (match && method === "GET") {
+			const found = [...state.comments.values()].flat().find((c) => c.id === Number(match[1]));
+			return found ? json(200, found) : json(404, { message: "Not Found" });
+		}
+		match = /^\/issues\/(\d+)$/.exec(rest);
 		if (match && method === "GET") {
 			const issue = state.issues.get(Number(match[1]));
 			return issue ? json(200, issue) : json(404, { message: "not found" });
@@ -73,7 +81,8 @@ export function createFakeGithub({ repo = "acme/widgets", agentLogin = "night-sh
 			return json(201, { sha: `tree-${hash}` });
 		}
 		if (method === "POST" && rest === "/git/commits") {
-			const sha = `commit-${state.commits.length + 1}`;
+			// The ask only takes real-looking commit ids, so a test that goes through it asks for them.
+			const sha = hexShas ? createHash("sha1").update(`commit-${state.commits.length + 1}`).digest("hex") : `commit-${state.commits.length + 1}`;
 			state.commits.push({ sha, tree: body.tree, parents: body.parents, message: body.message });
 			return json(201, { sha });
 		}
@@ -84,6 +93,9 @@ export function createFakeGithub({ repo = "acme/widgets", agentLogin = "night-sh
 			return json(201, {});
 		}
 		match = /^\/git\/refs\/heads\/(.+)$/.exec(rest);
+		if (match && method === "DELETE") {
+			return state.branches.delete(decodeURIComponent(match[1])) ? json(204, "") : json(422, { message: "Reference does not exist" });
+		}
 		if (match && method === "PATCH") {
 			if (!state.branches.has(match[1])) return json(422, { message: "Reference does not exist" });
 			state.branches.set(match[1], body.sha);
@@ -100,11 +112,34 @@ export function createFakeGithub({ repo = "acme/widgets", agentLogin = "night-sh
 				html_url: `https://github.com/${repo}/pull/${number}`,
 				title: body.title,
 				body: body.body,
-				head: { ref: body.head, repo: { full_name: repo } },
+				state: "open",
+				merged: false,
+				head: { ref: body.head, sha: state.branches.get(body.head), repo: { full_name: repo } },
 				base: { ref: body.base },
 			};
 			state.pulls.push(pull);
 			return json(201, pull);
+		}
+		match = /^\/pulls\/(\d+)$/.exec(rest);
+		if (match && method === "GET") {
+			const pull = state.pulls.find((p) => p.number === Number(match[1]));
+			return pull ? json(200, pull) : json(404, { message: "Not Found" });
+		}
+		if (match && method === "PATCH") {
+			const pull = state.pulls.find((p) => p.number === Number(match[1]));
+			if (!pull) return json(404, { message: "Not Found" });
+			Object.assign(pull, body);
+			return json(200, pull);
+		}
+		match = /^\/pulls\/(\d+)\/merge$/.exec(rest);
+		if (match && method === "PUT") {
+			const pull = state.pulls.find((p) => p.number === Number(match[1]));
+			if (!pull) return json(404, { message: "Not Found" });
+			if (body.sha !== pull.head.sha) return json(409, { message: "Head branch was modified" });
+			state.merges.push({ number: pull.number, sha: body.sha });
+			pull.state = "closed";
+			pull.merged = true;
+			return json(200, { merged: true });
 		}
 		return json(404, { message: `not found: ${method} ${rest}` });
 	}

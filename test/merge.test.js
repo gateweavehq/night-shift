@@ -2,21 +2,13 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { readLedger } from "../src/ledger.js";
 import { parseCommentCommand } from "../src/merge.js";
-import { SHA, world } from "./fakes/ask-world.js";
+import { SHA, commentEvent, world } from "./fakes/ask-world.js";
 
 async function asked() {
 	const w = world();
 	await w.build().afterPullRequest({ issue: 5, pullRequest: 7, headSha: SHA });
 	return w;
 }
-
-const commentEvent = (body, { login = "owner", sender = login, number = 7, pull = true } = {}) => ({
-	action: "created",
-	issue: { number, ...(pull ? { pull_request: {} } : {}) },
-	comment: { body, user: { login } },
-	sender: { login: sender },
-	repository: { full_name: "acme/widgets" },
-});
 
 const steps = (gateway) => readLedger(gateway.commentsOn(5), { login: "owner" }).map((e) => e.step);
 const movedNotes = (gateway) => gateway.commentsOn(7).filter((c) => /A new ask is needed/.test(c.body));
@@ -175,4 +167,40 @@ test("the parser reads only the first line", () => {
 	// Email replies are not answers.
 	assert.equal(parseCommentCommand("YES 4f2a"), null);
 	assert.equal(parseCommentCommand("NO"), null);
+});
+
+test("a signed /merge that GitHub shows differently does not merge", async () => {
+	const { gateway, build } = await asked();
+	const ask = build();
+	for (const event of [
+		// By another login.
+		commentEvent("/merge", { shown: { login: "someone-else" } }),
+		// With another body, or none that parses to a command.
+		commentEvent("/merge", { shown: { body: "thanks" } }),
+		commentEvent("/merge", { shown: { body: "/close" } }),
+		commentEvent("/close not good", { shown: { body: "/close another reason" } }),
+		// Missing.
+		commentEvent("/merge", { shown: null }),
+		// On another pull request or issue.
+		commentEvent("/merge", { shown: { number: 8 } }),
+		// No id at all.
+		{ ...commentEvent("/merge"), comment: { body: "/merge", user: { login: "owner" } } },
+	]) {
+		assert.deepEqual(await ask.onIssueComment(event), { result: "ignored", reason: "not confirmed by GitHub" });
+	}
+	assert.deepEqual(gateway.state.merges, []);
+	assert.deepEqual(gateway.state.closed, []);
+	assert.deepEqual(steps(gateway), ["asked"]);
+});
+
+test("a failed read of the comment ignores the event and never merges", async () => {
+	const { gateway, build } = await asked();
+	const failing = { call: (provider, method, path, ...rest) => (path.includes("/issues/comments/") ? Promise.reject(new Error("network down")) : gateway.call(provider, method, path, ...rest)) };
+	const logged = [];
+	const ask = build({ gateway: failing, retry: { delays: [], sleep: async () => {} }, log: { info() {}, warn() {}, error: (message) => logged.push(message) } });
+	assert.equal((await ask.onIssueComment(commentEvent("/merge"))).reason, "not confirmed by GitHub");
+	assert.deepEqual(gateway.state.merges, []);
+	assert.equal(logged.length, 1);
+	// The same event, once GitHub answers, merges.
+	assert.equal((await build().onIssueComment(commentEvent("/merge"))).result, "merged");
 });
