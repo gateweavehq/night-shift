@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { isAbsolute, join, resolve } from "node:path";
 import { test } from "node:test";
-import { parseConfig } from "../src/config.js";
+import { loadConfig, parseConfig } from "../src/config.js";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { main, parseSetupArgs, secretPipe, setup } from "../src/setup.js";
+import { READ_SECRET_JS, main, parseSetupArgs, secretPipe, setup } from "../src/setup.js";
 
 function sink() {
 	let text = "";
@@ -95,22 +95,19 @@ test("the secret is written with mode 600 and without overwriting", async () => 
 	assert.ok(writes.some(([kind, path, mode]) => kind === "chmod" && path.endsWith("webhook-secret") && mode === 0o600));
 });
 
-test("setup writes the mail and model settings it is given, and checks its input", async () => {
+test("setup writes the model settings it is given, and checks its input", async () => {
 	await inTemp(async (dir) => {
-		const args = parseSetupArgs([
-			"--repo", "acme/widgets", "--owner-login", "owner", "--owner-email", "owner-placeholder", "--mail-inbox", "inbox-placeholder",
-			"--coder-model", "model-a", "--reader-model", "model-b",
-		]);
+		const args = parseSetupArgs(["--repo", "acme/widgets", "--owner-login", "owner", "--coder-model", "model-a", "--reader-model", "model-b"]);
 		await setup(args, { env: { NIGHT_SHIFT_CONFIG: join(dir, "config.json") }, run: ok, stdout: sink() });
 		const config = JSON.parse(readFileSync(join(dir, "config.json"), "utf8"));
-		assert.deepEqual(config.mail, { inboxId: "inbox-placeholder" });
+		assert.equal("mail" in config || "ownerEmail" in config, false);
 		assert.deepEqual(config.coder, { kind: "claude-code", model: "model-a", family: "anthropic" });
 		assert.deepEqual(config.reader, { model: "model-b", family: "openai" });
 	});
 	await assert.rejects(setup({ repo: "nope", ownerLogin: "o" }, { stdout: sink() }), /owner\/name/);
 	await assert.rejects(setup({ repo: "a/b" }, { stdout: sink() }), /owner-login/);
-	await assert.rejects(setup({ repo: "a/b", ownerLogin: "o", mailInbox: "i" }, { stdout: sink() }), /owner-email/);
 	assert.throws(() => parseSetupArgs(["--nope", "x"]), /unexpected/);
+	assert.throws(() => parseSetupArgs(["--owner-email", "x"]), /unexpected/);
 	assert.throws(() => parseSetupArgs(["--repo"]), /unexpected/);
 });
 
@@ -121,10 +118,10 @@ test("the secret on disk is exactly the 64 hex characters the signature check us
 	});
 });
 
-test("the webhook command reads the secret on the Sprite, sends it without a newline and leaves active out", async () => {
+test("the webhook command reads the secret on the Sprite by an absolute path and leaves active out", async () => {
 	await inTemp(async (dir) => {
 		const out = sink();
-		const secretFile = "/home/sprite/.night-shift/webhook-secret";
+		const secretFile = join(dir, "state", "webhook-secret");
 		const env = { NIGHT_SHIFT_CONFIG: join(dir, "config.json"), NIGHT_SHIFT_WEBHOOK_SECRET_FILE: secretFile };
 		const fs = { mkdir: async () => {}, chmod: async () => {}, writeFile: async () => {} };
 		await setup({ ...options, url: "https://sprite.test" }, { env, fs, run: ok, stdout: out });
@@ -132,15 +129,57 @@ test("the webhook command reads the secret on the Sprite, sends it without a new
 		// The Sprite's own shell opens an absolute path: nothing is expanded on the caller's machine.
 		const commandLines = text.split(/\r?\n/).filter((line) => /sprite exec|gh api/.test(line));
 		assert.equal(commandLines.some((line) => line.includes("~")), false);
-		assert.ok(text.includes(`sprite exec -s <sprite> -- sh -c 'tr -d "[:space:]" < "${secretFile}"' | gh api repos/acme/widgets/hooks`));
+		assert.ok(text.includes(`${secretPipe(resolve(secretFile))} | gh api repos/acme/widgets/hooks`));
 		assert.equal(text.includes("active="), false);
 		assert.match(text, /-F "config\[secret\]=@-"/);
 	});
 });
 
+test("a relative config path is resolved to an absolute one, for the files and for the printed command", async () => {
+	await inTemp(async (dir) => {
+		const before = process.cwd();
+		process.chdir(dir);
+		try {
+			const out = sink();
+			const result = await setup(options, { env: { NIGHT_SHIFT_CONFIG: join("rel", "config.json") }, run: ok, stdout: out });
+			const secretPath = join(dir, "rel", "webhook-secret");
+			assert.ok(isAbsolute(result.configPath) && isAbsolute(result.secretPath));
+			assert.equal(readFileSync(result.secretPath, "utf8").length, 64);
+			assert.equal(readFileSync(result.secretPath, "utf8"), readFileSync(secretPath, "utf8"));
+			assert.ok(out.text().includes(secretPipe(result.secretPath)));
+			assert.ok(out.text().includes(`config written to ${result.configPath}`));
+		} finally {
+			process.chdir(before);
+		}
+	});
+});
+
+test("the command pipes exactly the bytes the signature check uses", async () => {
+	await inTemp(async (dir) => {
+		const file = join(dir, "webhook-secret");
+		const env = { NIGHT_SHIFT_CONFIG: join(dir, "config.json"), NIGHT_SHIFT_WEBHOOK_SECRET_FILE: file };
+		await setup(options, { env, run: ok, stdout: sink() });
+		// A file the owner edited by hand, with whitespace at both ends and a Windows line ending.
+		const hex = "ab".repeat(32);
+		for (const raw of [hex, `${hex}\n`, `  \t${hex}\r\n\r\n`, `\n${"cd".repeat(32)}  `]) {
+			writeFileSync(file, raw);
+			const { webhookSecret } = await loadConfig({ env });
+			const piped = spawnSync(process.execPath, ["-e", READ_SECRET_JS, file], { encoding: "buffer" });
+			assert.equal(piped.status, 0);
+			assert.equal(piped.stdout.toString("utf8"), webhookSecret);
+			assert.equal(piped.stdout.length, 64, "no newline");
+		}
+		// The printed command runs exactly that program, with the path as its argument.
+		const printed = secretPipe(file);
+		assert.ok(printed.includes(READ_SECRET_JS.replaceAll("'", String.raw`'\''`)) || printed.includes(READ_SECRET_JS));
+		assert.equal(/tr -d/.test(printed), false);
+	});
+});
+
 test("secretPipe quotes a path for both shells", () => {
-	// The single quote ends the quoted text, is written as \' and starts it again. $ is escaped for the inner shell.
-	assert.equal(secretPipe("/a b/it's$HOME", "box"), String.raw`sprite exec -s box -- sh -c 'tr -d "[:space:]" < "/a b/it'\''s\$HOME"'`);
+	// The single quote ends the quoted text, is written as '\'' and starts it again. $ is escaped for the inner shell.
+	const remote = String.raw`node -e '${READ_SECRET_JS}' "/a b/it's\$HOME"`.replaceAll("'", String.raw`'\''`);
+	assert.equal(secretPipe("/a b/it's$HOME", "box"), `sprite exec -s box -- sh -c '${remote}'`);
 });
 
 test("the command line sets up, reports bad input and offers help", async () => {

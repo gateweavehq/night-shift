@@ -6,7 +6,7 @@ import { randomBytes as nodeRandomBytes } from "node:crypto";
 import { chmod as nodeChmod, mkdir as nodeMkdir, writeFile as nodeWriteFile } from "node:fs/promises";
 import { homedir as nodeHomedir } from "node:os";
 import { realpathSync } from "node:fs";
-import { resolve } from "node:path";
+import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { configPaths } from "./config.js";
 import { defaultRun } from "./sprite.js";
@@ -19,8 +19,6 @@ const OPTIONS = {
 	"--label": "label",
 	"--owner-login": "ownerLogin",
 	"--agent-login": "agentLogin",
-	"--owner-email": "ownerEmail",
-	"--mail-inbox": "mailInbox",
 	"--coder-kind": "coderKind",
 	"--coder-model": "coderModel",
 	"--coder-family": "coderFamily",
@@ -43,7 +41,6 @@ export function parseSetupArgs(argv) {
 function buildConfig(options) {
 	if (!/^[\w.-]+\/[\w.-]+$/.test(String(options.repo ?? ""))) throw new Error('setup: --repo must look like "owner/name"');
 	if (!options.ownerLogin) throw new Error("setup: --owner-login is required");
-	if (options.mailInbox && !options.ownerEmail) throw new Error("setup: --mail-inbox needs --owner-email");
 	const config = {
 		repo: options.repo,
 		label: options.label ?? "night-shift",
@@ -51,8 +48,6 @@ function buildConfig(options) {
 		agentLogin: options.agentLogin ?? options.ownerLogin,
 		ownerLogin: options.ownerLogin,
 	};
-	if (options.ownerEmail) config.ownerEmail = options.ownerEmail;
-	if (options.mailInbox) config.mail = { inboxId: options.mailInbox };
 	if (options.coderModel) {
 		config.coder = { kind: options.coderKind ?? "claude-code", model: options.coderModel, family: options.coderFamily ?? "anthropic" };
 	}
@@ -66,14 +61,18 @@ const BIN = fileURLToPath(new URL("../bin/night-shift.js", import.meta.url));
 const inDoubleQuotes = (text) => `"${String(text).replace(/[\\"$`]/g, "\\$&")}"`;
 const inSingleQuotes = (text) => `'${String(text).replaceAll("'", "'\\''")}'`;
 
+// What the Sprite runs to read the secret: the same normalization as the signature check, which
+// trims the file's text at both ends (src/config.js). Node does it, not a shell, so the two cannot
+// drift apart. The path arrives as an argument.
+export const READ_SECRET_JS = 'process.stdout.write(require("node:fs").readFileSync(process.argv[1], "utf8").trim())';
+
 /**
  * The command that reads the secret on the Sprite and pipes exactly the bytes the signature check
- * uses. The path is the one this process resolved on the Sprite, and the Sprite's own shell reads
- * the file, so the caller's shell expands nothing. The check trims the secret, so the pipe carries
- * the hex without a trailing newline.
+ * uses. `secretPath` is absolute: setup resolved it on the Sprite, and the Sprite's own shell opens
+ * it, so the caller's shell expands nothing and its working directory does not matter.
  */
 export function secretPipe(secretPath, sprite = "<sprite>") {
-	const remote = `tr -d "[:space:]" < ${inDoubleQuotes(secretPath)}`;
+	const remote = `node -e ${inSingleQuotes(READ_SECRET_JS)} ${inDoubleQuotes(secretPath)}`;
 	return `sprite exec -s ${sprite} -- sh -c ${inSingleQuotes(remote)}`;
 }
 
@@ -99,8 +98,12 @@ export async function setup(
 	} = {},
 ) {
 	const config = buildConfig(options);
-	const { configPath, secretPath } = configPaths({ env, homedir });
-	const dir = resolve(configPath, "..");
+	// Absolute, resolved here: setup runs on the Sprite, and the command it prints runs there too, from
+	// another working directory.
+	const paths = configPaths({ env, homedir });
+	const configPath = resolve(paths.configPath);
+	const secretPath = resolve(paths.secretPath);
+	const dir = dirname(configPath);
 	await fs.mkdir(dir, { recursive: true, mode: 0o700 });
 
 	// "wx" never overwrites: a second setup keeps the secret GitHub already has.
@@ -164,8 +167,6 @@ const USAGE = `usage: node src/setup.js --repo OWNER/NAME --owner-login LOGIN [o
 
   --label NAME           the issue label that wakes Night Shift (default night-shift)
   --agent-login LOGIN    the login the agent posts as (default: the owner's)
-  --owner-email ADDRESS  where the ask is mailed; needs --mail-inbox
-  --mail-inbox ID        the AgentMail inbox the ask is sent from
   --coder-kind KIND --coder-model MODEL --coder-family FAMILY
   --reader-model MODEL --reader-family FAMILY
   --url URL              the Sprite's public URL, for the webhook address

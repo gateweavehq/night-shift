@@ -1,24 +1,12 @@
-// Merge and close. A merge happens only on the owner's yes, and only for the head the owner was
-// shown. Both ways of saying yes (a /merge comment, an email reply) end in the same step here.
+// Merge and close. A merge happens only on the owner's /merge, and only for the head the owner was
+// shown.
 
-import { createHmac, timingSafeEqual } from "node:crypto";
 import { isFinal, marker, readLedger } from "./ledger.js";
 import { withRetry } from "./github.js";
 import { redactKeyShapes } from "./log.js";
-import { addressOf } from "./mail/agentmail.js";
 
 const NIGHT_SHIFT_MARKER = /<!--\s*night-shift:/i;
-
-/** The code in the ask: the first 4 hex characters of HMAC(secret, "issue|pull request|head SHA"). */
-export function askCode(secret, issue, pullRequest, headSha) {
-	return createHmac("sha256", secret).update(`${issue}|${pullRequest}|${headSha}`).digest("hex").slice(0, 4);
-}
-
-function sameCode(a, b) {
-	const x = Buffer.from(String(a).toLowerCase());
-	const y = Buffer.from(String(b).toLowerCase());
-	return x.length === y.length && timingSafeEqual(x, y);
-}
+const VIA = "comment";
 
 const short = (sha) => String(sha).slice(0, 7);
 
@@ -49,46 +37,6 @@ export function parseCommentCommand(body) {
 	if (!match) return null;
 	const action = match[1].toLowerCase();
 	return { action, reason: action === "close" ? reasonOf(body, match[2]) : "" };
-}
-
-/**
- * Reads an email reply. `YES <code>` merges, `NO` or `/close` closes.
- * Returns { action: "merge", code } or { action: "close", reason } or null.
- */
-export function parseMailReply(text) {
-	const line = firstLine(text);
-	const yes = /^yes\s+([a-z0-9]{4})(?![a-z0-9])/i.exec(line);
-	if (yes) return { action: "merge", code: yes[1] };
-	const no = /^(?:no|\/close)(?![a-z0-9])(.*)$/i.exec(line);
-	// Only the rest of the first line: what follows is often a signature, and this text stays private.
-	if (no) return { action: "close", reason: no[1].replace(/^[\s.,:;!-]+/, "").replace(/\s+/g, " ").trim() };
-	return null;
-}
-
-// The hidden line of a comment that answers a mail reply, so a poll does not answer it twice.
-export function handledMarker(messageId) {
-	const json = JSON.stringify({ message: String(messageId) }).replaceAll("--", "\\u002d\\u002d");
-	return `<!-- night-shift:mail ${json} -->`;
-}
-
-/** The ids of the mail replies the agent has already answered, from its comments on the pull request. */
-export function handledIds(comments, login) {
-	const trusted = String(login ?? "").toLowerCase();
-	const ids = new Set();
-	if (!trusted) return ids;
-	for (const comment of comments ?? []) {
-		if (String(comment?.user?.login ?? "").toLowerCase() !== trusted) continue;
-		const last = String(comment.body ?? "").trimEnd().split(/\r?\n/).at(-1).trim();
-		const found = /^<!-- night-shift:mail (\{.*\}) -->$/.exec(last);
-		if (!found) continue;
-		try {
-			const id = JSON.parse(found[1]).message;
-			if (typeof id === "string" && id !== "") ids.add(id);
-		} catch {
-			// Not ours: ignore it.
-		}
-	}
-	return ids;
 }
 
 function must(res, what) {
@@ -190,63 +138,51 @@ export function createMerger({ github, pulls, config, log, journal }) {
 		return withRetry(() => github.createComment(number, body), { log, what: `comment on ${number}` });
 	}
 
-	// Text first, then the hidden line that names the mail reply it answers.
-	const withHandled = (body, messageId) => (messageId ? `${body}\n\n${handledMarker(messageId)}` : body);
-	const textOf = (body) => String(body ?? "").split("\n\n<!-- night-shift:mail ")[0];
-
-	// One comment per distinct text: a repeated /merge or a repeated poll must not repeat it.
-	async function postOnce(number, body, messageId) {
-		const seen = (await github.listComments(number)).some((comment) => textOf(comment.body) === body);
-		if (!seen) await post(number, withHandled(body, messageId));
+	// One comment per distinct text: a repeated /merge or /close must not repeat it.
+	async function postOnce(number, body) {
+		const seen = (await github.listComments(number)).some((comment) => comment.body === body);
+		if (!seen) await post(number, body);
 		return !seen;
 	}
 
-	async function noteMoved(ask, current, messageId) {
+	async function noteMoved(ask, current) {
 		const now = current ? ` to ${short(current)}` : "";
-		await postOnce(
-			ask.pr,
-			`Not merged: the head of this pull request moved from ${short(ask.sha)}${now} after Night Shift asked. A new ask is needed.`,
-			messageId,
-		);
+		await postOnce(ask.pr, `Not merged: the head of this pull request moved from ${short(ask.sha)}${now} after Night Shift asked. A new ask is needed.`);
 	}
 
-	async function recordMerged(issue, ask, via) {
-		await post(issue, `Merged on the owner's yes (${via}).\n\n${marker("merged", { pr: ask.pr, sha: ask.sha, via })}`);
+	async function recordMerged(issue, ask) {
+		await post(issue, `Merged on the owner's yes (${VIA}).\n\n${marker("merged", { pr: ask.pr, sha: ask.sha, via: VIA })}`);
 	}
 
-	async function merge({ issue, ask, via, messageId }) {
+	async function merge({ issue, ask }) {
 		const pr = await pulls.get(ask.pr);
 		if (pr.merged) {
 			// A merge that went through before its record did: write the record now.
-			await recordMerged(issue, ask, via);
+			await recordMerged(issue, ask);
 			return { result: "already-merged" };
 		}
 		if (pr.state !== "open") return { result: "not-open" };
 		if (pr.head?.sha !== ask.sha) {
-			await noteMoved(ask, pr.head?.sha, messageId);
+			await noteMoved(ask, pr.head?.sha);
 			return { result: "head-moved" };
 		}
 		const res = await pulls.merge(ask.pr, ask.sha);
 		if (res.status >= 200 && res.status < 300) {
-			await recordMerged(issue, ask, via);
+			await recordMerged(issue, ask);
 			return { result: "merged" };
 		}
 		// GitHub refuses a merge whose head is not the one named.
 		if (res.status === 409) {
 			const latest = await pulls.get(ask.pr).catch(() => null);
-			await noteMoved(ask, latest?.head?.sha, messageId);
+			await noteMoved(ask, latest?.head?.sha);
 			return { result: "head-moved" };
 		}
 		const why = clip(res.data?.message, 200);
-		// Posted once for each reply: the same comment marks the reply as answered.
-		await post(
-			ask.pr,
-			withHandled(`Not merged: GitHub refused the merge with status ${res.status}${why ? ` (${why})` : ""}. Fix that and answer again.`, messageId),
-		);
+		await post(ask.pr, `Not merged: GitHub refused the merge with status ${res.status}${why ? ` (${why})` : ""}. Fix that and answer again.`);
 		return { result: "refused", status: res.status };
 	}
 
-	async function close({ issue, ask, via, reason }) {
+	async function close({ issue, ask, reason }) {
 		const pr = await pulls.get(ask.pr);
 		if (pr.merged) return { result: "already-merged" };
 		if (pr.state === "open") await pulls.close(ask.pr);
@@ -259,7 +195,7 @@ export function createMerger({ github, pulls, config, log, journal }) {
 			} catch (error) {
 				if (!error?.refRemains) throw error;
 				// Not final: the decline is recorded only once the branch is gone, so an answer that
-				// comes again (or the next poll) tries the deletion again.
+				// comes again tries the deletion again.
 				await postOnce(
 					ask.pr,
 					`Closed this pull request, but its branch ${clip(branch, 200)} could not be deleted: GitHub refused and the branch is still there. Delete it, or answer again to retry.`,
@@ -267,41 +203,30 @@ export function createMerger({ github, pulls, config, log, journal }) {
 				return { result: "cleanup-pending" };
 			}
 		}
-		// What goes on the issue is generic for mail: that reply was private, so its text stays out of
-		// the public ledger. A reason typed in a public comment is already public.
+		// A reason typed in a /close comment is already public, so the lesson may carry it.
 		const why = clip(reason, 200);
-		const publicWhy = via === "comment" ? why : "";
-		const lesson = `The owner declined the pull request for issue #${issue}${publicWhy ? `: ${publicWhy}` : via === "comment" ? " and gave no reason" : ""}.`;
-		const entry = { pr: ask.pr, sha: ask.sha, via, lesson };
-		const created = await post(issue, `Closed on the owner's no (${via}). Lesson recorded: ${lesson}\n\n${marker("declined", entry)}`);
+		const lesson = `The owner declined the pull request for issue #${issue}${why ? `: ${why}` : " and gave no reason"}.`;
+		const entry = { pr: ask.pr, sha: ask.sha, via: VIA, lesson };
+		const created = await post(issue, `Closed on the owner's no (${VIA}). Lesson recorded: ${lesson}\n\n${marker("declined", entry)}`);
 		if (journal && created?.id !== undefined) {
-			// The journal stays on the Sprite, so it may hold the private reason.
-			const privateLesson = via === "comment" || !why ? lesson : `The owner declined the pull request for issue #${issue}: ${why}.`;
 			await journal
-				.append({ ...entry, lesson: privateLesson, step: "declined", commentId: created.id })
+				.append({ ...entry, step: "declined", commentId: created.id })
 				.catch((error) => log?.warn("the lesson could not be added to the journal", { error }));
 		}
 		return { result: "closed" };
 	}
 
 	return {
-		/** One answer at a time per pull request: a /merge and a mail reply must not both merge. */
-		async answer({ issue, ask, action, via, reason, messageId }) {
+		/** One answer at a time per pull request: two comments at once must not both merge. */
+		async answer({ issue, ask, action, reason }) {
 			const key = ask.pr;
 			if (busy.has(key)) return { result: "busy" };
 			busy.add(key);
 			try {
-				return action === "merge" ? await merge({ issue, ask, via, messageId }) : await close({ issue, ask, via, reason });
+				return action === "merge" ? await merge({ issue, ask }) : await close({ issue, ask, reason });
 			} finally {
 				busy.delete(key);
 			}
 		},
 	};
 }
-
-/** True when `from` is the owner's address. */
-export function isOwnerAddress(from, ownerEmail) {
-	return typeof ownerEmail === "string" && ownerEmail.trim() !== "" && addressOf(from) === ownerEmail.trim().toLowerCase();
-}
-
-export { sameCode };
