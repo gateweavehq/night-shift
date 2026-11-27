@@ -1,7 +1,7 @@
 // The HTTP side: one route, POST /webhook. createApp wires the pieces of this slice together.
 
 import { createServer as createHttpServer } from "node:http";
-import { createGithub } from "./github.js";
+import { createGithub, withRetry } from "./github.js";
 import { claimIssue, isFinal } from "./ledger.js";
 import { createQueue, reconcile } from "./queue.js";
 import { createDeliveryStore, createWebhookHandler } from "./webhook.js";
@@ -43,16 +43,39 @@ export function createServer({ handler, log, maxBodyBytes = MAX_BODY_BYTES }) {
 
 // onIssue runs after an issue is claimed; slice 2 fills it in. onComment gets issue_comment.created.
 // deliveriesPath keeps handled delivery ids across restarts. retry ({ delays, sleep }) tunes backoff.
-export function createApp({ config, webhookSecret, gateway, log, onIssue = async () => {}, onComment, deliveriesPath, retry }) {
+// halted() says a checkpoint was restored: no job starts and no delivery is taken until the restart.
+// afterReconcile runs after every reconcile (start-up included), for work that GitHub will not send again.
+export function createApp({ config, webhookSecret, gateway, log, onIssue = async () => {}, onComment, deliveriesPath, retry, halted = () => false, afterReconcile }) {
 	const github = createGithub({ gateway, repo: config.repo });
+	const wanted = String(config.label).toLowerCase();
+
+	// A signed webhook body is a hint and GitHub is the truth: the issue is read again before it is claimed. It must
+	// be open, carry the label now, and not be a pull request. A read that fails ignores the event: nothing is claimed
+	// on a guess, and the next start-up finds the issue again from GitHub's own list.
+	async function confirmed(number) {
+		let issue;
+		try {
+			issue = await withRetry(() => github.getIssue(number), { what: `confirm issue ${number}`, log, ...retry });
+		} catch (error) {
+			log.error("issue ignored: GitHub could not confirm it", { issue: number, reason: "not confirmed by GitHub", error });
+			return false;
+		}
+		const labelled = (Array.isArray(issue?.labels) ? issue.labels : []).some(
+			(label) => String(typeof label === "string" ? label : (label?.name ?? "")).toLowerCase() === wanted,
+		);
+		const ok = issue?.number === number && issue.state === "open" && labelled && !issue.pull_request;
+		if (!ok) log.info("issue ignored", { issue: number, reason: "not confirmed by GitHub" });
+		return ok;
+	}
 
 	async function work(number) {
+		if (!(await confirmed(number))) return;
 		const { entries } = await claimIssue({ github, login: config.agentLogin, number, retry: { log, ...retry } });
 		if (isFinal(entries)) return;
 		await onIssue({ number, entries });
 	}
 
-	const queue = createQueue({ process: work, log });
+	const queue = createQueue({ process: work, log, halted });
 	const deliveries = createDeliveryStore({
 		path: deliveriesPath,
 		onError: (error) => log.warn("delivery ids could not be saved", { error }),
@@ -65,6 +88,7 @@ export function createApp({ config, webhookSecret, gateway, log, onIssue = async
 		onComment,
 		log,
 		deliveries,
+		halted,
 	});
 	const server = createServer({ handler, log });
 
@@ -72,7 +96,11 @@ export function createApp({ config, webhookSecret, gateway, log, onIssue = async
 		server,
 		queue,
 		github,
-		reconcile: () => reconcile({ github, queue, label: config.label, login: config.agentLogin, log, retry }),
+		reconcile: async () => {
+			const queued = await reconcile({ github, queue, label: config.label, login: config.agentLogin, log, retry });
+			if (afterReconcile && !halted()) await afterReconcile();
+			return queued;
+		},
 		listen: (port, host) =>
 			new Promise((resolve, reject) => {
 				server.once("error", reject);

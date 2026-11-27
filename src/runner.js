@@ -289,6 +289,9 @@ export function createRunner({
 	// Anything that reaches a public issue passes here first.
 	const safe = (text) => redact(String(text ?? ""));
 	const resolvedHooks = { afterPullRequest: hooks.afterPullRequest ?? noop, onIssueComment: hooks.onIssueComment ?? noop };
+	// On a real Sprite a restore answers at once and the whole environment restarts a moment later. Between the two
+	// this process must take no new work and write nothing, so once a restore has returned this stays true.
+	let restored = false;
 	const github = createGithub({ gateway, repo: config.repo });
 	const limits = { maxAttempts: 2, coderMinutes: 15, testMinutes: 10, ...config.limits };
 	const base = config.baseBranch ?? "main";
@@ -377,6 +380,7 @@ export function createRunner({
 		async function restoreLast(id) {
 			await heartbeat.stop();
 			await spriteEnv.restore(id);
+			restored = true;
 			return { status: "restored", checkpoint: id };
 		}
 
@@ -496,23 +500,34 @@ export function createRunner({
 			// take the branch back and finish the pull request.
 			const owned = new Set(ownedFromLedger(entries));
 			await heartbeat.beat();
-			const result = await commitAndOpenPullRequest({
-				gateway,
-				repo: config.repo,
-				issueNumber: number,
-				baseSha: snapshot.baseSha,
-				files: snapshot.files,
-				title,
-				body: prBody,
-				base,
-				redact,
-				ownedCommits: [...owned],
-				onCommit: async (sha) => {
-					if (owned.has(sha)) return;
-					await post(number, "publishing", { attempt: current.attempt, commit: sha }, `Night Shift is about to publish commit ${sha} for attempt ${current.attempt}.`);
-					owned.add(sha);
-				},
-			});
+			let result;
+			try {
+				result = await commitAndOpenPullRequest({
+					gateway,
+					repo: config.repo,
+					issueNumber: number,
+					baseSha: snapshot.baseSha,
+					files: snapshot.files,
+					title,
+					body: prBody,
+					base,
+					redact,
+					ownedCommits: [...owned],
+					onCommit: async (sha) => {
+						if (owned.has(sha)) return;
+						await post(number, "publishing", { attempt: current.attempt, commit: sha }, `Night Shift is about to publish commit ${sha} for attempt ${current.attempt}.`);
+						owned.add(sha);
+					},
+				});
+			} catch (error) {
+				// The gateway refused a file that holds the webhook secret. Nothing was published, and the attempt is undone.
+				if (error?.code !== "secret-in-content") throw error;
+				return failAttempt({
+					attempt: current.attempt,
+					checkpoint: current.checkpoint,
+					lesson: `Attempt ${current.attempt}: a file of the change held the webhook secret in its content or its name, so it was not published. Never read or copy ~/.night-shift.`,
+				});
+			}
 			const commits = [...new Set([...owned, result.commitSha])];
 			await post(
 				number,
@@ -769,6 +784,8 @@ export function createRunner({
 	 * @param {{ number: number }} input
 	 */
 	async function run({ number }) {
+		// A restore has returned: the restart is coming, so no new work starts.
+		if (restored) return { status: "halted" };
 		await recovering;
 		// A restore that did not finish comes first: new work on a disk that still holds the old attempt would
 		// be checkpointed with it.
@@ -776,6 +793,7 @@ export function createRunner({
 		if (pending) {
 			log.warn("an earlier restore did not finish, so it is done again first", { issue: pending.issue, checkpoint: pending.checkpoint });
 			await spriteEnv.restore(pending.checkpoint);
+			restored = true;
 			return { status: "restored", checkpoint: pending.checkpoint };
 		}
 
@@ -842,6 +860,11 @@ export function createRunner({
 		run,
 		recover,
 		hooks: resolvedHooks,
-		onIssueComment: (event) => resolvedHooks.onIssueComment(event),
+		/** True once a restore has returned: this process takes no new work and writes nothing until it is replaced. */
+		halted: () => restored,
+		onIssueComment: async (event) => {
+			if (restored) return;
+			return resolvedHooks.onIssueComment(event);
+		},
 	};
 }

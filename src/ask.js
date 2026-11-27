@@ -91,14 +91,27 @@ function askLine(pullRequest, headSha) {
 	return `<!-- night-shift:ask ${JSON.stringify({ pr: pullRequest, sha: headSha })} -->`;
 }
 
+// The last non-empty line of a comment, which is where Night Shift writes its markers. Only trailing whitespace is
+// ignored: an indented line is a code example, not a marker, and a marker quoted higher up in a comment is not one.
+function markerLine(body) {
+	return (
+		String(body ?? "")
+			.split(/\r?\n/)
+			.map((line) => line.trimEnd())
+			.filter((line) => line !== "")
+			.at(-1) ?? ""
+	);
+}
+
 // The ask the agent already posted for this pull request: { sha } from its hidden line, or null.
-// With `sameHead`, only an ask about that exact head counts.
+// With `sameHead`, only an ask about that exact head counts. The same rules as for any marker apply: a comment whose
+// first line is a command is never an ask, and the marker must be the exact last line.
 function findAskComment(comments, login, pullRequest, headSha, sameHead) {
 	const trusted = String(login ?? "").toLowerCase();
 	for (const comment of comments ?? []) {
 		if (String(comment?.user?.login ?? "").toLowerCase() !== trusted) continue;
-		const last = String(comment.body ?? "").trimEnd().split(/\r?\n/).at(-1).trim();
-		const found = /^<!-- night-shift:ask (\{.*\}) -->$/.exec(last);
+		if (parseCommentCommand(comment.body)) continue;
+		const found = /^<!-- night-shift:ask (\{.*\}) -->$/.exec(markerLine(comment.body));
 		if (!found) continue;
 		try {
 			const data = JSON.parse(found[1]);
@@ -123,16 +136,17 @@ function numberOf(value, name) {
  * @param {object} deps.config parsed config; ownerLogin is needed
  * @param {object} deps.log
  * @param {{ append: Function }} [deps.journal] optional: where a lesson is also written at once
+ * @param {object} [deps.retry] `{ delays, sleep }` for the GitHub reads and writes
+ * @param {(text: string) => string} [deps.redact] cleans the owner's text before it is cut to length
  */
-export function createAskAndMerge({ gateway, config, log, journal, github, pulls }) {
+export function createAskAndMerge({ gateway, config, log, journal, github, pulls, retry, redact }) {
 	if (!config?.ownerLogin) throw new Error('ask: config needs "ownerLogin"');
 
 	github ??= createGithub({ gateway, repo: config.repo });
 	pulls ??= createPulls({ gateway, repo: config.repo });
 	const store = createAskStore({ github, config });
-	const merger = createMerger({ github, pulls, config, log, journal });
+	const merger = createMerger({ github, pulls, config, log, journal, retry, redact });
 	const owner = String(config.ownerLogin).toLowerCase();
-	const asking = new Map(); // pull request -> promise, so two calls cannot both send
 
 	async function ask({ issue, pullRequest, headSha, run, reader, reask = false }) {
 		const issueNumber = numberOf(issue, "issue");
@@ -175,27 +189,134 @@ export function createAskAndMerge({ gateway, config, log, journal, github, pulls
 			askedSha = posted.sha;
 		} else {
 			const comment = [`@${config.ownerLogin}`, text.subject, text.body, askLine(prNumber, headSha)].join("\n\n");
-			await withRetry(() => github.createComment(prNumber, comment), { log, what: `ask on pull request ${prNumber}` });
+			await withRetry(() => github.createComment(prNumber, comment), { log, what: `ask on pull request ${prNumber}`, ...retry });
 		}
 		const record = { pr: prNumber, issue: issueNumber, sha: askedSha };
 		const note = `Asked the owner on pull request #${prNumber} whether to merge it. Waiting for the answer.\n\n${marker("asked", record)}`;
-		await withRetry(() => github.createComment(issueNumber, note), { log, what: `record the ask for issue ${issueNumber}` });
+		await withRetry(() => github.createComment(issueNumber, note), { log, what: `record the ask for issue ${issueNumber}`, ...retry });
 		log?.info("asked the owner", { issue: issueNumber, pullRequest: prNumber });
 		return { asked: true };
 	}
 
+	// One thing at a time for each pull request: the ask, and every answer to it. An answer is decided inside this
+	// lock from a fresh read, so two callers that read the same state cannot both act on it.
+	const locks = new Map();
+	function withLock(key, fn) {
+		const running = (locks.get(key) ?? Promise.resolve()).catch(() => {}).then(fn);
+		locks.set(key, running);
+		const clear = () => locks.get(key) === running && locks.delete(key);
+		running.then(clear, clear);
+		return running;
+	}
+
+	const lastLine = (comment) => markerLine(comment?.body);
+	const fromAgent = (comment) => String(comment?.user?.login ?? "").toLowerCase() === String(config.agentLogin).toLowerCase();
+
+	// What Night Shift's marker line says about a comment: { ask: { pr, sha } } for an ask, { answers } for a note that
+	// answers a command, or null for any other comment.
+	function markerOf(comment) {
+		// A comment whose first line is a command is a command, whatever its last line holds.
+		if (!fromAgent(comment) || parseCommentCommand(comment?.body)) return null;
+		const found = /^<!-- night-shift:(ask|note) (\{.*\}) -->$/.exec(lastLine(comment));
+		if (!found) return null;
+		try {
+			const data = JSON.parse(found[2]);
+			if (found[1] === "ask") return Number.isInteger(data?.pr) && typeof data?.sha === "string" ? { ask: data } : null;
+			return Number.isInteger(data?.answers) ? { answers: data.answers } : null;
+		} catch {
+			return null;
+		}
+	}
+
+	const read = (what, fn) => withRetry(fn, { log, what, ...retry });
+
+	/**
+	 * What GitHub says now about one pull request, and what to do about it. The caller holds the lock. It acts only if
+	 * the ledger has an open ask with no final entry. Comment ids grow with time, so they order everything. A command
+	 * counts only if its id is above the threshold: the id of the ask comment, or the highest id that any Night Shift
+	 * note on the pull request says it answered, whichever is larger. A command Night Shift has answered (a refusal, a
+	 * moved head) is therefore never used again, and a command posted while another was being answered is not hidden
+	 * by the note for that one. The newest command above the threshold is carried out. It is read from GitHub, never
+	 * from a webhook body, so a webhook is only a hint to run this.
+	 */
+	async function answerFromGithub(prNumber) {
+		let found;
+		let comments;
+		let threshold = 0;
+		let askId = 0;
+		try {
+			found = await read(`read the ledger for pull request ${prNumber}`, () => store.find(prNumber));
+			if (!found) return { result: "ignored", reason: "no open ask for this pull request" };
+			// Newest page first, as far back as the ask comment, and no further than the threshold needs.
+			comments = await read(`read the comments of pull request ${prNumber}`, () => {
+				askId = 0;
+				let answered = 0;
+				return github.listCommentsBackwards(prNumber, (page) => {
+					for (const comment of page) {
+						const mark = markerOf(comment);
+						if (mark?.ask && mark.ask.pr === found.ask.pr && mark.ask.sha === found.ask.sha) askId = Math.max(askId, comment.id);
+						if (mark && "answers" in mark) answered = Math.max(answered, mark.answers);
+					}
+					threshold = Math.max(askId, answered);
+					return askId > 0 && page.some((comment) => comment.id <= threshold);
+				});
+			});
+		} catch (error) {
+			// The command stays unanswered: the next hint or scan reads again.
+			log?.warn("GitHub could not be read, so the pull request was left as it is", { pullRequest: prNumber, error });
+			return { result: "ignored", reason: "GitHub could not be read" };
+		}
+		if (askId === 0) {
+			return { result: "ignored", reason: "no ask comment on this pull request" };
+		}
+		for (const comment of comments.filter((c) => c.id > threshold).reverse()) {
+			if (String(comment?.user?.login ?? "").toLowerCase() !== owner) continue;
+			const command = parseCommentCommand(comment.body);
+			if (!command) continue;
+			log?.info("the owner answered on the pull request", { pullRequest: found.ask.pr, action: command.action });
+			return merger.answer({ ...found, action: command.action, reason: command.reason, commentId: comment.id });
+		}
+		return { result: "ignored", reason: "no new answer from the owner" };
+	}
+
+	const check = (prNumber) => withLock(prNumber, () => answerFromGithub(prNumber));
+
+	/**
+	 * Start-up and every reconcile: an answer can arrive while the service is down, or be turned away with a 503 while
+	 * it restarts, and GitHub does not send it again. So each asked pull request is checked.
+	 */
+	async function scan() {
+		const results = [];
+		for (const { ask } of await store.pending()) {
+			try {
+				const out = await check(ask.pr);
+				if (out.result !== "ignored") results.push({ pullRequest: ask.pr, ...out });
+			} catch (error) {
+				log?.error("could not check an asked pull request", { pullRequest: ask.pr, error });
+			}
+		}
+		return results;
+	}
+
 	return {
+		scan,
 		/** Asks once for this pull request. Hook for the runner. */
 		afterPullRequest(args) {
 			const key = numberOf(args?.pullRequest, "pullRequest");
-			const running = (asking.get(key) ?? Promise.resolve()).catch(() => {}).then(() => ask(args));
-			asking.set(key, running);
-			const clear = () => asking.get(key) === running && asking.delete(key);
-			running.then(clear, clear);
-			return running;
+			return withLock(key, async () => {
+				const out = await ask(args);
+				// An answer may have been posted before the ask was recorded: the start-up scan could not see it then.
+				if (out.asked) {
+					await answerFromGithub(key).catch((error) => log?.error("could not check the pull request after the ask", { pullRequest: key, error }));
+				}
+				return out;
+			});
 		},
 
-		/** Hook for the webhook: an issue_comment payload. Acts only on the owner's /merge and /close. */
+		/**
+		 * Hook for the webhook: an issue_comment payload, which is a hint. The first filters on the signed body stay, so
+		 * most comments cost no GitHub call. Then the pull request is checked against GitHub itself.
+		 */
 		async onIssueComment(event) {
 			if (event?.action !== "created") return { result: "ignored", reason: "not a new comment" };
 			if (!event.issue?.pull_request) return { result: "ignored", reason: "not a pull request" };
@@ -207,12 +328,8 @@ export function createAskAndMerge({ gateway, config, log, journal, github, pulls
 			const author = String(event.comment?.user?.login ?? "").toLowerCase();
 			const sender = String(event.sender?.login ?? "").toLowerCase();
 			if (author !== owner || sender !== owner) return { result: "ignored", reason: "not the owner" };
-			const command = parseCommentCommand(event.comment?.body);
-			if (!command) return { result: "ignored", reason: "not a command" };
-			const found = await store.find(event.issue.number);
-			if (!found) return { result: "ignored", reason: "no open ask for this pull request" };
-			log?.info("the owner answered on the pull request", { pullRequest: found.ask.pr, action: command.action });
-			return merger.answer({ ...found, action: command.action, reason: command.reason });
+			if (!parseCommentCommand(event.comment?.body)) return { result: "ignored", reason: "not a command" };
+			return check(event.issue.number);
 		},
 	};
 }

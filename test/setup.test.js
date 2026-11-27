@@ -6,6 +6,7 @@ import { test } from "node:test";
 import { loadConfig, parseConfig } from "../src/config.js";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { main as binMain } from "../bin/night-shift.js";
 import { READ_SECRET_JS, main, parseSetupArgs, secretPipe, setup } from "../src/setup.js";
 
 function sink() {
@@ -191,7 +192,7 @@ test("the command line sets up, reports bad input and offers help", async () => 
 		assert.match(out.text(), /Webhook URL/);
 		assert.equal(await main(["--help"], { stdout: out, stderr: err }), 0);
 		assert.equal(await main(["--nope", "x"], { stdout: out, stderr: err }), 2);
-		assert.match(err.text(), /usage: node src\/setup\.js/);
+		assert.match(err.text(), /usage: night-shift setup/);
 		assert.equal(await main(["--repo", "bad", "--owner-login", "o"], { env, stdout: out, stderr: err }), 1);
 	});
 });
@@ -205,4 +206,33 @@ test("node src/setup.js is an entry point that runs", () => {
 	const bad = spawnSync(process.execPath, [script, "--repo", "nope", "--owner-login", "o"], { encoding: "utf8" });
 	assert.equal(bad.status, 1);
 	assert.match(bad.stderr, /owner\/name/);
+});
+
+test("night-shift setup runs through the bin, and the bin usage lists serve, doctor and setup", async () => {
+	const script = fileURLToPath(new URL("../bin/night-shift.js", import.meta.url));
+	const help = spawnSync(process.execPath, [script, "setup", "--help"], { encoding: "utf8" });
+	assert.equal(help.status, 0);
+	assert.match(help.stdout, /usage: night-shift setup/);
+	assert.match(help.stdout, /--owner-login/);
+	// Bad input stops before anything is written or run.
+	const bad = spawnSync(process.execPath, [script, "setup", "--repo", "nope", "--owner-login", "o"], { encoding: "utf8" });
+	assert.equal(bad.status, 1);
+	assert.match(bad.stderr, /owner\/name/);
+
+	// In process, it writes the same config as node src/setup.js and never prints the secret.
+	await inTemp(async (dir) => {
+		const out = sink();
+		const err = sink();
+		const env = { NIGHT_SHIFT_CONFIG: join(dir, "config.json") };
+		const code = await binMain(["setup", "--repo", "acme/widgets", "--owner-login", "owner"], { env, stdout: out, stderr: err, deps: { setup: { run: ok } } });
+		assert.equal(code, 0);
+		assert.match(out.text(), /Webhook URL/);
+		const config = JSON.parse(readFileSync(join(dir, "config.json"), "utf8"));
+		assert.equal(config.repo, "acme/widgets");
+		assert.equal(out.text().includes(readFileSync(join(dir, "webhook-secret"), "utf8").trim()), false);
+	});
+
+	const usage = sink();
+	assert.equal(await binMain([], { stdout: sink(), stderr: usage }), 2);
+	assert.match(usage.text(), /usage: night-shift <serve\|doctor\|setup>/);
 });

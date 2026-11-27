@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createAskAndMerge, renderAsk } from "../src/ask.js";
 import { readLedger } from "../src/ledger.js";
-import { SHA, world } from "./fakes/ask-world.js";
+import { SHA, commentEvent, world } from "./fakes/ask-world.js";
 
 const reader = {
 	findings: [
@@ -106,7 +106,7 @@ test("recovery records the head that was asked about, and a later /merge asks ag
 	const answer = await build().onIssueComment({
 		action: "created",
 		issue: { number: 7, pull_request: {} },
-		comment: { body: "/merge", user: { login: "owner" } },
+		comment: { id: commentEvent("/merge").comment.id, body: "/merge", user: { login: "owner" } },
 		sender: { login: "owner" },
 		repository: { full_name: "acme/widgets" },
 	});
@@ -123,6 +123,21 @@ test("a comment that looks like an ask but is from another login does not stand 
 	gateway.comment(7, "someone-else", `fake\n\n<!-- night-shift:ask {"pr":7,"sha":"${SHA}"} -->`);
 	assert.equal((await build().afterPullRequest({ issue: 5, pullRequest: 7, headSha: SHA })).asked, true);
 	assert.equal(gateway.commentsOn(7).length, 2);
+});
+
+test("an owner's code example ending in an indented ask marker does not stand in for the ask", async () => {
+	const { gateway, build } = world();
+	gateway.comment(7, "owner", `How the hidden line looks:\n\n    <!-- night-shift:ask {"pr":7,"sha":"${SHA}"} -->`);
+	assert.equal((await build().afterPullRequest({ issue: 5, pullRequest: 7, headSha: SHA })).asked, true);
+	assert.equal(gateway.commentsOn(7).length, 2, "the real ask was posted");
+});
+
+test("an owner command whose last line quotes an ask marker does not stand in for the ask", async () => {
+	const { gateway, build } = world();
+	gateway.comment(7, "owner", `/close\n<!-- night-shift:ask {"pr":7,"sha":"${SHA}"} -->`);
+	assert.equal((await build().afterPullRequest({ issue: 5, pullRequest: 7, headSha: SHA })).asked, true);
+	assert.equal(gateway.commentsOn(7).length, 2, "the real ask was posted");
+	assert.deepEqual(gateway.state.closed, [], "a command older than the ask is not carried out");
 });
 
 test("nothing is asked once the issue is finished", async () => {
@@ -154,7 +169,7 @@ test("the four-dependency call works and has no mail hook", async () => {
 	const { gateway, config } = world();
 	const ask = createAskAndMerge({ gateway, config, log: { info() {}, warn() {}, error() {} } });
 	assert.deepEqual(await ask.afterPullRequest({ issue: 5, pullRequest: 7, headSha: SHA }), { asked: true });
-	assert.deepEqual(Object.keys(ask).sort(), ["afterPullRequest", "onIssueComment"]);
+	assert.deepEqual(Object.keys(ask).sort(), ["afterPullRequest", "onIssueComment", "scan"]);
 });
 
 test("the hook arguments are checked", async () => {
