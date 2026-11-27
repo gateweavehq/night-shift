@@ -35,6 +35,11 @@ export function hasBannedWords(value) {
 	return false;
 }
 
+/** Where each banned phrase in `text` starts and ends, as `[start, end]` offsets in order, the matches `stripBannedWords` replaces. */
+export function bannedRanges(text) {
+	return [...String(text).matchAll(pattern())].map((match) => [match.index, match.index + match[0].length]);
+}
+
 /** A copy of `value` with every banned phrase replaced. Non-string leaves are kept as they are. */
 export function stripBannedWords(value) {
 	if (typeof value === "string") return value.replace(pattern(), REMOVED);

@@ -1,7 +1,7 @@
 // The pull request body: what changed, what ran, and what the second reader listed.
 import { redactKeyShapes } from "./log.js";
 import { inert } from "./markdown.js";
-import { REMOVED, stripBannedWords } from "./words-guard.js";
+import { bannedRanges, REMOVED, stripBannedWords } from "./words-guard.js";
 
 const MAX_TEXT = 1000;
 const SEVERITIES = new Set(["blocking", "should-fix", "nit"]);
@@ -77,19 +77,12 @@ function strip(text) {
 	return text;
 }
 
-// Sixteen whitespace characters other than a space and a line feed. Each line's own whitespace is collapsed to spaces
-// first, so in the joined summary these come only from the line breaks below, which they number in base 16. The guard
-// reads them as the whitespace between two words, like any line break.
-const DIGITS = "\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u202f\u205f\u3000";
-const BREAK = new RegExp(`\\n([${DIGITS}]+)\\n`);
-const breakBefore = (index) => `\n${[...index.toString(16)].map((digit) => DIGITS[Number.parseInt(digit, 16)]).join("")}\n`;
-const lineAfter = (digits) => Number.parseInt([...digits].map((digit) => DIGITS.indexOf(digit).toString(16)).join(""), 16);
-
 /**
- * The summary's lines, each without its bullet prefix and filtered. The guard runs on each line and then over all of
- * them joined, with the prefixes taken off, so a phrase split across lines is caught whatever bullet starts the next
- * line. A match keeps the lines around it: the text before it and its `[removed]` stay on the line where it started,
- * the text after it stays on the line where it ended, and only the lines inside it go.
+ * The summary's lines, each without its bullet prefix and filtered. The guard runs on each line, and then over all of
+ * them joined by line breaks with the prefixes taken off, so a phrase split across lines is caught whatever bullet
+ * starts the next line. Each match is cut out where it is, by its own start and end: the text before it and its
+ * `[removed]` stay on the line where it starts, the text after it stays on the line where it ends, and only the lines
+ * wholly inside it go. Text never moves to another line.
  */
 function summaryLines(value) {
 	const lines = String(value ?? "")
@@ -100,20 +93,37 @@ function summaryLines(value) {
 			const bullet = BULLET.test(trimmed);
 			return { bullet, text: strip(bullet ? trimmed.replace(BULLET, "") : trimmed) };
 		});
-	const parts = strip(lines.map((entry, index) => (index === 0 ? "" : breakBefore(index)) + entry.text).join("")).split(BREAK);
-	let start = 0;
-	for (let part = 0; part < parts.length; part += 2) {
-		const end = part + 1 < parts.length ? lineAfter(parts[part + 1]) - 1 : lines.length - 1;
-		const text = parts[part];
-		if (end === start) lines[start].text = text;
-		else {
-			// Line breaks go only inside a match, and a match ends with a banned word, so the last [removed] closes one.
-			const at = text.lastIndexOf(REMOVED) + REMOVED.length;
-			lines[start].text = text.slice(0, at);
-			for (let inside = start + 1; inside < end; inside++) lines[inside] = { gone: true };
-			lines[end] = text.slice(at).trim() === "" ? { gone: true } : { ...lines[end], text: text.slice(at) };
+	// A cut cannot build a new phrase, because `[removed]` is no gap between words, so the second pass finds nothing.
+	// The bound is there all the same.
+	for (let pass = 0; pass < 3; pass++) {
+		const starts = [];
+		let joined = "";
+		for (const [index, entry] of lines.entries()) {
+			if (index > 0) joined += "\n";
+			starts.push(joined.length);
+			if (!entry.gone) joined += entry.text;
 		}
-		start = end + 1;
+		const matches = bannedRanges(joined);
+		if (matches.length === 0) break;
+		const lineOf = (offset) => {
+			let at = 0;
+			while (at + 1 < starts.length && starts[at + 1] <= offset) at++;
+			return at;
+		};
+		// From the last match back, so the offsets of the earlier ones still point at the same text.
+		for (const [from, to] of matches.reverse()) {
+			const first = lineOf(from);
+			const last = lineOf(to - 1);
+			const head = lines[first].text.slice(0, from - starts[first]);
+			const tail = lines[last].text.slice(to - starts[last]);
+			if (first === last) {
+				lines[first] = { ...lines[first], text: `${head}${REMOVED}${tail}` };
+				continue;
+			}
+			lines[first] = { ...lines[first], text: `${head}${REMOVED}` };
+			for (let inside = first + 1; inside < last; inside++) lines[inside] = { gone: true };
+			lines[last] = tail.trim() === "" ? { gone: true } : { ...lines[last], text: tail };
+		}
 	}
 	return lines;
 }

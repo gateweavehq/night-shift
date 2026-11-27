@@ -201,6 +201,11 @@ test("a banned phrase split across lines of the summary is still caught", () => 
 	// The lines around a match keep their places: the text after it stays on its own line, its bullet too.
 	assert.equal(summaryOf("Before.\nlooks\n+ good stuff\nAfter."), "Before.\n\n[removed]\n\n- stuff\n\nAfter.");
 	assert.equal(summaryOf("- one\nlooks\n1. good two\n- three"), "- one\n\n[removed]\n\n- two\n- three");
+	// A second phrase on the line where a split one ends stays on that line, with the text between them.
+	assert.equal(summaryOf("- first ready\n- to merge and LGTM here"), "- first [removed]\n- and [removed] here");
+	// Two split phrases that meet on one line: the text between them stays on that line.
+	assert.equal(summaryOf("- x looks\n- good and ready\n- to merge y"), "- x [removed]\n- and [removed]\n- y");
+	assert.equal(summaryOf("looks\ngood, ready\nto merge"), "[removed]\n\n, [removed]");
 });
 
 test("the summary keeps its cap: 20 lines and 1000 characters as written, cut at a whole line and marked", () => {
