@@ -40,8 +40,9 @@ const commented = (body) => ({ action: "created", issue: { number: 5 }, comment:
 async function setup({ wakeOptions = {}, onComment = async () => {}, halted = () => false, spriteEnv: wrap = (env) => env } = {}) {
 	const dir = mkdtempSync(path.join(tmpdir(), "ns-wake-"));
 	const store = createFakeSpriteStore();
-	const spriteEnv = wrap(createFakeSpriteEnv({ root: dir, store }));
+	// One log for what the server writes, what the task does and what the jobs do, in the order it happened.
 	const events = [];
+	const spriteEnv = wrap(createFakeSpriteEnv({ root: dir, store }), events);
 	const logs = [];
 	const log = createLog({ secrets: [SECRET], write: (line) => logs.push(line) });
 	const jobs = new Map(); // issue -> gate
@@ -61,6 +62,14 @@ async function setup({ wakeOptions = {}, onComment = async () => {}, halted = ()
 	const wake = createWake({ spriteEnv, log, halted, ...wakeOptions });
 	const handler = createWebhookHandler({ secret: SECRET, label: "night-shift", repo: REPO, queue, onComment, log, halted, wake });
 	const server = createServer({ handler, log });
+	// The server's own write of the answer, before any client could read it.
+	server.prependListener("request", (_req, res) => {
+		const end = res.end;
+		res.end = function (...args) {
+			events.push(`server wrote ${res.statusCode}`);
+			return end.apply(this, args);
+		};
+	});
 	await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
 	const { port } = server.address();
 	let counter = 0;
@@ -73,7 +82,6 @@ async function setup({ wakeOptions = {}, onComment = async () => {}, halted = ()
 			"x-hub-signature-256": signature ?? sign(SECRET, body),
 		};
 		const res = await fetch(`http://127.0.0.1:${port}/webhook`, { method: "POST", headers, body });
-		events.push(`answered ${res.status}`);
 		return res.status;
 	}
 	const ops = () => store.taskLog.filter((entry) => entry.name === TASK).map((entry) => entry.op);
@@ -95,14 +103,14 @@ async function setup({ wakeOptions = {}, onComment = async () => {}, halted = ()
 	};
 }
 
-// The task start is slow on purpose: a handler that answered before the hold would answer first.
-const slowStart = (events) => (env) => ({
+// The task start waits for the test to let it go, so the order does not rest on timing.
+const gatedStart = (startGate) => (env, events) => ({
 	...env,
 	task: {
 		...env.task,
 		async start(name, expire) {
 			events.push("task.start called");
-			await sleep(60);
+			await startGate.promise;
 			await env.task.start(name, expire);
 			events.push("task.start resolved");
 		},
@@ -110,14 +118,56 @@ const slowStart = (events) => (env) => ({
 });
 
 test("a labelled issue is answered only after the keep-awake task started", async () => {
-	const events = [];
-	const t = await setup({ spriteEnv: slowStart(events) });
+	const startGate = gate();
+	const t = await setup({ spriteEnv: gatedStart(startGate) });
 	try {
-		assert.equal(await t.post("issues", labeled(5)), 202);
-		events.push(...t.events);
-		assert.deepEqual(events, ["task.start called", "task.start resolved", "answered 202"]);
+		const answer = t.post("issues", labeled(5));
+		await until(() => t.events.includes("task.start called"), "the task start");
+		await sleep(50);
+		assert.deepEqual(t.events, ["task.start called"], "nothing is written while the task start waits");
+		startGate.open();
+		assert.equal(await answer, 202);
+		assert.deepEqual(t.events, ["task.start called", "task.start resolved", "server wrote 202"]);
 	} finally {
 		await t.stop();
+	}
+});
+
+test("a restore that returns while the hold is taken gets a 503, starts nothing and leaves the delivery free", async () => {
+	for (const kind of ["issue", "comment"]) {
+		let halted = false;
+		const comments = [];
+		const startGate = gate();
+		const t = await setup({
+			halted: () => halted,
+			spriteEnv: gatedStart(startGate),
+			onComment: async (payload) => {
+				comments.push(payload.comment.body);
+			},
+		});
+		const send = () =>
+			kind === "issue" ? t.post("issues", labeled(5), { delivery: "late" }) : t.post("issue_comment", commented("/merge"), { delivery: "late" });
+		try {
+			const answer = send();
+			await until(() => t.events.includes("task.start called"), `${kind}: the task start`);
+			halted = true; // the restore returns while the webhook waits for its hold
+			startGate.open();
+			assert.equal(await answer, 503, `${kind}: answered 503`);
+			await sleep(20);
+			assert.equal(t.jobs.has(5), false, `${kind}: no job started`);
+			assert.deepEqual(comments, [], `${kind}: the comment hook did not run`);
+			assert.deepEqual(t.ops(), ["start"], `${kind}: the hold was given back and the task left to expire`);
+			assert.match(t.logs.join(""), /webhook not taken: this process is about to restart/);
+
+			// The delivery was not recorded as handled: sent again, it is taken.
+			halted = false;
+			assert.equal(await send(), 202, `${kind}: the retry is taken`);
+			if (kind === "issue") await t.finish(5);
+			else await until(() => comments.length === 1, "the comment hook");
+			assert.deepEqual(kind === "issue" ? t.worked : comments, kind === "issue" ? [5] : ["/merge"]);
+		} finally {
+			await t.stop();
+		}
 	}
 });
 

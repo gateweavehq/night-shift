@@ -93,7 +93,8 @@ function first(value) {
 // `halted` says a checkpoint was restored and this process is about to be replaced. Until then a delivery gets
 // a 503 and starts nothing, and is not recorded as handled: GitHub or the owner can send it again.
 // `wake` (src/wake.js) keeps the Sprite awake: a Sprite sleeps once no request is open, so a delivery that starts
-// work takes a hold before it is answered and gives it back when that work is done.
+// work takes a hold before it is answered and gives it back when that work is done. A restore that returns while the
+// hold is taken gets the same 503: the hold is given back and the delivery is neither started nor recorded.
 export function createWebhookHandler({ secret, label, repo, queue, onComment = async () => {}, log, deliveries, halted = () => false, wake = NO_WAKE }) {
 	if (!secret) throw new Error("a webhook secret is required");
 	if (!repo) throw new Error("the repository is required");
@@ -101,6 +102,28 @@ export function createWebhookHandler({ secret, label, repo, queue, onComment = a
 	const wantedRepo = String(repo).toLowerCase();
 	const seen =
 		deliveries ?? createDeliveryStore({ onError: (error) => log.warn("delivery ids could not be saved", { error }) });
+	// Deliveries waiting for their hold. They are not recorded yet, so a restore in the meantime leaves them free to
+	// come again, and a copy that arrives while they wait is still a repeat.
+	const taking = new Set();
+
+	// Takes the hold, then looks at `halted` again: a restore may have returned while the hold was taken. Gives
+	// the release, or null after a restore, with the hold given back and the delivery left unrecorded.
+	async function holdFor(deliveryId) {
+		if (deliveryId) taking.add(deliveryId);
+		let release;
+		try {
+			release = await wake.hold();
+		} finally {
+			if (deliveryId) taking.delete(deliveryId);
+		}
+		if (halted()) {
+			await release();
+			log.info("webhook not taken: this process is about to restart", { delivery: deliveryId });
+			return null;
+		}
+		if (deliveryId) seen.add(deliveryId);
+		return release;
+	}
 
 	// headers: lower-case names, as node:http gives them. rawBody: the Buffer as it arrived.
 	async function handle({ headers, rawBody }) {
@@ -117,21 +140,31 @@ export function createWebhookHandler({ secret, label, repo, queue, onComment = a
 		}
 
 		// Before any event is dispatched, a ping included: a redelivery must never do the work twice.
-		if (deliveryId) {
-			if (seen.has(deliveryId)) {
-				log.info("webhook ignored: repeated delivery", { delivery: deliveryId });
-				return { status: 202, body: { ignored: "repeated delivery" } };
-			}
-			seen.add(deliveryId);
+		if (deliveryId && (seen.has(deliveryId) || taking.has(deliveryId))) {
+			log.info("webhook ignored: repeated delivery", { delivery: deliveryId });
+			return { status: 202, body: { ignored: "repeated delivery" } };
 		}
+		// Everything up to the work itself is decided at once, so a copy of this delivery cannot slip in between.
+		const { response, start } = route(event, deliveryId, rawBody);
+		if (!start) {
+			if (deliveryId) seen.add(deliveryId);
+			return response;
+		}
+		const release = await holdFor(deliveryId);
+		if (!release) return { status: 503, body: { error: "restarting" } };
+		start(release);
+		return response;
+	}
 
-		if (event === "ping") return { status: 200, body: { ok: true, pong: true } };
+	// Gives { response } for a delivery that starts nothing, or { response, start(release) } for one that starts work.
+	function route(event, deliveryId, rawBody) {
+		if (event === "ping") return { response: { status: 200, body: { ok: true, pong: true } } };
 
 		let payload;
 		try {
 			payload = JSON.parse(rawBody.toString("utf8"));
 		} catch {
-			return { status: 400, body: { error: "body is not JSON" } };
+			return { response: { status: 400, body: { error: "body is not JSON" } } };
 		}
 
 		// Issue numbers repeat across repositories, so only this service's own repository counts.
@@ -139,35 +172,43 @@ export function createWebhookHandler({ secret, label, repo, queue, onComment = a
 			const from = String(payload?.repository?.full_name ?? "").toLowerCase();
 			if (from !== wantedRepo) {
 				log.warn("webhook ignored: other repository", { event, delivery: deliveryId, repository: from });
-				return { status: 202, body: { ignored: "other repository" } };
+				return { response: { status: 202, body: { ignored: "other repository" } } };
 			}
 		}
 
 		if (event === "issues" && payload.action === "labeled") {
 			const number = payload.issue?.number;
 			if (String(payload.label?.name ?? "").toLowerCase() !== wanted || !Number.isInteger(number)) {
-				return { status: 202, body: { ignored: "other label" } };
+				return { response: { status: 202, body: { ignored: "other label" } } };
 			}
-			const release = await wake.hold();
-			const added = queue.enqueue(number);
-			log.info("issue queued", { issue: number, delivery: deliveryId, alreadyQueued: !added });
-			// The queue goes on to the next waiting issue before it is idle, so back-to-back issues share one task.
-			Promise.resolve(queue.idle()).finally(release);
-			return { status: 202, body: { queued: added } };
+			const response = { status: 202, body: { queued: true } };
+			return {
+				response,
+				start(release) {
+					const added = queue.enqueue(number);
+					response.body.queued = added;
+					log.info("issue queued", { issue: number, delivery: deliveryId, alreadyQueued: !added });
+					// The queue goes on to the next waiting issue before it is idle, so back-to-back issues share one task.
+					Promise.resolve(queue.idle()).finally(release);
+				},
+			};
 		}
 
 		if (event === "issue_comment" && payload.action === "created") {
-			// Later slices decide what a comment means. A failing hook must not fail the delivery.
-			const release = await wake.hold();
-			Promise.resolve()
-				.then(() => onComment(payload, { deliveryId }))
-				.catch((error) => log.error("comment hook failed", { error }))
-				.finally(release);
-			return { status: 202, body: { handed: "comment" } };
+			return {
+				response: { status: 202, body: { handed: "comment" } },
+				start(release) {
+					// Later slices decide what a comment means. A failing hook must not fail the delivery.
+					Promise.resolve()
+						.then(() => onComment(payload, { deliveryId }))
+						.catch((error) => log.error("comment hook failed", { error }))
+						.finally(release);
+				},
+			};
 		}
 
 		log.info("webhook ignored", { event, action: payload.action, delivery: deliveryId });
-		return { status: 202, body: { ignored: "event" } };
+		return { response: { status: 202, body: { ignored: "event" } } };
 	}
 
 	return { handle };

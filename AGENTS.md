@@ -131,6 +131,8 @@ that fails tries a refresh of the same name (a task the last process left); if t
 the hold still resolves. Once `halted()` is true, a release leaves the task to expire, so the Sprite stays awake
 through the restart. The webhook handler awaits a hold before it answers a queued issue (released when the queue is
 idle) or a handed-on comment (released when the hook settles); an ignored, repeated or halted delivery takes none.
+It looks at `halted()` again once the hold is taken: after a restore it gives the hold back and answers 503, with
+nothing started and the delivery not recorded, so it can be sent again.
 `serve` holds from before the start-up recovery until the queue is idle and the scan of asked pull requests is done.
 The runner's own heartbeat is separate and unchanged.
 
