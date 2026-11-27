@@ -250,12 +250,19 @@ test("break check: without the network namespace and with no lookup outside, the
 	assert.match(result.detail(NETWORK), /interfaces outside loopback/);
 });
 
-test("break check: without the privilege drop, the self-test refuses", { skip: skip ?? false }, async () => {
-	const result = await brokenSelfTest({ script: script((text) => text.replace(/^exec setpriv .*$/m, 'exec "$@"')) });
-	assert.equal(result.ok, false);
-	for (const name of [`runs as ${CODER_USER}`, "reading the webhook secret fails", "reading the config fails", "sudo -n true fails", "no new privileges"]) {
-		assert.ok(result.failed.includes(name), `${name}: ${result.failed.join("; ")}`);
-	}
+test("break check: dropped to another unprivileged uid, and only that, the self-test refuses on identity alone", { skip: skip ?? false }, async () => {
+	// Every other guard stays: the coder's gid, no groups, no-new-privs, every mount. Only the uid is another one, so
+	// the probe must run to the end and pass every other check. An aborted probe fails every check, and this test.
+	const nobody = spawnSync("id", ["-u", "nobody"], { encoding: "utf8" });
+	const other = nobody.status === 0 ? Number(nobody.stdout.trim()) : 65534;
+	assert.ok(Number.isInteger(other) && other > 0, `no unprivileged uid to use: ${nobody.stdout}${nobody.stderr}`);
+	assert.notEqual(other, ctx.sandbox.ids.uid);
+	assert.notEqual(other, process.getuid());
+	const edited = script((text) => text.replace('--reuid="$uid"', `--reuid=${other}`));
+	assert.ok(edited.includes(`--reuid=${other} --regid="$gid" --clear-groups --no-new-privs`), "only the uid changed");
+	const result = await brokenSelfTest({ script: edited });
+	assert.deepEqual(result.failed, [`runs as ${CODER_USER}`]);
+	assert.equal(result.detail(`runs as ${CODER_USER}`), `uid ${other}`);
 });
 
 test("break check: keeping root's groups, and only that, the self-test refuses", { skip: skip ?? false }, async () => {

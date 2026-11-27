@@ -186,6 +186,7 @@ redacts the given secrets and anything shaped like a key (`sk-`, `ghp_`, `gho_`,
   to a proxy socket. The proxy removes a socket left at its path only when nothing answers on it, and never anything
   that is not a socket: a second `serve` fails instead of taking a running one's socket. A `serve` that fails after
   the proxy listens (a webhook port that is taken, say) closes the proxy before it throws.
+- One `serve` per Sprite is the supported setup: two started at once over a stale proxy socket can race (known limit).
 - Fail closed: before it listens, `serve` runs a self-test through the launcher and the bridge, and refuses to start,
   with a log line naming each failed check, unless all hold: it runs as `night-shift-coder`; reading the webhook secret
   and the config fails; a TCP connect to `api.sprites.dev:443` fails; a request to the management socket fails;
@@ -207,7 +208,8 @@ redacts the given secrets and anything shaped like a key (`sk-`, `ghp_`, `gho_`,
 - `npm test` stays fakes only. `npm run test:sandbox` (test/integration/sandbox.linux.js) runs the real launcher on
   Linux with passwordless sudo, in its own CI step: the real self-test, the hand-over, the test runner, a repeat setup
   over a planted link, a test run that cannot reach the proxy socket, and a break check for each guard that takes only
-  that guard away (the network namespace, against a loopback fixture of its own; the privilege drop; groups;
+  that guard away (the network namespace, against a loopback fixture of its own; the coder's uid, swapped for another
+  unprivileged one; groups;
   no-new-privs; the tmpfs over a stand-in Sprite mount; the socket mask; the proxy; private mounts) and asserts that
   exactly its check fails. Without sudo or the tools it is skipped, and says why; the private-mount break check is
   skipped where the host's `/` is not shared.

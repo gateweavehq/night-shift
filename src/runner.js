@@ -690,7 +690,9 @@ export function createRunner({
 				await rm(target, { force: true });
 				if (file.status === "deleted") continue;
 				await mkdir(path.dirname(target), { recursive: true });
-				if (file.mode === "120000" && process.platform !== "win32") await symlink(file.content.toString("utf8"), target);
+				// A link target is bytes, not text: the saved blob goes to the disk as a Buffer, so a target that is not
+				// UTF-8 comes back unchanged and the check below compares the very same bytes.
+				if (file.mode === "120000" && process.platform !== "win32") await symlink(file.content, target);
 				else await writeFile(target, file.content);
 				if (file.mode === "100755") await chmod(target, 0o755);
 			}

@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { writeFile } from "node:fs/promises";
+import { readlink, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
@@ -19,6 +20,7 @@ import { createFakeGithub } from "./fakes/fake-github.js";
 import { createFakeSpriteEnv, createFakeSpriteStore, ProcessRestarted } from "./fakes/fake-sprite-env.js";
 import { chatReply, createScriptedGateway } from "./fakes/scripted-gateway.js";
 import { createFakeWorkspaceFactory } from "./fakes/fake-workspace.js";
+import { createWorkspace as createRealWorkspace, openWorkspace as openRealWorkspace } from "../src/workspace.js";
 
 const BOT = "night-shift-bot";
 const quiet = createLog({ write: () => {} });
@@ -1416,6 +1418,81 @@ test("a copy that cannot be opened or built again skips the fix round, and the f
 		assert.equal(last.interrupted, true);
 		assert.match(last.reason, /could not be opened or built again/);
 		assert.equal(world.coderCalls.length, 1);
+	});
+});
+
+// A link whose target is not UTF-8 needs a disk that holds native links, and only Linux runs here with one.
+const nativeLinks = process.platform === "linux";
+if (!nativeLinks) console.log(`night-shift runner test skipped on ${process.platform}: a link target that is not UTF-8 needs Linux`);
+
+test("after an upgrade, a saved link whose target is not UTF-8 is rebuilt byte for byte from its blob, and the fix round runs", { skip: nativeLinks ? false : "a link target that is not UTF-8 needs Linux" }, async () => {
+	await withWorld({}, async (world) => {
+		// A real working copy (git) over a small Git Data API of its own, so the saved change holds the raw link blob.
+		const commitSha = "c".repeat(40);
+		const blobs = new Map();
+		const tree = Object.entries(REPO).map(([filePath, text]) => {
+			const content = Buffer.from(text);
+			const sha = createHash("sha1").update(`blob ${content.length}\0`).update(content).digest("hex");
+			blobs.set(sha, content);
+			return { path: filePath, mode: "100644", type: "blob", sha, size: content.length };
+		});
+		tree.push({ path: "src", mode: "040000", type: "tree", sha: "b".repeat(40) });
+		const reads = {
+			async call(provider, method, apiPath) {
+				assert.equal(method, "GET");
+				if (/\/git\/ref\/heads\//.test(apiPath)) return { status: 200, data: { object: { type: "commit", sha: commitSha } } };
+				if (apiPath.endsWith(`/git/commits/${commitSha}`)) return { status: 200, data: { tree: { sha: "7ree" } } };
+				if (apiPath.endsWith("/git/trees/7ree?recursive=1")) return { status: 200, data: { sha: "7ree", tree, truncated: false } };
+				const blob = /\/git\/blobs\/(\w+)$/.exec(apiPath);
+				if (blob && blobs.has(blob[1])) return { status: 200, data: { encoding: "base64", content: blobs.get(blob[1]).toString("base64") } };
+				return { status: 404, data: { message: "Not Found" } };
+			},
+		};
+		const builds = [];
+		const createWorkspace = async (options) => {
+			world.events.push("build");
+			builds.push(options);
+			return createRealWorkspace({ ...options, gateway: reads });
+		};
+		const openWorkspace = async (options) => {
+			world.events.push("reopen");
+			return openRealWorkspace(options);
+		};
+		// 0xff is never valid UTF-8: decoded as text, it would come back as U+FFFD, three other bytes.
+		const target = Buffer.from([0x61, 0xff, 0x62]);
+		const seen = [];
+		world.script.reviews.push(blocking);
+		world.script.coder.push(
+			async ({ workdir }) => {
+				await writeFile(path.join(workdir, "src", "app.js"), "export const value = 1.5;\n");
+				await symlink(target, path.join(workdir, "src", "link"));
+				return { ok: true, summary: "Changed the value and added a link." };
+			},
+			async ({ workdir }) => {
+				seen.push(await readlink(path.join(workdir, "src", "link"), { encoding: "buffer" }));
+				await writeFile(path.join(workdir, "src", "app.js"), "export const value = 2;\n");
+				return { ok: true, summary: "Fixed the sign." };
+			},
+		);
+		const cut = failing(world, ({ method, body }) => method === "POST" && String(body?.body).includes('"step":"fix-started"'));
+		await assert.rejects(() => world.boot({ gateway: cut, createWorkspace, openWorkspace }).run({ number: 1 }), /cut off/);
+		assert.deepEqual(steps(world), ["claimed", "checkpoint", "green", "review"]);
+
+		const workspaceRoot = path.join(world.root, "workspaces");
+		builds.length = 0;
+		const result = await world.boot({ sandbox: recordingSandbox(world), workspaceRoot, createWorkspace, openWorkspace }).run({ number: 1 });
+		assert.equal(result.status, "pull-request");
+		assert.deepEqual(
+			builds.map((b) => ({ dir: b.dir, commit: b.commit })),
+			[{ dir: path.join(workspaceRoot, "issue-1"), commit: commitSha }],
+		);
+		assert.equal(world.coderCalls.length, 2, "the fix round ran on the rebuilt copy");
+		assert.deepEqual(seen, [target], "the fix round saw the link target byte for byte");
+		assert.deepEqual(steps(world), ["claimed", "checkpoint", "green", "review", "fix-started", "review", "publishing", "pull-request"]);
+		assert.ok(
+			world.github.state.blobs.some((blob) => Buffer.compare(blob, target) === 0),
+			"the pull request carries the link's own bytes",
+		);
 	});
 });
 
