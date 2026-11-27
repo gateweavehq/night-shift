@@ -1,4 +1,5 @@
 // The pull request body: what changed, what ran, and what the second reader listed.
+import { redactKeyShapes } from "./log.js";
 import { stripBannedWords } from "./words-guard.js";
 
 const MAX_TEXT = 1000;
@@ -74,8 +75,24 @@ function renderFinding(finding) {
  * @param {Array<{ path: string, status: string }>} input.files
  * @param {{ command: string, passed: boolean, durationMs: number, attempts: number, checkpoints: string[] }} input.run
  * @param {{ findings: object[], notChecked: string }} input.reader findings as src/reader.js returns them
+ * @param {boolean} [input.fixInterrupted] a restart cut the fix round short, so the findings are left open
+ * @param {{ blocking: number, finalRead: boolean }|null} [input.fixRound] a fix round ran for that many blocking findings of the first
+ *   read. `finalRead: false` means the second reader could not read the final version, so `reader` holds the first read
+ * @param {(text: string) => string} [input.redact] runs over every text field whole, before any field is cut to length
  */
-export function renderPullRequestBody({ issueNumber, summary, files, run, reader }) {
+export function renderPullRequestBody({ issueNumber, summary: rawSummary, files: rawFiles, run: rawRun, reader: rawReader, fixInterrupted = false, fixRound = null, redact = redactKeyShapes }) {
+	const clean = (value) =>
+		typeof value === "string"
+			? redact(value)
+			: Array.isArray(value)
+				? value.map(clean)
+				: value !== null && typeof value === "object"
+					? Object.fromEntries(Object.entries(value).map(([key, item]) => [key, clean(item)]))
+					: value;
+	const summary = clean(rawSummary);
+	const files = clean(rawFiles);
+	const run = clean(rawRun);
+	const reader = clean(rawReader);
 	const changed = files.map((file) => `- ${line(file.status, 40)} ${code(file.path)}`);
 	const checkpoints = run.checkpoints?.length ? run.checkpoints.map(code).join(", ") : "none";
 	const findings = reader.findings.length > 0 ? reader.findings.map(renderFinding) : ["The second reader listed no problems."];
@@ -96,11 +113,14 @@ export function renderPullRequestBody({ issueNumber, summary, files, run, reader
 		`- Duration: ${formatDuration(run.durationMs)}`,
 		`- Attempts: ${Number.isInteger(run.attempts) ? run.attempts : line(run.attempts, 10)}`,
 		`- Checkpoints: ${checkpoints}`,
+		...(fixInterrupted ? ["- Fix round interrupted by a restart; findings left open."] : []),
+		...(fixRound ? [`- A fix round ran for ${fixRound.blocking} blocking finding${fixRound.blocking === 1 ? "" : "s"} of the first read.`] : []),
 		"",
 		"## Second reader's findings (not an approval)",
 		"",
 		"A model of another family read the issue and the diff. It lists problems. It does not decide anything: please read the diff yourself.",
 		"",
+		...(fixRound && !fixRound.finalRead ? ["The second reader could not read the final version. The findings below are about the first version.", ""] : []),
 		...findings,
 		"",
 		`Not checked: ${notChecked || "nothing stated."}`,

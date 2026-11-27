@@ -2,6 +2,8 @@
 import { spawn as nodeSpawn } from "node:child_process";
 import { readFile, readdir } from "node:fs/promises";
 import path from "node:path";
+import { StringDecoder } from "node:string_decoder";
+import { boundedRedacted, overlapFor } from "./log.js";
 
 export const DEFAULT_TIMEOUT_MS = 10 * 60 * 1000;
 export const OUTPUT_TAIL_BYTES = 2048;
@@ -107,7 +109,7 @@ const TASKKILL_TIMEOUT_MS = 10_000;
  * @param {{ platform?: string, spawn?: typeof nodeSpawn, taskkillTimeoutMs?: number }} [options]
  * @returns {Promise<{ confirmed: boolean, detail?: string }>}
  */
-export function defaultKillTree(child, { platform = process.platform, spawn = nodeSpawn, taskkillTimeoutMs = TASKKILL_TIMEOUT_MS } = {}) {
+export function defaultKillTree(child, { platform = process.platform, spawn = nodeSpawn, taskkillTimeoutMs = TASKKILL_TIMEOUT_MS, redact = (text) => text } = {}) {
 	const pid = child.pid;
 	if (pid === undefined) return Promise.resolve({ confirmed: false, detail: "the process never started, so there is no process id to stop" });
 	if (platform === "win32") {
@@ -136,19 +138,34 @@ export function defaultKillTree(child, { platform = process.platform, spawn = no
 				settle({ confirmed: false, detail: `taskkill could not start: ${error.message}` });
 				return;
 			}
-			const collect = (chunk) => {
-				if (output.length < 2000) output += String(chunk);
+			// The head is kept, so the capture keeps `overlap` more characters than it shows. When it stopped early, the
+			// last `overlap` characters of the redacted text are dropped, because a secret the stop went through leaves a
+			// fragment there.
+			const overlap = overlapFor(redact);
+			const keepChars = 2000 + overlap;
+			let cut = false;
+			const decoders = { stdout: new StringDecoder("utf8"), stderr: new StringDecoder("utf8") };
+			// One buffer in arrival order. It is filled to exactly `keepChars`, so the last `overlap` characters it holds
+			// are the ones dropped when the capture was cut.
+			const collect = (name) => (chunk) => {
+				const text = decoders[name].write(chunk);
+				const room = keepChars - output.length;
+				if (text.length > room) cut = true;
+				if (room > 0) output += text.slice(0, room);
 			};
-			killer.stdout?.on("data", collect);
-			killer.stderr?.on("data", collect);
+			killer.stdout?.on("data", collect("stdout"));
+			killer.stderr?.on("data", collect("stderr"));
 			killer.on("error", (error) => settle({ confirmed: false, detail: `taskkill could not start: ${error.message}` }));
 			killer.on("close", (code) => {
 				if (code === 0) {
 					settle({ confirmed: true });
 					return;
 				}
-				const text = output.replace(/\s+/g, " ").trim().slice(0, 200);
-				settle({ confirmed: false, detail: `taskkill exited with code ${code}${text ? `: ${text}` : ""}` });
+				// Redact the raw text first and flatten it after: collapsing whitespace first could join or split a secret.
+				const clean = boundedRedacted(output, { redact, overlap, side: "head", partial: cut });
+				const text = clean.replace(/\s+/g, " ").trim();
+				const shown = boundedRedacted(text, { limit: 200, redact, side: "head", partial: false });
+				settle({ confirmed: false, detail: `taskkill exited with code ${code}${shown ? `: ${shown}` : ""}` });
 			});
 			timer = setTimeout(() => {
 				try {
@@ -180,7 +197,9 @@ export function defaultKillTree(child, { platform = process.platform, spawn = no
  * Runs the repository's tests. Resolves with the exit code, the duration and the last 2 KB of
  * output. After a timeout `exitCode` is null and `timedOut` is true, and `cleanup` says whether the
  * process tree was confirmed stopped: `{ confirmed: true }`, or `{ confirmed: false, detail }`, in
- * which case the output also says so. Without a timeout `cleanup` is null.
+ * which case the output also says so. Without a timeout `cleanup` is null. `started` is true once the
+ * child process was created (its "spawn" event), whatever came after: a signal, a timeout or a bad exit.
+ * A command that never started has `started: false`.
  *
  * @param {object} options
  * @param {string} options.dir
@@ -192,6 +211,7 @@ export function defaultKillTree(child, { platform = process.platform, spawn = no
  *   stops the tree. A result of `{ confirmed: false }`, or a throw, is reported as a cleanup failure.
  * @param {number} [options.graceMs] how long to wait for the child to close after the kill
  * @param {() => number} [options.now] milliseconds
+ * @param {(text: string) => string} [options.redact] cleans the output before it is cut to its last 2 KB
  * @param {NodeJS.ProcessEnv} [options.env]
  */
 export async function runTests({
@@ -204,16 +224,26 @@ export async function runTests({
 	graceMs = KILL_GRACE_MS,
 	now = Date.now,
 	env = process.env,
+	redact = (text) => text,
 }) {
 	const chosen = command ? { command, source: "given" } : await chooseTestCommand({ dir, journal });
 	const startedAt = now();
 
 	return await new Promise((resolve) => {
-		let tail = Buffer.alloc(0);
+		// One tail, in the order the chunks arrive, so a secret printed in pieces stays in one piece. Each stream has its
+		// own decoder, so a character split across two chunks stays whole.
+		// The tail keeps `overlap` more characters than the 2 KB limit. Its first `overlap` characters are dropped
+		// after redaction once the front was cut, because a secret the cut went through leaves a fragment there.
+		const overlap = overlapFor(redact);
+		const keepChars = OUTPUT_TAIL_BYTES + overlap;
+		let tail = "";
+		let trimmed = false;
+		const decoders = { stdout: new StringDecoder("utf8"), stderr: new StringDecoder("utf8") };
 		let timedOut = false;
 		let settled = false;
 		let closed = false;
 		let cleanup = null;
+		let started = false;
 		let timer;
 		let onClosed = () => {};
 
@@ -226,22 +256,30 @@ export async function runTests({
 				extra = `timed out after ${timeoutMs} ms`;
 				if (cleanup && !cleanup.confirmed) extra += `\ncould not confirm that the test processes ended: ${cleanup.detail}`;
 			}
-			let output = tail.toString("utf8").replace(/^�+/, "");
+			// Everything is redacted before any cut: the captured tail first (without its cut edge), then the
+			// whole text with the diagnostics appended, and only then the 2 KB limit.
+			let output = redact(tail + decoders.stdout.end() + decoders.stderr.end());
+			if (trimmed) output = output.slice(overlap);
 			if (extra) output = `${output}${output.endsWith("\n") || output === "" ? "" : "\n"}${extra}`;
+			output = redact(output);
 			resolve({
 				command: chosen.command,
 				source: chosen.source,
 				exitCode,
 				timedOut,
+				started,
 				cleanup,
 				durationMs: Math.max(0, now() - startedAt),
 				output: Buffer.from(output, "utf8").subarray(-OUTPUT_TAIL_BYTES).toString("utf8").replace(/^�+/, ""),
 			});
 		};
 
-		const collect = (chunk) => {
-			tail = Buffer.concat([tail, Buffer.from(chunk)]);
-			if (tail.length > OUTPUT_TAIL_BYTES * 2) tail = tail.subarray(-OUTPUT_TAIL_BYTES);
+		const collect = (name) => (chunk) => {
+			tail += decoders[name].write(chunk);
+			if (tail.length > keepChars * 2) {
+				tail = tail.slice(-keepChars);
+				trimmed = true;
+			}
 		};
 
 		let child;
@@ -251,8 +289,11 @@ export async function runTests({
 			finish(null, `could not start the tests: ${error.message}`);
 			return;
 		}
-		child.stdout?.on("data", collect);
-		child.stderr?.on("data", collect);
+		child.stdout?.on("data", collect("stdout"));
+		child.stderr?.on("data", collect("stderr"));
+		child.on("spawn", () => {
+			started = true;
+		});
 		child.on("error", (error) => {
 			if (!timedOut) finish(null, `could not start the tests: ${error.message}`);
 		});
@@ -267,7 +308,7 @@ export async function runTests({
 			timedOut = true;
 			let killed;
 			try {
-				killed = (await killTree(child)) ?? { confirmed: true };
+				killed = (await killTree(child, { redact })) ?? { confirmed: true };
 			} catch (error) {
 				killed = { confirmed: false, detail: `the kill failed: ${error.message}` };
 			}

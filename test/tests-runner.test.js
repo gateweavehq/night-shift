@@ -4,6 +4,7 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
+import { createRedactor } from "../src/log.js";
 import { chooseTestCommand, defaultKillTree, NoTestCommandError, OUTPUT_TAIL_BYTES, runTests } from "../src/tests-runner.js";
 
 async function withDir(files, fn) {
@@ -322,4 +323,210 @@ test("a command that cannot start is reported, not thrown", async () => {
 	const result = await promise;
 	assert.equal(result.exitCode, null);
 	assert.match(result.output, /spawn failed/);
+});
+
+// A child that is created ("spawn") and then ends the way the test says.
+function startedChild(end) {
+	const fake = new EventEmitter();
+	fake.pid = 1;
+	fake.stdout = new EventEmitter();
+	fake.stderr = new EventEmitter();
+	setImmediate(() => {
+		fake.emit("spawn");
+		end(fake);
+	});
+	return fake;
+}
+
+test("a child that was created and then died on a signal has started, though it has no exit code", async () => {
+	const result = await runTests({ dir: ".", command: "x", spawn: () => startedChild((child) => child.emit("close", null, "SIGKILL")) });
+	assert.equal(result.started, true);
+	assert.equal(result.exitCode, null);
+	assert.equal(result.timedOut, false);
+});
+
+test("a child that was created and then timed out has started", async () => {
+	const result = await runTests({
+		dir: ".",
+		command: "x",
+		timeoutMs: 20,
+		spawn: () => startedChild(() => {}),
+		killTree: (child) => {
+			setImmediate(() => child.emit("close", null, "SIGKILL"));
+			return { confirmed: true };
+		},
+	});
+	assert.equal(result.timedOut, true);
+	assert.equal(result.started, true);
+});
+
+test("a command that ran to an exit code has started, and one that could not be created has not", async () => {
+	await withDir({}, async (dir) => {
+		const result = await runTests({ dir, command: `node -e "process.exit(4)"` });
+		assert.equal(result.exitCode, 4);
+		assert.equal(result.started, true);
+	});
+	const failed = await runTests({ dir: ".", command: "x", spawn: () => { throw new Error("no process for you"); } });
+	assert.equal(failed.started, false);
+	const noSpawn = new EventEmitter();
+	noSpawn.stdout = new EventEmitter();
+	noSpawn.stderr = new EventEmitter();
+	const pending = runTests({ dir: ".", command: "x", spawn: () => noSpawn });
+	noSpawn.emit("error", new Error("spawn failed"));
+	assert.equal((await pending).started, false);
+});
+
+test("the output is redacted before it is cut to its last 2 KB", async () => {
+	const key = "sk-test-not-a-key-Q7Zk9Xw2Lp4Rt8Vb";
+	const text = `${"a".repeat(4)} ${key} ${"z".repeat(OUTPUT_TAIL_BYTES - 20)}`;
+	const redact = (value) => value.replaceAll(key, "[redacted]");
+	const run = (options) => runTests({ dir: ".", command: "x", ...options, spawn: () => startedChild((child) => {
+		child.stdout.emit("data", Buffer.from(text));
+		child.emit("close", 1, null);
+	}) });
+	// Without it, the cut lands in the key and leaves its end.
+	assert.match((await run({})).output, /Q7Zk9Xw2Lp4Rt8Vb|Zk9Xw2Lp4Rt8Vb|Xw2Lp4Rt8Vb/);
+	const clean = await run({ redact });
+	assert.doesNotMatch(clean.output, /Xw2Lp4Rt8Vb/);
+	assert.match(clean.output, /\[redacted\]/);
+});
+
+// ---- the capture, the trim and the final cut all come after redaction ----
+
+// 64 hex characters that do not repeat in any run of eight, built here so no real secret is written down.
+const HEX_SECRET = Array.from({ length: 64 }, (_, i) => "0123456789abcdef"[(i * i + 3 * i + (i >> 3)) % 16]).join("");
+const secretPieces = (text) => Array.from({ length: HEX_SECRET.length - 7 }, (_, i) => HEX_SECRET.slice(i, i + 8)).filter((piece) => String(text).includes(piece));
+
+// A child that prints the chunks in order, then exits with 1.
+const printing = (chunks, spawnOptions = {}) => () =>
+	startedChild((child) => {
+		for (const chunk of chunks) child.stdout.emit("data", Buffer.from(chunk));
+		child.emit("close", 1, null);
+	}, spawnOptions);
+
+// `trimAt` is the buffer length that makes the tail trim; the secret starts `offset` characters before the trim's cut.
+for (const [name, trimAt, keep] of [["the old 4 KB trim", 2 * OUTPUT_TAIL_BYTES, OUTPUT_TAIL_BYTES], ["the new trim", 2 * (OUTPUT_TAIL_BYTES + 256), OUTPUT_TAIL_BYTES + 256]]) {
+	for (const offset of [1, 32, 63]) {
+		test(`a secret cut at offset ${offset} by ${name} leaves no piece in the output`, async () => {
+			const redact = createRedactor({ secrets: [HEX_SECRET] });
+			// First chunk is exactly at the trim size, the second pushes it over. The cut then falls
+			// `offset` characters into the secret.
+			const total = trimAt + 1;
+			const cutAt = total - keep;
+			const secretAt = cutAt - offset;
+			const stream = "z".repeat(secretAt) + HEX_SECRET + "z".repeat(total - secretAt - HEX_SECRET.length);
+			assert.equal(stream.length, total);
+			const result = await runTests({ dir: ".", command: "x", redact, spawn: printing([stream.slice(0, trimAt), stream.slice(trimAt)]) });
+			assert.deepEqual(secretPieces(result.output), []);
+		});
+	}
+}
+
+test("an appended diagnostic is redacted before the final cut", async () => {
+	const key = "sk-test-not-a-key-Q7Zk9Xw2Lp4Rt8Vb";
+	const redact = createRedactor({ secrets: [HEX_SECRET] });
+	const result = await runTests({
+		dir: ".",
+		command: "x",
+		timeoutMs: 20,
+		redact,
+		spawn: () => startedChild(() => {}),
+		killTree: () => ({ confirmed: false, detail: `${key} ${"d".repeat(2058 - key.length - 1)}` }),
+		graceMs: 1,
+	});
+	assert.equal(result.timedOut, true);
+	// The cut would have landed inside the key, leaving its end.
+	assert.doesNotMatch(result.output, /Zk9Xw2Lp|Xw2Lp4Rt8Vb|Lp4Rt8Vb/);
+});
+
+// ---- raw text first, then flatten; one decoder per stream; the taskkill capture keeps its head ----
+
+// A taskkill that prints the chunks and exits with 1. Chunks may be Buffers.
+function printingTaskkill(stdoutChunks, stderrChunks = []) {
+	return () => {
+		const killer = new EventEmitter();
+		killer.stdout = new EventEmitter();
+		killer.stderr = new EventEmitter();
+		setImmediate(() => {
+			for (const chunk of stdoutChunks) killer.stdout.emit("data", chunk);
+			for (const chunk of stderrChunks) killer.stderr.emit("data", chunk);
+			killer.emit("close", 1, null);
+		});
+		return killer;
+	};
+}
+
+for (const offset of [1, 32, 63]) {
+	test(`the taskkill capture, stopped inside the secret at offset ${offset}, leaves no piece of it`, async () => {
+		const redact = createRedactor({ secrets: [HEX_SECRET] });
+		// Blanks collapse to one, so the end of the capture comes into the 200 characters that are shown.
+		const first = " ".repeat(2000 + 256 - offset) + HEX_SECRET.slice(0, offset);
+		const second = HEX_SECRET.slice(offset) + " more";
+		const result = await defaultKillTree({ pid: 7, kill() {} }, { platform: "win32", spawn: printingTaskkill([first, second]), redact });
+		assert.equal(result.confirmed, false);
+		assert.deepEqual(secretPieces(result.detail), []);
+	});
+}
+
+test("the taskkill capture decodes a character split across two chunks", async () => {
+	const bytes = Buffer.from("ERROR: 日本語 failed", "utf8");
+	const result = await defaultKillTree({ pid: 7, kill() {} }, { platform: "win32", spawn: printingTaskkill([bytes.subarray(0, 9), bytes.subarray(9)]) });
+	assert.match(result.detail, /ERROR: 日本語 failed/);
+});
+
+test("test output decodes a character split across two chunks", async () => {
+	const bytes = Buffer.from("fail: 日本語 ok", "utf8");
+	const result = await runTests({ dir: ".", command: "x", spawn: printing([bytes.subarray(0, 9), bytes.subarray(9)]) });
+	assert.match(result.output, /fail: 日本語 ok/);
+});
+// Live captures keep one stream, in the order the chunks arrive: a secret printed in pieces stays in one piece.
+
+// A taskkill that prints [stream, chunk] pairs in order and exits with 1.
+function orderedTaskkill(pairs) {
+	return () => {
+		const killer = new EventEmitter();
+		killer.stdout = new EventEmitter();
+		killer.stderr = new EventEmitter();
+		setImmediate(() => {
+			for (const [stream, chunk] of pairs) killer[stream].emit("data", chunk);
+			killer.emit("close", 1, null);
+		});
+		return killer;
+	};
+}
+
+test("a taskkill capture cut after a secret that a stderr chunk interrupted keeps no fragment of it", async () => {
+	const redact = createRedactor({ secrets: [HEX_SECRET] });
+	const pairs = [
+		["stdout", " ".repeat(2000)],
+		["stdout", HEX_SECRET.slice(0, 32)],
+		["stderr", " ".repeat(300)],
+		["stdout", HEX_SECRET.slice(32)],
+	];
+	const result = await defaultKillTree({ pid: 7, kill() {} }, { platform: "win32", spawn: orderedTaskkill(pairs), redact });
+	assert.deepEqual(secretPieces(result.detail), []);
+});
+
+test("a secret printed half on stdout and half on stderr is one piece in arrival order, and is redacted", async () => {
+	const redact = createRedactor({ secrets: [HEX_SECRET] });
+	const spawn = () =>
+		startedChild((child) => {
+			child.stdout.emit("data", Buffer.from(`${"f".repeat(2050)}${HEX_SECRET.slice(0, 32)}`));
+			child.stderr.emit("data", Buffer.from(HEX_SECRET.slice(32)));
+			child.emit("close", 1, null);
+		});
+	const result = await runTests({ dir: ".", command: "x", spawn, redact });
+	assert.deepEqual(secretPieces(result.output), []);
+	assert.match(result.output, /\[redacted\]$/);
+});
+
+test("the tail of the output ends with the last thing printed, whichever stream it came on", async () => {
+	const spawn = () =>
+		startedChild((child) => {
+			child.stderr.emit("data", Buffer.from("e".repeat(2048)));
+			child.stdout.emit("data", Buffer.from("final failure"));
+			child.emit("close", 1, null);
+		});
+	const result = await runTests({ dir: ".", command: "x", spawn });
+	assert.ok(result.output.endsWith("final failure"));
 });

@@ -338,3 +338,50 @@ test("owner and repository names are compared without regard to case, ref names 
 		await assert.rejects(commitAndOpenPullRequest(input(gateway)), /POST \/pulls failed with status 422/);
 	}
 });
+
+test("onCommit gets a new commit after it exists and before the branch is created", async () => {
+	const gateway = fakeGithub();
+	const seen = [];
+	await commitAndOpenPullRequest(
+		input(gateway, {
+			onCommit: async (sha) => {
+				seen.push({ sha, calls: gateway.calls.map((call) => `${call.method} ${call.path.replace("/repos/o/r", "")}`) });
+			},
+		}),
+	);
+	assert.equal(seen.length, 1);
+	assert.equal(seen[0].sha, "new-commit");
+	assert.ok(seen[0].calls.includes("POST /git/commits"));
+	assert.equal(seen[0].calls.some((call) => call.startsWith("POST /git/refs")), false, "the branch does not exist yet");
+	assert.equal(seen[0].calls.includes("POST /pulls"), false);
+});
+
+test("onCommit also runs before an owned branch is moved, and not for a branch that already holds the same work", async () => {
+	const moved = fakeGithub({ refHead: "old-head", pulls: [ourPull()] });
+	const seen = [];
+	await commitAndOpenPullRequest(
+		input(moved, {
+			ownedCommits: ["old-head"],
+			baseTree: "base-tree",
+			onCommit: async (sha) => {
+				seen.push([sha, moved.calls.some((call) => call.method === "PATCH" && call.path.includes("/git/refs/"))]);
+			},
+		}),
+	);
+	assert.deepEqual(seen, [["new-commit", false]]);
+
+	const same = fakeGithub({ refHead: "old-head", headTree: "new-tree", pulls: [ourPull()] });
+	const none = [];
+	await commitAndOpenPullRequest(input(same, { ownedCommits: ["old-head"], onCommit: async (sha) => none.push(sha) }));
+	assert.deepEqual(none, []);
+});
+
+test("when onCommit fails the branch is not created", async () => {
+	const gateway = fakeGithub();
+	await assert.rejects(
+		() => commitAndOpenPullRequest(input(gateway, { onCommit: async () => { throw new Error("could not record it"); } })),
+		/could not record it/,
+	);
+	assert.equal(gateway.calls.some((call) => call.method === "POST" && call.path.endsWith("/git/refs")), false);
+	assert.equal(gateway.calls.some((call) => call.path.endsWith("/pulls") && call.method === "POST"), false);
+});

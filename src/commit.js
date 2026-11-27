@@ -1,6 +1,8 @@
 // Turns a changed working copy into a pull request with the Git Data API. There is no git push:
 // the GitHub connector only speaks REST. One commit, whose parent is always the base SHA.
 
+import { boundedRedacted, redactKeyShapes } from "./log.js";
+
 export class CommitError extends Error {
 	constructor(message, { status } = {}) {
 		super(message);
@@ -34,12 +36,12 @@ function treePath(path) {
 	return name;
 }
 
-function describe(res) {
+function describe(res, redact) {
 	const message = typeof res.data?.message === "string" ? res.data.message : "";
 	const errors = Array.isArray(res.data?.errors)
 		? res.data.errors.map((error) => (typeof error === "string" ? error : (error?.message ?? error?.code ?? ""))).filter(Boolean)
 		: [];
-	const text = [message, ...errors].join("; ").slice(0, 300);
+	const text = boundedRedacted([message, ...errors].join("; "), { limit: 300, redact, side: "head", partial: false });
 	return text ? `: ${text}` : "";
 }
 
@@ -57,9 +59,14 @@ function describe(res) {
  * @param {string} [input.base] branch the pull request targets
  * @param {string[]} [input.ownedCommits] commits this run made on the branch earlier, as the caller recorded them.
  *   An existing branch is reused only when its head is one of them; any other branch is left alone and refused.
+ * @param {(text: string) => string} [input.redact] cleans what GitHub says in an error before it is cut
+ * @param {(sha: string) => (void | Promise<void>)} [input.onCommit] called with every commit this call is about to
+ *   point the branch at, after the commit exists and before the branch is created or moved. A caller records the
+ *   SHA there, so a failure later on (the pull request call, say) still leaves the branch recognisable as its own.
+ *   If it throws, the branch is not touched.
  * @returns {Promise<{ branch: string, commitSha: string, treeSha: string, pullNumber: number, pullUrl: string }>}
  */
-export async function commitAndOpenPullRequest({ gateway, repo, issueNumber, baseSha, baseTree, files, title, body, message, base = "main", ownedCommits = [] }) {
+export async function commitAndOpenPullRequest({ gateway, repo, issueNumber, baseSha, baseTree, files, title, body, message, base = "main", ownedCommits = [], onCommit, redact = redactKeyShapes }) {
 	if (!/^[\w.-]+\/[\w.-]+$/.test(repo ?? "")) throw new CommitError(`repo must look like owner/name, got "${repo}"`);
 	if (!Number.isInteger(issueNumber)) throw new CommitError("issueNumber must be an integer");
 	if (!baseSha) throw new CommitError("baseSha is required");
@@ -71,7 +78,7 @@ export async function commitAndOpenPullRequest({ gateway, repo, issueNumber, bas
 	async function github(method, path, payload, expected = [200, 201]) {
 		const res = await gateway.call("github", method, `${root}${path}`, payload);
 		if (!expected.includes(res.status)) {
-			throw new CommitError(`GitHub ${method} ${path} failed with status ${res.status}${describe(res)}`, { status: res.status });
+			throw new CommitError(`GitHub ${method} ${path} failed with status ${res.status}${describe(res, redact)}`, { status: res.status });
 		}
 		return res.data;
 	}
@@ -110,7 +117,7 @@ export async function commitAndOpenPullRequest({ gateway, repo, issueNumber, bas
 		// Do not move the branch under a pull request that targets something else.
 		if ((await listOpen()).some((pull) => !isOurs(pull))) throw new CommitError(`an open pull request for ${branch} does not target ${base}, so the branch is not moved`);
 	} else if (current.status !== 404) {
-		throw new CommitError(`GitHub GET /git/ref/heads/${branch} failed with status ${current.status}${describe(current)}`, { status: current.status });
+		throw new CommitError(`GitHub GET /git/ref/heads/${branch} failed with status ${current.status}${describe(current, redact)}`, { status: current.status });
 	}
 
 	const treeSha = baseTree ?? (await github("GET", `/git/commits/${baseSha}`)).tree.sha;
@@ -136,10 +143,11 @@ export async function commitAndOpenPullRequest({ gateway, repo, issueNumber, bas
 			parents: [baseSha],
 		});
 		commitSha = commit.sha;
+		await onCommit?.(commitSha);
 		// The create call fails when the branch exists, so a branch that appeared in the meantime is never overwritten.
 		const ref = await gateway.call("github", "POST", `${root}/git/refs`, { ref: `refs/heads/${branch}`, sha: commitSha });
-		if (ref.status === 422) throw new CommitError(`GitHub refused to create the branch ${branch}, so it is left as it is${describe(ref)}`, { status: 422 });
-		if (ref.status !== 201 && ref.status !== 200) throw new CommitError(`GitHub POST /git/refs failed with status ${ref.status}${describe(ref)}`, { status: ref.status });
+		if (ref.status === 422) throw new CommitError(`GitHub refused to create the branch ${branch}, so it is left as it is${describe(ref, redact)}`, { status: 422 });
+		if (ref.status !== 201 && ref.status !== 200) throw new CommitError(`GitHub POST /git/refs failed with status ${ref.status}${describe(ref, redact)}`, { status: ref.status });
 	} else {
 		const head = await github("GET", `/git/commits/${existingHead}`);
 		if (head?.tree?.sha === tree.sha) {
@@ -153,12 +161,13 @@ export async function commitAndOpenPullRequest({ gateway, repo, issueNumber, bas
 				parents: [baseSha],
 			});
 			commitSha = commit.sha;
+			await onCommit?.(commitSha);
 			// GitHub's REST ref update has no compare-and-swap, so the window between this read and the update
 			// is a limit of the API. We accept it because the branch name belongs to Night Shift: read the ref
 			// again right before the update and leave it alone if its head is no longer the one recorded.
 			const again = await gateway.call("github", "GET", `${root}/git/ref/heads/${branch}`);
 			if (again.status !== 200 && again.status !== 404) {
-				throw new CommitError(`GitHub GET /git/ref/heads/${branch} failed with status ${again.status}${describe(again)}`, { status: again.status });
+				throw new CommitError(`GitHub GET /git/ref/heads/${branch} failed with status ${again.status}${describe(again, redact)}`, { status: again.status });
 			}
 			const nowHead = again.status === 200 ? again.data?.object?.sha : undefined;
 			if (nowHead !== existingHead) {
@@ -183,5 +192,5 @@ export async function commitAndOpenPullRequest({ gateway, repo, issueNumber, bas
 		}
 		if (ours) return result(await github("PATCH", `/pulls/${ours.number}`, { title, body }));
 	}
-	throw new CommitError(`GitHub POST /pulls failed with status ${pull.status}${describe(pull)}`, { status: pull.status });
+	throw new CommitError(`GitHub POST /pulls failed with status ${pull.status}${describe(pull, redact)}`, { status: pull.status });
 }

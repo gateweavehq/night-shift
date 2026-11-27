@@ -1,5 +1,6 @@
 // The second reader. A model of another family reads the issue and the diff and lists problems.
 // It sees nothing else: no repository, no tools, no journal. It never approves.
+import { redactDeep, redactKeyShapes } from "./log.js";
 import { hasBannedWords, stripBannedWords } from "./words-guard.js";
 
 export const MAX_DIFF_BYTES = 60 * 1024;
@@ -97,8 +98,9 @@ function normalize(json) {
  * @param {object} options
  * @param {{ chat: Function }} options.models the client from src/models.js
  * @param {string} options.model the reader's model id
+ * @param {(text: string) => string} [options.redact] cleans the issue text and the diff before the diff is cut and sent
  */
-export function createReader({ models, model }) {
+export function createReader({ models, model, redact = redactKeyShapes }) {
 	if (!models || !model) throw new TypeError("createReader needs models and model");
 
 	/**
@@ -106,19 +108,23 @@ export function createReader({ models, model }) {
 	 * @returns {Promise<{ findings: object[], notChecked: string }>}
 	 */
 	async function review({ issue, diff }) {
-		const { text: shownDiff } = cutDiff(String(diff ?? ""));
+		// Redacted whole before the cut: a cut inside a token would leave its start for the model.
+		const { text: shownDiff } = cutDiff(redact(String(diff ?? "")));
 		// Exactly these three fields leave the Sprite for the reader.
 		const messages = [
 			{ role: "system", content: SYSTEM_PROMPT },
-			{ role: "user", content: JSON.stringify({ title: String(issue?.title ?? ""), body: String(issue?.body ?? ""), diff: shownDiff }) },
+			{ role: "user", content: JSON.stringify({ title: redact(String(issue?.title ?? "")), body: redact(String(issue?.body ?? "")), diff: shownDiff }) },
 		];
 		const ask = (turns) => models.chat({ model, messages: turns, schema: FINDINGS_SCHEMA, schemaName: "findings" });
 
 		// Check the raw reply: projecting it onto the findings shape first would drop an extra field
 		// that holds an approval phrase, and the phrase would never be asked for again.
-		let raw = (await ask(messages)).json;
+		// The model's answer is redacted as raw text first: the words guard rewrites text, and a rewrite could change a
+		// secret so that it is no longer found.
+		const answer = async (turns) => redactDeep((await ask(turns)).json, redact);
+		let raw = await answer(messages);
 		if (hasBannedWords(raw)) {
-			raw = (await ask([...messages, { role: "user", content: REASK }])).json;
+			raw = await answer([...messages, { role: "user", content: REASK }]);
 		}
 		// A second hit is stripped, so nothing that sounds like an approval leaves this function.
 		return normalize(stripBannedWords(raw));

@@ -2,8 +2,10 @@
 // forwards the GitHub REST API. A local baseline commit lets `git diff` show what the coder did.
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmod, mkdir, readdir, symlink, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { StringDecoder } from "node:string_decoder";
+import { boundedRedacted, redactKeyShapes } from "./log.js";
 
 export const MAX_FILES = 2000;
 export const MAX_BYTES = 50 * 1024 * 1024;
@@ -19,16 +21,22 @@ export class WorkspaceError extends Error {
 	}
 }
 
-/** Runs git and resolves with its stdout. `input` goes to stdin. */
-export function defaultRunGit(args, { cwd, input } = {}) {
+/** Runs git and resolves with its stdout. `input` goes to stdin, `env` is added to the environment. */
+export function defaultRunGit(args, { cwd, input, env, redact = redactKeyShapes, maxBuffer = 256 * 1024 * 1024 } = {}) {
 	return new Promise((resolve, reject) => {
 		const child = execFile(
 			"git",
 			args,
-			{ cwd, encoding: "buffer", maxBuffer: 256 * 1024 * 1024, windowsHide: true },
+			{ cwd, encoding: "buffer", maxBuffer, windowsHide: true, ...(env ? { env: { ...process.env, ...env } } : {}) },
 			(error, stdout, stderr) => {
 				if (error) {
-					const detail = Buffer.from(stderr ?? "").toString("utf8").trim().slice(-500);
+					// When git's output passed maxBuffer, Node kept only the start of stderr: its end is a cut edge, so the
+					// last `overlap` characters go (after redaction) before the 500-character tail is taken.
+					// Only when stderr itself overflowed: Node's message names the stream, and a stdout overflow leaves the
+					// stderr diagnostic whole.
+					const cutAtEnd = error.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER" && /^stderr /.test(String(error.message));
+					const kept = boundedRedacted(new StringDecoder("utf8").end(Buffer.from(stderr ?? "")).trim(), { redact, side: "head", partial: cutAtEnd });
+					const detail = boundedRedacted(kept, { limit: 500, redact, side: "tail", partial: false });
 					reject(new WorkspaceError(`git ${args.find((a) => !a.startsWith("-") && !a.includes("=")) ?? ""} failed: ${detail || error.message}`));
 					return;
 				}
@@ -76,6 +84,94 @@ async function mapLimit(items, limit, fn) {
 }
 
 /**
+ * The handle on a working copy that already exists: `{ dir, baseSha, commitSha, changedFiles, diff, diffOf }`.
+ * `createWorkspace` returns one. A later process opens the same directory again with the two SHAs it
+ * saved: `baseSha` is the local baseline commit, `commitSha` the GitHub commit the copy was built from.
+ *
+ * @param {object} options
+ * @param {string} options.dir
+ * @param {string} options.baseSha
+ * @param {string} [options.commitSha]
+ * @param {(args: string[], options: {cwd: string, input?: Buffer|string}) => Promise<Buffer>} [options.runGit]
+ */
+export function openWorkspace({ dir, baseSha, commitSha, redact = redactKeyShapes, runGit = (args, options) => defaultRunGit(args, { ...options, redact }) }) {
+	if (!dir || !baseSha) throw new WorkspaceError("opening a working copy needs its directory and its baseline commit");
+	const root = path.resolve(dir);
+	const git = (args, options = {}) => runGit([...GIT_SETTINGS, ...args], { cwd: root, ...options });
+
+	// Stage everything, so that new files show up, then compare the index with the baseline.
+	// The comparison uses the baseline, so it still works if the coder made a commit of its own.
+	async function stage() {
+		await git(["add", "--all"]);
+	}
+
+	// Content comes from the staged blob, never from the working tree: a path the coder turned into a
+	// link must not make us read whatever the link points at.
+	async function changedFiles() {
+		await stage();
+		const raw = (await git(["diff", "--cached", "--raw", "-z", "--no-renames", "--no-ext-diff", "--no-abbrev", baseSha])).toString("utf8");
+		const fields = raw.split("\0");
+		const files = [];
+		for (let i = 0; i + 1 < fields.length; i += 2) {
+			const meta = fields[i];
+			const filePath = fields[i + 1];
+			// ":oldmode newmode oldsha newsha status"
+			const parts = meta.replace(/^:/, "").split(" ");
+			const [oldMode, newMode, , newSha] = parts;
+			const code = parts[4]?.[0];
+			if (!filePath) continue;
+			const mode = code === "D" ? oldMode : newMode;
+			if (!SUPPORTED_MODES.has(mode)) {
+				throw new WorkspaceError(`${filePath} has mode ${mode}, which Night Shift cannot send (a submodule or a nested repository?)`);
+			}
+			if (code === "D") {
+				files.push({ path: filePath, status: "deleted", mode, content: null });
+				continue;
+			}
+			files.push({
+				path: filePath,
+				status: code === "A" ? "added" : "modified",
+				mode,
+				content: await git(["cat-file", "blob", newSha]),
+			});
+		}
+		return files;
+	}
+
+	async function diff() {
+		await stage();
+		return (await git(["diff", "--cached", "--no-renames", "--no-ext-diff", "--no-color", baseSha])).toString("utf8");
+	}
+
+	// The unified diff of a list of changed files that was read earlier (and saved), without looking at the
+	// working copy at all. The files are written into a scratch index of their own: the baseline tree, then
+	// each file as it was given. Neither the working tree nor the real index takes part, so a write to the
+	// copy after the files were read cannot change what this returns.
+	async function diffOf(files) {
+		const scratch = path.join(root, ".git", `night-shift-diff-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}.index`);
+		const env = { GIT_INDEX_FILE: scratch };
+		try {
+			await git(["read-tree", baseSha], { env });
+			const lines = [];
+			for (const file of files) {
+				if (file.status === "deleted" || file.content === null || file.content === undefined) {
+					lines.push(`0 ${"0".repeat(40)}\t${file.path}\0`);
+					continue;
+				}
+				const sha = (await git(["hash-object", "-w", "--no-filters", "--stdin"], { input: file.content, env })).toString("utf8").trim();
+				lines.push(`${file.mode} ${sha}\t${file.path}\0`);
+			}
+			if (lines.length > 0) await git(["update-index", "--add", "--remove", "-z", "--index-info"], { input: lines.join(""), env });
+			return (await git(["diff", "--cached", "--no-renames", "--no-ext-diff", "--no-color", baseSha], { env })).toString("utf8");
+		} finally {
+			await rm(scratch, { force: true });
+		}
+	}
+
+	return { dir: root, baseSha, commitSha, changedFiles, diff, diffOf };
+}
+
+/**
  * Builds the working copy and returns `{ dir, baseSha, changedFiles, diff }`.
  *
  * @param {object} options
@@ -86,7 +182,7 @@ async function mapLimit(items, limit, fn) {
  * @param {(args: string[], options: {cwd: string, input?: Buffer|string}) => Promise<Buffer>} [options.runGit]
  * @param {string} [options.platform] only tests change this
  */
-export async function createWorkspace({ gateway, repo, dir, branch = "main", runGit = defaultRunGit, platform = process.platform }) {
+export async function createWorkspace({ gateway, repo, dir, branch = "main", redact = redactKeyShapes, runGit = (args, options) => defaultRunGit(args, { ...options, redact }), platform = process.platform }) {
 	if (!/^[\w.-]+\/[\w.-]+$/.test(repo ?? "") || repo.split("/").some((part) => /^\.+$/.test(part))) throw new WorkspaceError(`not a repository name: ${String(repo)}`);
 	if (!dir) throw new WorkspaceError("a working directory is required");
 	const root = path.resolve(dir);
@@ -202,49 +298,5 @@ export async function createWorkspace({ gateway, repo, dir, branch = "main", run
 	await git(["commit", "--quiet", "--allow-empty", "--no-verify", "-m", `baseline ${commitSha}`]);
 	const baseSha = (await git(["rev-parse", "HEAD"])).toString("utf8").trim();
 
-	// Stage everything, so that new files show up, then compare the index with the baseline.
-	// The comparison uses the baseline, so it still works if the coder made a commit of its own.
-	async function stage() {
-		await git(["add", "--all"]);
-	}
-
-	// Content comes from the staged blob, never from the working tree: a path the coder turned into a
-	// link must not make us read whatever the link points at.
-	async function changedFiles() {
-		await stage();
-		const raw = (await git(["diff", "--cached", "--raw", "-z", "--no-renames", "--no-ext-diff", "--no-abbrev", baseSha])).toString("utf8");
-		const fields = raw.split("\0");
-		const files = [];
-		for (let i = 0; i + 1 < fields.length; i += 2) {
-			const meta = fields[i];
-			const filePath = fields[i + 1];
-			// ":oldmode newmode oldsha newsha status"
-			const parts = meta.replace(/^:/, "").split(" ");
-			const [oldMode, newMode, , newSha] = parts;
-			const code = parts[4]?.[0];
-			if (!filePath) continue;
-			const mode = code === "D" ? oldMode : newMode;
-			if (!SUPPORTED_MODES.has(mode)) {
-				throw new WorkspaceError(`${filePath} has mode ${mode}, which Night Shift cannot send (a submodule or a nested repository?)`);
-			}
-			if (code === "D") {
-				files.push({ path: filePath, status: "deleted", mode, content: null });
-				continue;
-			}
-			files.push({
-				path: filePath,
-				status: code === "A" ? "added" : "modified",
-				mode,
-				content: await git(["cat-file", "blob", newSha]),
-			});
-		}
-		return files;
-	}
-
-	async function diff() {
-		await stage();
-		return (await git(["diff", "--cached", "--no-renames", "--no-ext-diff", "--no-color", baseSha])).toString("utf8");
-	}
-
-	return { dir: root, baseSha, commitSha, changedFiles, diff };
+	return openWorkspace({ dir: root, baseSha, commitSha, redact, runGit });
 }

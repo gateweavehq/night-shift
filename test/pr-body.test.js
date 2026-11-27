@@ -150,3 +150,29 @@ test("the status and severity are cleaned before they are filtered, not after", 
 		assert.doesNotMatch(body, /\bLGTM\b/i);
 	}
 });
+
+test("a fix round that a restart cut short is said so in the body", () => {
+	const input = {
+		issueNumber: 1,
+		summary: "s",
+		files: [{ path: "a.js", status: "modified" }],
+		run: { command: "npm test", passed: true, durationMs: 1000, attempts: 1, checkpoints: ["v0", "v1"] },
+		reader: { findings: [{ rank: 1, severity: "blocking", status: "open", file: "a.js", line: 1, claim: "c", evidence: "e", fix: "f" }], notChecked: "n" },
+	};
+	assert.match(renderPullRequestBody({ ...input, fixInterrupted: true }), /Fix round interrupted by a restart; findings left open\./);
+	assert.doesNotMatch(renderPullRequestBody(input), /interrupted/);
+});
+
+test("a language file name such as sk-SK.json is not taken for a key", () => {
+	const body = renderPullRequestBody({
+		issueNumber: 3,
+		summary: "Added locales/sk-SK.json and locales/sk-Latn-SK.json.",
+		files: [{ path: "locales/sk-SK.json", status: "added" }, { path: "locales/sk-Latn-SK.json", status: "added" }],
+		run,
+		reader: { findings: [], notChecked: "" },
+	});
+	assert.ok(body.includes("locales/sk-SK.json and locales/sk-Latn-SK.json."));
+	assert.ok(body.includes("`locales/sk-SK.json`"));
+	assert.ok(body.includes("`locales/sk-Latn-SK.json`"));
+	assert.equal(body.includes("[redacted]"), false);
+});

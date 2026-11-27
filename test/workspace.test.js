@@ -4,7 +4,7 @@ import { lstat, mkdir, mkdtemp, readdir, readFile, readlink, rm, stat, symlink, 
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
-import { createWorkspace, defaultRunGit } from "../src/workspace.js";
+import { createWorkspace, defaultRunGit, openWorkspace } from "../src/workspace.js";
 
 const REPO = "example-org/example-repo";
 
@@ -367,4 +367,91 @@ test("a nested repository the coder adds is refused instead of reported as a fil
 		await defaultRunGit(["-c", "user.name=x", "-c", "user.email=", "commit", "-qm", "inner"], { cwd: nested });
 		await assert.rejects(ws.changedFiles(), /nested has mode 160000/);
 	});
+});
+
+test("a later process opens the same working copy again with the two saved commits", async () => {
+	const { gateway } = fakeGitHub(sample);
+	await withDir(async (dir) => {
+		const ws = await createWorkspace({ gateway, repo: REPO, dir });
+		await writeFile(path.join(dir, "README.md"), "# Changed\n");
+		const before = await ws.changedFiles();
+		const again = openWorkspace({ dir, baseSha: ws.baseSha, commitSha: ws.commitSha });
+		assert.equal(again.commitSha, "c0mmit");
+		assert.deepEqual(await again.changedFiles(), before);
+		assert.equal(await again.diff(), await ws.diff());
+		assert.throws(() => openWorkspace({ dir }), /needs its directory and its baseline commit/);
+	});
+});
+
+test("diffOf shows the files it is given, whatever the working copy holds now, and leaves the copy and its index alone", async () => {
+	const { gateway } = fakeGitHub(sample);
+	await withDir(async (dir) => {
+		const ws = await createWorkspace({ gateway, repo: REPO, dir });
+		await writeFile(path.join(dir, "src", "index.js"), "export const one = 1;\r\nexport const two = 3;\r\n");
+		await writeFile(path.join(dir, "NEW.md"), "new file\n");
+		await rm(path.join(dir, "docs", "old.md"));
+		const saved = await ws.changedFiles();
+
+		// The copy changes after the files were read: a new value, another new file, the deleted file is back.
+		await writeFile(path.join(dir, "src", "index.js"), "LATE WRITE\n");
+		await writeFile(path.join(dir, "LATE.md"), "late\n");
+		await writeFile(path.join(dir, "docs", "old.md"), "old\n");
+		const indexBefore = (await defaultRunGit(["ls-files", "--stage"], { cwd: dir })).toString();
+
+		const diff = await ws.diffOf(saved);
+		assert.match(diff, /^\+export const two = 3;/m);
+		assert.match(diff, /^-export const two = 2;/m);
+		assert.match(diff, /^diff --git a\/NEW\.md b\/NEW\.md$/m);
+		assert.match(diff, /^deleted file mode/m);
+		assert.doesNotMatch(diff, /LATE/);
+		assert.equal(await ws.diffOf([]), "");
+
+		// The real index was not touched, and no scratch index is left behind.
+		assert.equal((await defaultRunGit(["ls-files", "--stage"], { cwd: dir })).toString(), indexBefore);
+		assert.deepEqual((await readdir(path.join(dir, ".git"))).filter((name) => name.includes("night-shift-diff")), []);
+		// The live diff does see the late write, which is why the reader must not use it.
+		assert.match(await ws.diff(), /LATE/);
+	});
+});
+
+test("diffOf keeps modes and binary content", async () => {
+	const { gateway } = fakeGitHub(sample);
+	await withDir(async (dir) => {
+		const ws = await createWorkspace({ gateway, repo: REPO, dir });
+		await writeFile(path.join(dir, "bin", "run.sh"), "#!/bin/sh\necho changed\n");
+		await writeFile(path.join(dir, "data", "blob.bin"), Buffer.from([9, 8, 7, 0]));
+		const saved = await ws.changedFiles();
+		await writeFile(path.join(dir, "bin", "run.sh"), "late\n");
+		const diff = await ws.diffOf(saved);
+		assert.match(diff, /^\+echo changed$/m);
+		assert.match(diff, /data\/blob\.bin/);
+		assert.doesNotMatch(diff, /late/);
+		// The mode of the saved file is the one in the index, executable on a git that tracks it.
+		assert.doesNotMatch(diff, /old mode|new mode/);
+	});
+});
+
+// ---- git's stderr, when its buffer ran out ----
+
+const WS_SECRET = "0123456789abcdef".repeat(4);
+const wsPieces = (text) => Array.from({ length: WS_SECRET.length - 7 }, (_, i) => WS_SECRET.slice(i, i + 8)).filter((piece) => text.includes(piece));
+
+for (const offset of [1, 32, 63]) {
+	test(`git stderr that stopped inside the secret at offset ${offset} (maxBuffer) leaves no piece of it`, async () => {
+		const redact = (text) => text.split(WS_SECRET).join("[redacted]");
+		// An unknown command makes git print its name, so the secret is in stderr after "git: '" and the blanks.
+		const name = `${"z".repeat(30)}${WS_SECRET}`;
+		const maxBuffer = "git: '".length + 30 + offset;
+		const error = await defaultRunGit([name], { redact, maxBuffer }).catch((e) => e);
+		assert.ok(error instanceof Error);
+		// The message names the command, which holds the secret here only because that is how git is made to print it.
+		assert.deepEqual(wsPieces(error.message.split(" failed: ")[1]), []);
+	});
+}
+
+test("git stdout that ran over maxBuffer leaves the short stderr diagnostic whole", async () => {
+	const args = ["-c", "alias.noisy=!echo diagnostic text >&2; echo 01234567890123456789012345678901234567890123456789", "noisy"];
+	const error = await defaultRunGit(args, { maxBuffer: 30 }).catch((e) => e);
+	assert.ok(error instanceof Error);
+	assert.match(error.message, /diagnostic text/);
 });

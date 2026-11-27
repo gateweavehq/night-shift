@@ -66,8 +66,8 @@ Every state change is posted to the issue first, as a comment whose last line is
 
 - `marker(step, data)` returns that line. `readLedger(comments, { login })` returns the parsed
   entries `{ commentId, step, ...data }` in order, trusting only comments by the agent's own login.
-- Steps: `claimed`, `checkpoint`, `attempt-failed`, `green`, `review`, `pull-request`, `asked`,
-  and the final ones `merged`, `declined`, `gave-up`.
+- Steps: `claimed`, `checkpoint`, `attempt-failed`, `green`, `review`, `fix-started`, `publishing`,
+  `pull-request`, `asked`, and the final ones `merged`, `declined`, `gave-up`.
 
 ### `spriteEnv` (src/sprite.js)
 
@@ -84,7 +84,9 @@ await spriteEnv.task.end(name);
 
 `workspace.changedFiles()` returns
 `[{ path, status: "added" | "modified" | "deleted", mode: "100644" | "100755" | "120000", content }]`,
-where `content` is a Buffer (the link target for mode 120000), or null for a deleted file. `workspace.diff()` returns a unified diff.
+where `content` is a Buffer (the link target for mode 120000), or null for a deleted file. `workspace.diff()` returns a unified diff of the working copy as it is now.
+`workspace.diffOf(files)` returns the unified diff of a list like that one without reading the working copy, so
+the diff of a saved change cannot differ from the saved bytes.
 
 ### Reader findings (src/reader.js)
 
@@ -106,3 +108,51 @@ The webhook secret is the one secret on the Sprite, in `~/.night-shift/webhook-s
 
 `createLog({ secrets, write })` returns `{ info, warn, error }`, each taking `(message, fields)`. It
 redacts the given secrets and anything shaped like a key (`sk-`, `ghp_`, `gho_`, `github_pat_`, `xox`).
+
+### Runner hooks (src/runner.js)
+
+`createRunner({ ..., hooks })` takes two optional async functions. Both default to doing nothing, so
+a runner without hooks works. `bin/night-shift.js` passes `hooks` through `main(argv, { hooks })`.
+
+```js
+hooks.afterPullRequest({ issue, pullRequest, headSha });
+hooks.onIssueComment(event);
+```
+
+- `afterPullRequest` runs once the ledger has the `pull-request` entry, and the Sprite stays awake
+  (the runner's task is kept alive) until the hook returns, on a first run and on a repeat alike. `issue` is
+  `{ number, title, body }`, `pullRequest` is `{ number, url, branch }` and `headSha` is the commit
+  the branch points at. If the process stops before this hook returns, the next run calls it again
+  until an `asked` entry is in the ledger, so a hook must check the ledger and be safe to repeat.
+  An error from the hook ends the run; the next start-up calls it again.
+- `onIssueComment` gets the `issue_comment.created` webhook payload, as it came. A failing hook is
+  logged and never fails the delivery.
+- The ledger steps the runner writes: `checkpoint` `{ attempt, id }`, `attempt-failed`
+  `{ attempt, checkpoint, lesson, output, testCommand?, phase? }` (`phase: "fix"` for a failed fix
+  round, which does not use up an attempt; a fix round that a restart cut short has
+  `{ phase: "fix", interrupted: true, reason }` and no lesson, and its comment and the pull request body say
+  "fix round interrupted by a restart; findings left open"), `green` `{ attempt, checkpoint, testCommand? }`,
+  `review` `{ attempt, round, findings, notChecked, blocking? }` (`round: 1` is the reader's answer:
+  `findings` keeps at most 20, blocking ones first, and `blocking` counts all of them; `round: 2`
+  marks a finished fix round), `fix-started` `{ attempt }` (written before the fix coder runs, so a
+  review that was saved but never acted on can be told from a fix round that began),
+  `publishing` `{ attempt, commit }` (a commit SHA, written before the branch is made to point at it),
+  `pull-request` `{ attempt, number, url, branch, headSha, commits }` and `gave-up` `{ reason }`.
+  `commits` lists every commit SHA the pull request writer returned or the runner recorded as
+  `publishing`. It is passed back as `ownedCommits` on a later call, so a branch left behind by a
+  failed pull request call is still recognised as the runner's own.
+- Everything that reaches the ledger or a pull request is redacted before it is cut to length, hidden
+  marker fields included, with the webhook secret and key-shaped values (`createRedactor` in src/log.js, passed
+  as `redact` to the runner and to `createCoder`). The coder adapters and the test runner redact their own summaries,
+  failure details and output before their first cut. A test command with a secret in it is never written to the ledger.
+- The reader sees the diff of the saved change (read back from disk), and the pull request is made from the same
+  saved files, in both rounds. A write to the working copy after the check reaches neither.
+- `testCommand` is recorded once, by the first test run that really started the command: `runTests` returns
+  `started: true` once the child process was created, so a timeout or a death on a signal counts as started.
+  A fix round never records it.
+- A failed attempt writes a rollback marker (`rollback.json` in the data directory) before it posts
+  `attempt-failed`. The marker is on the disk a checkpoint covers, so the restore removes it. A run that
+  finds one restores that checkpoint first and starts no work. Jobs wait for start-up recovery
+  (`runner.recover()`) before they read the journal.
+- After `restore` the runner does nothing: a restarted run reads the ledger and carries on. Anything
+  a hook needs to survive a restore belongs in the ledger, not on disk or in memory.

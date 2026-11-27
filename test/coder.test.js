@@ -1,12 +1,14 @@
 import assert from "node:assert/strict";
 import { spawn as nodeSpawn } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { EventEmitter } from "node:events";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { after, before, test } from "node:test";
-import { buildEnv, buildPrompt, createCoder, killTree, killTreeDetailed, runProcess, taskkill } from "../src/coder/index.js";
+import { buildEnv, buildPrompt, createCoder, killTree, killTreeDetailed, runProcess, tail, taskkill } from "../src/coder/index.js";
 import { resolveInside } from "../src/coder/edit-loop.js";
+import { createRedactor } from "../src/log.js";
 import { createModelClient } from "../src/models.js";
 import { chatReply, createScriptedGateway } from "./fakes/scripted-gateway.js";
 
@@ -547,3 +549,218 @@ test("exit 128 with a root that has exited is unconfirmed cleanup for either way
 		running.kill("SIGKILL");
 	}
 });
+
+// ---- redaction comes before the cut ----
+
+const FAKE_KEY = "sk-test-not-a-key-Q7Zk9Xw2Lp4Rt8Vb";
+const KEY_TAIL = "Q7Zk9Xw2Lp4Rt8Vb";
+// Any six characters in a row of the part of the key that cannot be mistaken for a prefix.
+const leaksPiece = (text) => Array.from({ length: KEY_TAIL.length - 5 }, (_, i) => KEY_TAIL.slice(i, i + 6)).some((piece) => String(text).includes(piece));
+// A text whose last 2000 characters begin in the middle of the key, as a cut that comes first would leave it.
+const straddling = `${"a".repeat(4)} ${FAKE_KEY} ${"z".repeat(1978)}`;
+
+// A child that prints what it is told to and closes, without a real process.
+function textSpawn({ stdout = "", stderr = "", code = 0, onSpawn = () => {} }) {
+	return (command, args, options) => {
+		const child = new EventEmitter();
+		child.stdout = new EventEmitter();
+		child.stderr = new EventEmitter();
+		setImmediate(() => {
+			onSpawn(args, options);
+			child.stdout.emit("data", stdout);
+			child.stderr.emit("data", stderr);
+			child.emit("close", code, null);
+		});
+		return child;
+	};
+}
+
+test("the test text really is cut in the middle of the key by a plain tail", () => {
+	assert.ok(leaksPiece(tail(straddling)));
+	assert.equal(tail(straddling).includes("sk-"), false);
+});
+
+test("Claude Code redacts its summary and its failure detail before it cuts them", async () => {
+	const ok = createCoder(claudeConfig, { baseUrl, parentEnv: {}, spawn: textSpawn({ stdout: JSON.stringify({ result: straddling }) }) });
+	const done = await ok.run({ issue, workdir: "." });
+	assert.equal(done.ok, true);
+	assert.equal(leaksPiece(done.summary), false);
+	assert.match(done.summary, /\[redacted\]/);
+
+	const bad = createCoder(claudeConfig, { baseUrl, parentEnv: {}, spawn: textSpawn({ stderr: straddling, code: 1 }) });
+	const failed = await bad.run({ issue, workdir: "." });
+	assert.equal(failed.ok, false);
+	assert.equal(leaksPiece(failed.detail), false);
+	assert.match(failed.detail, /\[redacted\]/);
+});
+
+test("Codex redacts its summary and its failure detail before it cuts them", async () => {
+	const writeLast = (text) => (args) => writeFileSync(args[args.indexOf("-o") + 1], text);
+	const ok = createCoder({ coder: { kind: "codex", model: "", family: "openai" } }, { parentEnv: {}, spawn: textSpawn({ onSpawn: writeLast(straddling) }) });
+	const done = await ok.run({ issue, workdir: "." });
+	assert.equal(done.ok, true);
+	assert.equal(leaksPiece(done.summary), false);
+
+	const bad = createCoder({ coder: { kind: "codex", model: "", family: "openai" } }, { parentEnv: {}, spawn: textSpawn({ stderr: straddling, code: 2 }) });
+	const failed = await bad.run({ issue, workdir: "." });
+	assert.equal(failed.ok, false);
+	assert.equal(leaksPiece(failed.detail), false);
+});
+
+test("the redactor given to a coder also removes the webhook secret, whole, before the cut", async () => {
+	const secret = "whsec-test-not-a-secret-R5Tn8Vc3Jm";
+	const redact = createRedactor({ secrets: [secret] });
+	const text = `${"b".repeat(4)} ${secret} ${"z".repeat(1990)}`;
+	const coder = createCoder(claudeConfig, { baseUrl, parentEnv: {}, redact, spawn: textSpawn({ stdout: JSON.stringify({ result: text }) }) });
+	const result = await coder.run({ issue, workdir: "." });
+	assert.equal(result.summary.includes("R5Tn8Vc3"), false);
+	assert.equal(result.summary.includes("whsec"), false);
+});
+
+test("the edit loop redacts the file names in its summary", async () => {
+	const dir = await workdir();
+	try {
+		const { coder } = editLoopSetup([
+			chatReply({ files: ["hello.txt"] }),
+			chatReply({ files: [{ path: `docs/${FAKE_KEY}.md`, content: "# New\n" }] }),
+		]);
+		const result = await coder.run({ issue, workdir: dir });
+		assert.equal(result.ok, true);
+		assert.equal(leaksPiece(result.summary), false);
+		assert.match(result.summary, /\[redacted\]/);
+	} finally {
+		await rm(dir, { recursive: true, force: true });
+	}
+});
+
+// ---- a capture limit cannot cut through a secret and leave a piece of it ----
+
+// 64 hex characters that do not repeat in any run of eight, built here so no real secret is written down.
+const HEX_SECRET = Array.from({ length: 64 }, (_, i) => "0123456789abcdef"[(i * i + 3 * i + (i >> 3)) % 16]).join("");
+const secretPieces = (text) => Array.from({ length: HEX_SECRET.length - 7 }, (_, i) => HEX_SECRET.slice(i, i + 8)).filter((piece) => String(text).includes(piece));
+
+// A child that prints each chunk of stderr in turn and closes.
+function chunkSpawn(chunks) {
+	return () => {
+		const child = new EventEmitter();
+		child.stdout = new EventEmitter();
+		child.stderr = new EventEmitter();
+		setImmediate(() => {
+			for (const chunk of chunks) child.stderr.emit("data", chunk);
+			child.emit("close", 1, null);
+		});
+		return child;
+	};
+}
+
+for (const offset of [1, 32, 63]) {
+	test(`the process capture redacts before its limit, so a secret cut at offset ${offset} leaves no piece`, async () => {
+		const redact = createRedactor({ secrets: [HEX_SECRET] });
+		const limit = 1000;
+		// The window is the limit plus 256 characters. The first chunk fills it and ends inside the secret.
+		const first = "z".repeat(limit + 256 - offset) + HEX_SECRET.slice(0, offset);
+		const second = HEX_SECRET.slice(offset) + "z".repeat(50);
+		const run = await runProcess({ command: "x", args: [], spawn: chunkSpawn([first, second]), maxOutputBytes: limit, redact });
+		assert.deepEqual(secretPieces(run.stderr), []);
+		assert.ok(run.stderr.length <= limit);
+
+		const coder = createCoder({ coder: { kind: "claude-code", model: "m", family: "alpha" } }, { baseUrl, parentEnv: {}, redact, spawn: chunkSpawn(["z".repeat(1_000_000 + 256 - offset) + HEX_SECRET.slice(0, offset), second]) });
+		const failed = await coder.run({ issue: { title: "t", body: "b" }, workdir: "." });
+		assert.deepEqual(secretPieces(failed.detail), []);
+	});
+}
+
+test("the process capture still redacts a secret that spans two chunks inside the limit", async () => {
+	const redact = createRedactor({ secrets: [HEX_SECRET] });
+	const run = await runProcess({ command: "x", args: [], spawn: chunkSpawn([`a ${HEX_SECRET.slice(0, 20)}`, `${HEX_SECRET.slice(20)} b`]), redact });
+	assert.equal(run.stderr, "a [redacted] b");
+});
+
+// ---- the reply must be complete JSON, and the stdout cap must not cut a real reply ----
+
+// A child that prints each chunk of stdout in turn and closes with `code`.
+function stdoutSpawn(chunks, code = 0) {
+	return () => {
+		const child = new EventEmitter();
+		child.stdout = new EventEmitter();
+		child.stderr = new EventEmitter();
+		setImmediate(() => {
+			for (const chunk of chunks) child.stdout.emit("data", chunk);
+			child.emit("close", code, null);
+		});
+		return child;
+	};
+}
+
+const inChunks = (text, size = 64 * 1024) => Array.from({ length: Math.ceil(text.length / size) }, (_, i) => text.slice(i * size, (i + 1) * size));
+const claudeCoder = (spawn) => createCoder({ coder: { kind: "claude-code", model: "m", family: "alpha" } }, { baseUrl, parentEnv: {}, spawn });
+const aTask = { issue: { title: "t", body: "b" }, workdir: "." };
+
+test("a 1,000,010-character reply with is_error true and exit 0 in 64 KiB chunks is a failure", async () => {
+	const empty = JSON.stringify({ is_error: true, result: "" }).length;
+	const reply = JSON.stringify({ is_error: true, result: "x".repeat(1_000_010 - empty) });
+	assert.equal(reply.length, 1_000_010);
+	const run = await claudeCoder(stdoutSpawn(inChunks(reply))).run(aTask);
+	assert.equal(run.ok, false);
+	assert.equal(run.exitCode, 0);
+	// It failed because the reply was read and said so, not because the cap cut it.
+	assert.notEqual(run.detail, "the coder's reply was not complete JSON");
+});
+
+test("a reply cut off in the middle of its JSON is a failure even with exit 0", async () => {
+	const reply = JSON.stringify({ is_error: false, result: "done" });
+	for (const text of [reply.slice(0, reply.length - 3), "", "not json at all", "[]", "null"]) {
+		const run = await claudeCoder(stdoutSpawn([text])).run(aTask);
+		assert.equal(run.ok, false, text);
+		assert.equal(run.detail, "the coder's reply was not complete JSON", text);
+	}
+	// Cut by the cap: a reply over 4 MiB cannot be complete.
+	const huge = JSON.stringify({ is_error: false, result: "x".repeat(4 * 1024 * 1024 + 10) });
+	const capped = await claudeCoder(stdoutSpawn(inChunks(huge))).run(aTask);
+	assert.equal(capped.ok, false);
+	assert.equal(capped.detail, "the coder's reply was not complete JSON");
+	// A complete one still succeeds.
+	assert.equal((await claudeCoder(stdoutSpawn([reply])).run(aTask)).ok, true);
+});
+
+// ---- one decoder per stream, and the test command is redacted before it is put in a prompt ----
+
+test("the process capture decodes a character split across two chunks", async () => {
+	const bytes = Buffer.from("fehler: 日本語 fertig", "utf8");
+	const spawn = () => {
+		const child = new EventEmitter();
+		child.stdout = new EventEmitter();
+		child.stderr = new EventEmitter();
+		setImmediate(() => {
+			child.stdout.emit("data", bytes.subarray(0, 10));
+			child.stdout.emit("data", bytes.subarray(10));
+			child.stderr.emit("data", bytes.subarray(0, 10));
+			child.stderr.emit("data", bytes.subarray(10));
+			child.emit("close", 0, null);
+		});
+		return child;
+	};
+	const run = await runProcess({ command: "x", args: [], spawn });
+	assert.equal(run.stdout, "fehler: 日本語 fertig");
+	assert.equal(run.stderr, "fehler: 日本語 fertig");
+});
+
+for (const kind of ["claude-code", "codex"]) {
+	test(`the ${kind} prompt carries a test command only after it is redacted`, async () => {
+		const key = "sk-test-not-a-key-0123456789abcdef";
+		const prompts = [];
+		const spawn = (command, args) => {
+			prompts.push(args.find((arg) => arg.includes("You are a coding agent")));
+			const child = new EventEmitter();
+			child.stdout = new EventEmitter();
+			child.stderr = new EventEmitter();
+			setImmediate(() => child.emit("close", 1, null));
+			return child;
+		};
+		const redact = createRedactor({ secrets: [HEX_SECRET] });
+		const coder = createCoder({ coder: { kind, model: "m", family: "alpha" } }, { baseUrl, parentEnv: {}, redact, spawn });
+		await coder.run({ issue: { title: "t", body: "b" }, workdir: ".", testCommand: `npm test -- --token=${key} --secret=${HEX_SECRET}` });
+		assert.equal(prompts[0].includes("0123456789abcdef"), false);
+		assert.match(prompts[0], /Check your work with `npm test -- --token=\[redacted\]/);
+	});
+}
