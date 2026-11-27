@@ -116,9 +116,12 @@ test("free text cannot add a heading, a rule, a list or a hidden comment", () =>
 		assert.deepEqual(body.match(/^#{1,6}\s.*$/gm), ["## What changed", "## What ran", "## Second reader's findings (not an approval)"], JSON.stringify(text));
 		assert.doesNotMatch(body, /^\s{0,3}(?:---|===|>|```)/m, JSON.stringify(text));
 		assert.doesNotMatch(body, /<!--/, JSON.stringify(text));
-		// A bullet line of the summary is shown as a bullet on purpose; no other field can start a list.
-		const bullets = /^(?:- |\d+\. )item/.test(text) ? 1 : 0;
-		assert.equal(body.match(/^(?:- |\d+\. )item/gm)?.length ?? 0, bullets, JSON.stringify(text));
+		// A bullet line of the summary is shown as a bullet on purpose, in the summary and only there; no other field can start a list.
+		const summaryEnd = body.indexOf("\n\n## What ran");
+		const expected = /^(?:- |\d+\. )item/.test(text) ? ["- item"] : [];
+		assert.deepEqual(body.slice(0, summaryEnd).match(/^(?:- |\d+\. )item.*$/gm) ?? [], expected, JSON.stringify(text));
+		if (expected.length > 0) assert.ok(body.startsWith("## What changed\n\n- item\n\n"), JSON.stringify(text));
+		assert.equal(body.slice(summaryEnd).match(/^(?:- |\d+\. )item/gm), null, JSON.stringify(text));
 	}
 });
 
@@ -140,7 +143,10 @@ test("the summary keeps its lines: bullets form one list, other lines are paragr
 });
 
 test("a blank line in the summary only separates and is never repeated", () => {
-	assert.equal(summaryOf("a\n\n\n\nb\n \n\t\n- c\n\n\n- d"), "a\n\nb\n\n- c\n- d");
+	assert.equal(summaryOf("a\n\n\n\nb\n \n\t\n- c\n\n\n- d"), "a\n\nb\n\n- c\n\n- d");
+	// Between bullets it keeps the groups apart, once; bullets with no blank line between them stay one tight list.
+	assert.equal(summaryOf("- first\n\n\n- second"), "- first\n\n- second");
+	assert.equal(summaryOf("- first\n- second\n \n+ third\n1. fourth"), "- first\n- second\n\n- third\n- fourth");
 	assert.equal(summaryOf("\n\n  \n"), "The coding agent did not describe its change.");
 });
 
@@ -175,32 +181,60 @@ test("each summary line has its control characters and whitespace collapsed, the
 	assert.ok(clean(summaryOf("one\nI appro" + "ve this")));
 });
 
+test("a cut inside a summary line is filtered again, so it cannot leave a banned word whole", () => {
+	// "approvedly" is no banned word, so the guard over the whole summary and over each line finds nothing. The cut
+	// that fits leaves "approved" whole, and only the line's own filter after the cut removes it.
+	for (const [prefix, pad] of [["", 988], ["- ", 986]]) {
+		const shown = summaryOf(`${prefix}${"x".repeat(pad)} approvedly\nsecond`);
+		assert.ok(shown.length <= 1000, `${prefix}${pad}`);
+		assert.ok(shown.endsWith("..."), `${prefix}${pad}`);
+		assert.ok(clean(shown), shown.slice(-30));
+	}
+});
+
 test("a banned phrase split across lines of the summary is still caught", () => {
-	for (const text of ["looks\ngood", "looks\n- good", "looks\n\n  good", "ready\nto\n- merge", "looks\u0001\ngood", "looks\r\ngood"]) {
+	for (const text of ["looks\ngood", "looks\n- good", "looks\n+ good", "looks\n* good", "looks\n1. good", "looks\n2) good", "looks\n\n  good", "ready\nto\n- merge", "ready\n+ to\n1. merge", "looks\u0001\ngood", "looks\r\ngood"]) {
 		const shown = summaryOf(`Before.\n${text}\nAfter.`);
 		assert.doesNotMatch(shown.replace(/[\s\-\\]+/g, " "), /looks good|ready to merge/i, JSON.stringify(text));
 		assert.match(shown, /\[removed\]/, JSON.stringify(text));
 	}
+	// The lines around a match keep their places: the text after it stays on its own line, its bullet too.
+	assert.equal(summaryOf("Before.\nlooks\n+ good stuff\nAfter."), "Before.\n\n[removed]\n\n- stuff\n\nAfter.");
+	assert.equal(summaryOf("- one\nlooks\n1. good two\n- three"), "- one\n\n[removed]\n\n- two\n- three");
 });
 
-test("the summary keeps its cap: 20 lines and 1000 characters, cut at a whole line and marked", () => {
+test("the summary keeps its cap: 20 lines and 1000 characters as written, cut at a whole line and marked", () => {
 	const many = Array.from({ length: 30 }, (_, i) => `line ${i + 1}`).join("\n");
 	const shownMany = summaryOf(many).split("\n\n");
 	assert.equal(shownMany.length, 20);
 	assert.equal(shownMany.at(-1), "line 20...");
 
+	// Paragraphs of 100 characters take 102 each after the first, with their blank line: nine fit, the tenth would not.
 	const long = Array.from({ length: 15 }, (_, i) => `${String(i).padStart(2, "0")}${"x".repeat(98)}`).join("\n");
-	const shownLong = summaryOf(long).split("\n\n");
-	assert.equal(shownLong.length, 10);
-	assert.equal(shownLong.at(-1), `09${"x".repeat(98)}...`);
-	assert.ok(shownLong.slice(0, -1).every((block) => block.length === 100));
+	const shownLong = summaryOf(long);
+	assert.ok(shownLong.length <= 1000);
+	assert.equal(shownLong.split("\n\n").length, 9);
+	assert.equal(shownLong.split("\n\n").at(-1), `08${"x".repeat(98)}...`);
+	assert.ok(shownLong.split("\n\n").slice(0, -1).every((block) => block.length === 100));
 
-	// Exactly at the cap nothing is cut.
-	assert.equal(summaryOf(long.split("\n").slice(0, 10).join("\n")).includes("..."), false);
+	// Exactly at the cap nothing is cut, counting the blank line, the bullet's "- " and the line break between bullets.
+	assert.equal(summaryOf(`${"a".repeat(499)}\n${"b".repeat(499)}`), `${"a".repeat(499)}\n\n${"b".repeat(499)}`);
+	assert.equal(summaryOf(`- ${"a".repeat(497)}\n- ${"b".repeat(498)}`), `- ${"a".repeat(497)}\n- ${"b".repeat(498)}`);
+	assert.equal(summaryOf("z".repeat(1000)), "z".repeat(1000));
+	// One character more and the last whole line goes, with room for the mark.
+	assert.equal(summaryOf(`${"a".repeat(500)}\n${"b".repeat(499)}`), `${"a".repeat(500)}...`);
+	assert.equal(summaryOf(`${"a".repeat(500)}\n${"b".repeat(500)}`), `${"a".repeat(500)}...`);
 
-	// A first line that alone is too long is cut inside it.
-	const one = summaryOf(`${"y".repeat(1500)}\nsecond`);
-	assert.equal(one, `${"y".repeat(1000)}...`);
+	// A first line that alone is too long is cut inside it, and the mark counts.
+	assert.equal(summaryOf("z".repeat(1001)), `${"z".repeat(997)}...`);
+	assert.equal(summaryOf(`${"y".repeat(1500)}\nsecond`), `${"y".repeat(997)}...`);
+	// A first line that fits only without the mark is cut inside too, when more follows.
+	assert.equal(summaryOf(`${"y".repeat(1000)}\nsecond`), `${"y".repeat(997)}...`);
+	assert.equal(summaryOf(`- ${"y".repeat(998)}\nsecond`), `- ${"y".repeat(995)}...`);
+	// Escapes and word joiners count too.
+	const lt = summaryOf(`${"<".repeat(600)}\nsecond`);
+	assert.ok(lt.length <= 1000 && lt.length >= 997, String(lt.length));
+	assert.ok(lt.endsWith("..."));
 });
 
 test("< and @ in the summary, a finding and the file list leave no live tag, comment, autolink or mention", () => {

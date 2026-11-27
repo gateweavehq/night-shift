@@ -1,7 +1,7 @@
 // The pull request body: what changed, what ran, and what the second reader listed.
 import { redactKeyShapes } from "./log.js";
 import { inert } from "./markdown.js";
-import { stripBannedWords } from "./words-guard.js";
+import { REMOVED, stripBannedWords } from "./words-guard.js";
 
 const MAX_TEXT = 1000;
 const SEVERITIES = new Set(["blocking", "should-fix", "nit"]);
@@ -66,51 +66,114 @@ function code(value) {
 const SUMMARY_LINES = 20;
 // A bullet in the coder's summary: `-`, `*` or `+`, or a number and `.` or `)`, then a space.
 const BULLET = /^(?:[-*+]|\d+[.)])\s+(?=\S)/;
+const CUT = "...";
+
+function strip(text) {
+	for (let pass = 0; pass < 3; pass++) {
+		const next = stripBannedWords(text);
+		if (next === text) return text;
+		text = next;
+	}
+	return text;
+}
+
+// Sixteen whitespace characters other than a space and a line feed. Each line's own whitespace is collapsed to spaces
+// first, so in the joined summary these come only from the line breaks below, which they number in base 16. The guard
+// reads them as the whitespace between two words, like any line break.
+const DIGITS = "\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u202f\u205f\u3000";
+const BREAK = new RegExp(`\\n([${DIGITS}]+)\\n`);
+const breakBefore = (index) => `\n${[...index.toString(16)].map((digit) => DIGITS[Number.parseInt(digit, 16)]).join("")}\n`;
+const lineAfter = (digits) => Number.parseInt([...digits].map((digit) => DIGITS.indexOf(digit).toString(16)).join(""), 16);
+
+/**
+ * The summary's lines, each without its bullet prefix and filtered. The guard runs on each line and then over all of
+ * them joined, with the prefixes taken off, so a phrase split across lines is caught whatever bullet starts the next
+ * line. A match keeps the lines around it: the text before it and its `[removed]` stay on the line where it started,
+ * the text after it stays on the line where it ended, and only the lines inside it go.
+ */
+function summaryLines(value) {
+	const lines = String(value ?? "")
+		.replace(/[\u0000-\u0009\u000b-\u001f\u007f\u0085]/g, " ")
+		.split("\n")
+		.map((raw) => {
+			const trimmed = raw.replace(/\s+/g, " ").trim();
+			const bullet = BULLET.test(trimmed);
+			return { bullet, text: strip(bullet ? trimmed.replace(BULLET, "") : trimmed) };
+		});
+	const parts = strip(lines.map((entry, index) => (index === 0 ? "" : breakBefore(index)) + entry.text).join("")).split(BREAK);
+	let start = 0;
+	for (let part = 0; part < parts.length; part += 2) {
+		const end = part + 1 < parts.length ? lineAfter(parts[part + 1]) - 1 : lines.length - 1;
+		const text = parts[part];
+		if (end === start) lines[start].text = text;
+		else {
+			// Line breaks go only inside a match, and a match ends with a banned word, so the last [removed] closes one.
+			const at = text.lastIndexOf(REMOVED) + REMOVED.length;
+			lines[start].text = text.slice(0, at);
+			for (let inside = start + 1; inside < end; inside++) lines[inside] = { gone: true };
+			lines[end] = text.slice(at).trim() === "" ? { gone: true } : { ...lines[end], text: text.slice(at) };
+		}
+		start = end + 1;
+	}
+	return lines;
+}
 
 /**
  * The coder's summary, line by line. Each non-empty line is its own block: a bullet joins the list of the bullets
  * next to it, and any other line is a paragraph of its own. No two lines share a paragraph, so a code span cannot
- * run from one line into the next. The guard runs over the whole summary first, so a phrase split across lines is
- * caught, and then again on each line. At most 20 lines and 1000 characters in all, cut at a whole line where it can.
+ * run from one line into the next. A blank line between two bullets is kept once, so the groups stay apart. At most
+ * 20 lines, and 1000 characters for the whole text as it is written into the body, separators, escapes and the `...`
+ * that marks a cut included. The cut falls at a whole line where it can.
  */
 function summaryBlocks(value) {
-	let whole = String(value ?? "").replace(/[\u0000-\u0009\u000b-\u001f\u007f\u0085]/g, " ");
-	for (let pass = 0; pass < 3; pass++) {
-		const next = stripBannedWords(whole);
-		if (next === whole) break;
-		whole = next;
-	}
-	const shown = [];
-	let used = 0;
-	let cut = false;
-	for (const raw of whole.split("\n")) {
-		const trimmed = raw.trim();
-		if (trimmed === "") continue;
-		if (shown.length === SUMMARY_LINES) {
-			cut = true;
-			break;
+	const entries = [];
+	let gap = false;
+	for (const entry of summaryLines(value)) {
+		if (entry.gone) continue;
+		// Each line again on its own: collapsed, then filtered.
+		const text = line(entry.text, Number.POSITIVE_INFINITY);
+		if (text === "") {
+			gap = true;
+			continue;
 		}
-		const bullet = BULLET.test(trimmed);
-		const rest = bullet ? trimmed.replace(BULLET, "") : trimmed;
-		const text = line(rest, Number.POSITIVE_INFINITY);
-		if (text === "") continue;
-		if (used + text.length > MAX_TEXT) {
-			// A first line that alone is too long is cut inside, and line() marks that cut.
-			if (shown.length === 0) shown.push({ bullet, text: line(rest, MAX_TEXT) });
-			else cut = true;
-			break;
+		entries.push({ bullet: entry.bullet, gap, raw: entry.text, text });
+		gap = false;
+	}
+	const piece = (index, text = entries[index].text) => {
+		const { bullet, gap: blank } = entries[index];
+		const separator = index === 0 ? "" : bullet && entries[index - 1].bullet && !blank ? "\n" : "\n\n";
+		return `${separator}${bullet ? "- " : ""}${inert(escapeStart(text))}`;
+	};
+	const ends = [];
+	let out = "";
+	for (let index = 0; index < entries.length; index++) {
+		const next = index < SUMMARY_LINES ? piece(index) : null;
+		if (next === null || out.length + next.length > MAX_TEXT) {
+			// Whole lines go from the end until the mark fits.
+			let keep = ends.length;
+			while (keep > 0 && ends[keep - 1] + CUT.length > MAX_TEXT) keep--;
+			if (keep > 0) return `${out.slice(0, ends[keep - 1])}${CUT}`;
+			// The first line alone is too long, so it is cut inside, then filtered again by line(): the cut can leave
+			// a banned word whole that was part of a longer one.
+			// Escapes and word joiners make the written line longer than its text, so the longest cut that fits is searched.
+			const whole = line(entries[0].raw, Number.POSITIVE_INFINITY);
+			const cutAt = (max) => {
+				const cut = line(entries[0].raw, max);
+				return piece(0, cut === whole ? `${cut}${CUT}` : cut);
+			};
+			let low = 0;
+			let high = MAX_TEXT - CUT.length;
+			while (low < high) {
+				const middle = Math.ceil((low + high) / 2);
+				if (cutAt(middle).length <= MAX_TEXT) low = middle;
+				else high = middle - 1;
+			}
+			return cutAt(low);
 		}
-		shown.push({ bullet, text });
-		used += text.length;
+		out += next;
+		ends.push(out.length);
 	}
-	if (cut) shown.at(-1).text += "...";
-	const blocks = [];
-	for (const { bullet, text } of shown) {
-		const safe = inert(escapeStart(text));
-		if (bullet && blocks.at(-1)?.bullet) blocks.at(-1).lines.push(`- ${safe}`);
-		else blocks.push({ bullet, lines: [bullet ? `- ${safe}` : safe] });
-	}
-	return blocks.map((block) => block.lines.join("\n")).join("\n\n");
+	return out;
 }
 
 /** 12000 -> "12 s", 345 -> "345 ms", 65000 -> "1 min 5 s". The one place a duration becomes text. */
