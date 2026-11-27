@@ -511,7 +511,7 @@ test("a secret printed half on stdout and half on stderr is one piece in arrival
 	const redact = createRedactor({ secrets: [HEX_SECRET] });
 	const spawn = () =>
 		startedChild((child) => {
-			child.stdout.emit("data", Buffer.from(`${"f".repeat(2050)} ${HEX_SECRET.slice(0, 32)}`));
+			child.stdout.emit("data", Buffer.from(`${"f".repeat(2050)}${HEX_SECRET.slice(0, 32)}`));
 			child.stderr.emit("data", Buffer.from(HEX_SECRET.slice(32)));
 			child.emit("close", 1, null);
 		});
