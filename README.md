@@ -213,11 +213,10 @@ This version has no command that asks again, so merge such a pull request yourse
 
 Which answer counts:
 
-- It comes from your login, and its first non-empty line is `/merge` or `/close`, alone or followed by a
-  space and more text, in any letter case (`/mergefoo` is not a command). For `/close`, the rest of that
-  line and the lines below it, except quoted (`>`) lines, are your reason. Text after `/merge` is ignored,
-  so write `/merge` only when you mean now. Night Shift's own comments come from the same login, but none
-  of them starts with a command, and each ends with a hidden marker line.
+- It comes from your login, and its first non-empty line is `/merge` or `/close`, in any letter case.
+  The lines below a `/close`, except quoted (`>`) lines, are your reason. Night Shift's own comments
+  come from the same login, but none of them starts with a command, and each ends with a hidden marker
+  line.
 - It is newer than the ask, and newer than every command Night Shift has already answered. When a
   command cannot be carried out (the head moved, GitHub refused the merge), Night Shift says so in a
   note that names that command, so it is never used again. If there are several new commands, the
