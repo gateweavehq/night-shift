@@ -1413,6 +1413,11 @@ test("giveUpReason trusts the kind an entry names, and reads an older entry from
 	assert.equal(giveUpReason([fail({ lesson: "Attempt 1: `npm test` failed with exit code 1." }), fail({ kind: "red-tests" })], 2), "2 attempts ended with red tests.");
 });
 
+test("giveUpReason does not count an older could-not-run lesson as red tests", () => {
+	const fail = (lesson) => ({ step: "attempt-failed", lesson });
+	assert.equal(giveUpReason([fail("Attempt 1: `npm test` could not run."), fail("Attempt 2: `npm test` could not run.")], 2), "2 attempts failed.");
+});
+
 test("the edit loop's explicit no-edit result gets the shared no-change lesson and the true give-up reason", async () => {
 	const gateway = createScriptedGateway([
 		chatReply({ files: [] }),

@@ -82,7 +82,7 @@ export function giveUpReason(entries, failedAttempts) {
 		if (typeof e.kind === "string") return e.kind;
 		const lesson = String(e.lesson ?? "");
 		if (/^Attempt \d+: the coding agent changed no file\b/.test(lesson)) return "no-change";
-		if (/^Attempt \d+: `.*` (failed with exit code|timed out|could not run)\b/.test(lesson)) return "red-tests";
+		if (/^Attempt \d+: `.*` (failed with exit code|timed out)\b/.test(lesson)) return "red-tests";
 		return "other";
 	};
 	const kinds = entries.filter((e) => e.step === "attempt-failed" && e.phase !== "fix").map(kindOf);
