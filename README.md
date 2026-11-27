@@ -213,8 +213,8 @@ This version has no command that asks again, so merge such a pull request yourse
 
 Which answer counts:
 
-- It comes from your login, and its first non-empty line is `/merge` or `/close`, alone or followed by
-  whitespace and more text, in any letter case (`/mergefoo` is not a command). For `/close`, the rest of that
+- It comes from your login, and its first non-empty line is `/merge` or `/close`, alone or followed by a
+  space and more text, in any letter case (`/mergefoo` is not a command). For `/close`, the rest of that
   line and the lines below it, except quoted (`>`) lines, are your reason. Text after `/merge` is ignored,
   so write `/merge` only when you mean now. Night Shift's own comments come from the same login, but none
   of them starts with a command, and each ends with a hidden marker line.
