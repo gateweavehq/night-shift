@@ -1284,3 +1284,12 @@ test("a failed attempt and a gave-up are logged once each, with the attempt and 
 		for (const long of ["first failure", "second failure", "Attempt 1", "lesson", "output"]) assert.equal(text.includes(long), false, long);
 	});
 });
+
+test("the green comment says how long the tests took, in milliseconds under a second", async () => {
+	await withWorld({}, async (world) => {
+		world.script.tests.push({ ...green, durationMs: 345 });
+		await world.boot().run({ number: 1 });
+		const comment = world.github.commentsOn(1).find((c) => world.ledger(1).some((e) => e.step === "green" && e.commentId === c.id));
+		assert.match(comment.body, /The tests passed in 345 ms\./);
+	});
+});

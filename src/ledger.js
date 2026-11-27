@@ -81,15 +81,32 @@ function shortFields(step, data) {
  * comment goes through `postStep`, which calls this, so no step is missed. The log redacts it.
  */
 export function logStep(log, number, step, data = {}) {
-	log?.info(`ledger: ${step}`, { issue: number, step, ...shortFields(step, data) });
+	try {
+		log?.info(`ledger: ${step}`, { issue: number, step, ...shortFields(step, data) });
+	} catch {
+		// A log that cannot write must never undo, or repeat, a state change that is already on GitHub.
+	}
 }
 
 /**
- * Posts one ledger comment (the text, then the marker line) and logs the step. This is the only code
- * that posts ledger comments. `existing` is a comment a retry found already posted: nothing is posted again.
+ * Posts one ledger comment (the text, then the marker line), then logs the step once. This is the only
+ * code that posts ledger comments. With `retry` ({ what, log, delays, sleep }) the post is retried on a
+ * transient failure, and a retry first looks for the comment an earlier try already saved, so a lost
+ * response never posts it twice. Without `retry` there is one try. The log line is written after the
+ * post, outside the retry, and cannot throw.
  */
-export async function postStep({ github, log, number, step, data = {}, text, existing }) {
-	const created = existing ?? (await github.createComment(number, `${text}\n\n${marker(step, data)}`));
+export async function postStep({ github, log, login, number, step, data = {}, text, retry }) {
+	const body = `${text}\n\n${marker(step, data)}`;
+	const post = async (attempt) => {
+		if (attempt > 1 && login) {
+			const found = (await github.listComments(number)).find(
+				(comment) => String(comment?.user?.login ?? "").toLowerCase() === String(login).toLowerCase() && comment.body === body,
+			);
+			if (found) return found;
+		}
+		return github.createComment(number, body);
+	};
+	const created = retry ? await withRetry(post, { log, what: `post ${step}`, ...retry }) : await post(1);
 	logStep(log, number, step, data);
 	return created;
 }
@@ -108,12 +125,20 @@ export function claimBody() {
 // claimed. The ledger is read again on every attempt: a failed post may still have gone through,
 // and a second claim comment would break the one-claim rule.
 export async function claimIssue({ github, login, number, retry, log }) {
+	let tried = false;
 	return withRetry(
 		async () => {
 			const entries = readLedger(await github.listComments(number), { login });
 			if (isFinal(entries)) return { posted: false, entries };
-			if (entries.some((entry) => entry.step === "claimed")) return { posted: false, entries };
+			if (entries.some((entry) => entry.step === "claimed")) {
+				// A try of this call that failed may still have saved the claim: that claim has not been logged yet.
+				if (tried) logStep(log, number, "claimed", { attempt: 1 });
+				tried = false;
+				return { posted: false, entries };
+			}
+			tried = true;
 			await postStep({ github, log, number, step: "claimed", data: { attempt: 1 }, text: CLAIM_TEXT });
+			tried = false;
 			return { posted: true, entries };
 		},
 		{ what: `claim issue ${number}`, ...retry },

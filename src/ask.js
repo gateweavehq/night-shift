@@ -189,11 +189,7 @@ export function createAskAndMerge({ gateway, config, log, journal, github, pulls
 		}
 		const record = { pr: prNumber, issue: issueNumber, sha: askedSha };
 		const note = `Asked the owner on pull request #${prNumber} whether to merge it. Waiting for the answer.`;
-		await withRetry(() => postStep({ github, log, number: issueNumber, step: "asked", data: record, text: note }), {
-			log,
-			what: `record the ask for issue ${issueNumber}`,
-			...retry,
-		});
+		await postStep({ github, log, login: config.agentLogin, number: issueNumber, step: "asked", data: record, text: note, retry });
 		return { asked: true };
 	}
 

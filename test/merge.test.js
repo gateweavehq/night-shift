@@ -531,3 +531,13 @@ test("the owner's yes and no each leave one log line with the issue, the step an
 		assert.equal(JSON.stringify(ledgerLog).includes("too thin"), false);
 	}
 });
+
+test("a log writer that throws never makes the merge or the decline post its record twice", async () => {
+	for (const [command, step] of [["/merge", "merged"], ["/close too thin", "declined"]]) {
+		const { gateway, build } = await asked();
+		const log = { info(message) { if (message.startsWith("ledger: ")) throw new Error("log is broken"); }, warn() {}, error() {} };
+		await build({ log }).onIssueComment(commentEvent(command));
+		assert.deepEqual(steps(gateway), ["asked", step]);
+		assert.equal(gateway.commentsOn(5).filter((c) => c.body.includes(`"step":"${step}"`)).length, 1);
+	}
+});

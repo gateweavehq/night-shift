@@ -17,9 +17,9 @@ import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { commitAndOpenPullRequest as defaultCommit } from "./commit.js";
 import { createGithub, withRetry } from "./github.js";
-import { isFinal, marker, postStep, readLedger } from "./ledger.js";
+import { isFinal, postStep, readLedger } from "./ledger.js";
 import { redactKeyShapes } from "./log.js";
-import { renderPullRequestBody } from "./pr-body.js";
+import { formatDuration, renderPullRequestBody } from "./pr-body.js";
 import { assertFamilies } from "./reader.js";
 import { chooseTestCommand, NoTestCommandError, OUTPUT_TAIL_BYTES, runTests as defaultRunTests } from "./tests-runner.js";
 import { createWorkspace as defaultCreateWorkspace, openWorkspace as defaultOpenWorkspace } from "./workspace.js";
@@ -318,19 +318,7 @@ export function createRunner({
 
 	// A failed post may still have gone through, so a retry looks for the same comment first.
 	async function post(number, step, data, text) {
-		const body = `${text}\n\n${marker(step, data)}`;
-		return withRetry(
-			async (attempt) => {
-				const existing =
-					attempt > 1
-						? (await github.listComments(number)).find(
-								(c) => String(c?.user?.login ?? "").toLowerCase() === login.toLowerCase() && c.body === body,
-							)
-						: undefined;
-				return postStep({ github, log, number, step, data, text, existing });
-			},
-			{ what: `post ${step}`, log, ...retry },
-		);
+		return postStep({ github, log, login, number, step, data, text, retry });
 	}
 
 	// A restore rolls the journal back, so it is rebuilt from the ledger. The journal skips ids it has.
@@ -736,7 +724,7 @@ export function createRunner({
 		await saveSnapshot(snapshotDir(number, 1), { ...snap, files, summary: first.summary ?? "" });
 		const greenId = await spriteEnv.checkpoint(`night-shift issue ${number} attempt ${attempt} green`);
 		const greenEntry = { attempt, checkpoint: greenId, durationMs: tested.durationMs, ...record };
-		const postedGreen = await post(number, "green", greenEntry, `The tests passed. Night Shift took checkpoint ${greenId}.`);
+		const postedGreen = await post(number, "green", greenEntry, `The tests passed${Number.isFinite(tested.durationMs) ? ` in ${formatDuration(tested.durationMs)}` : ""}. Night Shift took checkpoint ${greenId}.`);
 		// The command is remembered now, so the next issue uses it without waiting for a restart.
 		if (record.testCommand && postedGreen?.id !== undefined) {
 			await journal.replay([{ commentId: postedGreen.id, step: "green", attempt, testCommand: record.testCommand }]);

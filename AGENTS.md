@@ -82,10 +82,13 @@ Every state change is posted to the issue first, as a comment whose last line is
   entries `{ commentId, step, ...data }` in order, trusting only comments by the agent's own login.
 - Steps: `claimed`, `checkpoint`, `attempt-failed`, `green`, `review`, `fix-started`, `publishing`,
   `pull-request`, `asked`, and the final ones `merged`, `declined`, `gave-up`.
-- `postStep({ github, log, number, step, data, text })` is the one code path that posts a ledger comment (the runner, the claim,
-  the ask and the merge all use it). It also writes one `log.info` line, `ledger: <step>`, with `issue`, `step` and the short
-  fields (`attempt`, `round`, `phase`, `checkpoint`, `durationMs`, `findings`, `blocking`, `pullRequest`). Lessons, output,
-  summaries and finding text stay in the ledger. `formatDuration` in src/pr-body.js is the one place a duration becomes text.
+- `postStep({ github, log, login, number, step, data, text, retry })` is the one code path that posts a ledger comment (the runner,
+  the claim, the ask and the merge all use it). With `retry` it retries the post, and a retry first looks for the comment an
+  earlier try saved. After the post, outside the retry, it writes one `log.info` line, `ledger: <step>`, with `issue`, `step`
+  and the short fields (`attempt`, `round`, `phase`, `checkpoint`, `durationMs`, `findings`, `blocking`, `pullRequest`). A log
+  that throws is ignored: logging is never retried and never undoes a post. The claim logs a claim its own retry found.
+  Lessons, output, summaries and finding text stay in the ledger. `formatDuration` in src/pr-body.js is the one place a
+  duration becomes text: whole milliseconds under a second ("345 ms"), then "12 s" and "1 min 5 s".
 
 ### `spriteEnv` (src/sprite.js)
 

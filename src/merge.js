@@ -150,7 +150,7 @@ export function createMerger({ github, pulls, config, log, journal, retry, redac
 	}
 
 	async function postLedger(number, step, data, text) {
-		return withRetry(() => postStep({ github, log, number, step, data, text }), { log, what: `comment on ${number}`, ...retry });
+		return postStep({ github, log, login: config.agentLogin, number, step, data, text, retry });
 	}
 
 	async function noteMoved(ask, current, commentId) {
