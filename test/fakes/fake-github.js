@@ -17,14 +17,17 @@ export function createFakeGithub({ repo = "acme/widgets", agentLogin = "night-sh
 		pulls: [], // [{ number, title, body, head, base, state, merged }]
 		requests: [],
 		nextCommentId: 1,
+		// What GitHub stamps as `updated_at` on a new comment. A test sets it to move time.
+		clock: () => new Date().toISOString(),
 		onComment: () => {},
 	};
 	const root = `/repos/${repo}`;
 
-	function addComment(number, body, login = agentLogin) {
+	// `updatedAt` stamps the comment, for tests of the `since` query; by default it is the clock's time.
+	function addComment(number, body, login = agentLogin, { updatedAt } = {}) {
 		const id = state.nextCommentId++;
 		const created_at = new Date(Date.UTC(2026, 0, 1, 0, 0, id)).toISOString();
-		const comment = { id, user: { login }, body, created_at, issue_url: `https://api.github.com/repos/${repo}/issues/${number}` };
+		const comment = { id, user: { login }, body, created_at, updated_at: updatedAt ?? state.clock(), issue_url: `https://api.github.com/repos/${repo}/issues/${number}` };
 		state.comments.set(number, [...(state.comments.get(number) ?? []), comment]);
 		const match = /<!-- night-shift:v1 (\{.*\}) -->\s*$/.exec(body);
 		if (match) state.onComment(JSON.parse(match[1]).step, comment);
@@ -60,7 +63,10 @@ export function createFakeGithub({ repo = "acme/widgets", agentLogin = "night-sh
 		if (match) {
 			const number = Number(match[1]);
 			if (method === "GET") {
-				const { data, headers } = pageOfList(state.comments.get(number) ?? [], params.has("per_page") ? params : new URLSearchParams({ per_page: "1000" }), rawPath);
+				// `since` keeps the comments updated at or after it, as GitHub does.
+				const since = params.get("since");
+				const listed = (state.comments.get(number) ?? []).filter((c) => !since || Date.parse(c.updated_at) >= Date.parse(since));
+				const { data, headers } = pageOfList(listed, params.has("per_page") ? params : new URLSearchParams({ per_page: "1000" }), rawPath);
 				return { status: 200, data, headers };
 			}
 			if (method === "POST") return json(201, addComment(number, body.body));
