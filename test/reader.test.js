@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { createRedactor } from "../src/log.js";
 import { createModelClient } from "../src/models.js";
 import { assertFamilies, createReader, cutDiff, MAX_DIFF_BYTES } from "../src/reader.js";
-import { hasBannedWords, stripBannedWords } from "../src/words-guard.js";
+import { bannedRanges, hasBannedWords, stripBannedWords } from "../src/words-guard.js";
 import { chatReply, createScriptedGateway } from "./fakes/scripted-gateway.js";
 
 const issue = { title: "slugify drops digits", body: "slugify('a1') returns 'a'." };
@@ -111,6 +111,16 @@ test("the words guard matches whole phrases only", () => {
 	// The same regex must give the same answer on every call.
 	assert.equal(hasBannedWords("LGTM"), true);
 	assert.equal(hasBannedWords("LGTM"), true);
+});
+
+test("bannedRanges gives where each phrase stripBannedWords replaces starts and ends, across a line break too", () => {
+	const text = "a looks\ngood b LG*TM c ready\n\nto merge";
+	const ranges = bannedRanges(text);
+	assert.deepEqual(ranges.map(([from, to]) => text.slice(from, to)), ["looks\ngood", "LG*TM", "ready\n\nto merge"]);
+	let rebuilt = text;
+	for (const [from, to] of [...ranges].reverse()) rebuilt = `${rebuilt.slice(0, from)}[removed]${rebuilt.slice(to)}`;
+	assert.equal(rebuilt, stripBannedWords(text));
+	assert.deepEqual(bannedRanges("nothing here"), []);
 });
 
 test("assertFamilies throws when the reader and the coder share a family", () => {

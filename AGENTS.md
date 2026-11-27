@@ -166,6 +166,14 @@ The webhook secret is the one secret on the Sprite, in `~/.night-shift/webhook-s
 `createLog({ secrets, write })` returns `{ info, warn, error }`, each taking `(message, fields)`. It
 redacts the given secrets and anything shaped like a key (`sk-`, `ghp_`, `gho_`, `github_pat_`, `xox`).
 
+### Free text on GitHub (src/markdown.js)
+
+Free text from the coder, the reader, the tests, the issue or the owner reaches a pull request body or a comment only
+redacted, collapsed and cut, and then through `inert`, which puts a U+2060 WORD JOINER after every `<` and `@`: no raw
+HTML, no forged marker, no mention, and a code span still shows `<`. Ledger marker data never gets the joiners. The
+coder's summary keeps its lines in the body: bullets form one list (a blank line between them is kept once), every
+other line is a paragraph of its own, and its 1000-character cap counts the text as written, separators and `...` included.
+
 ### The command (bin/night-shift.js)
 
 - `night-shift serve` runs the service. Without `hooks` it wires `createAskAndMerge` from src/ask.js into the runner:

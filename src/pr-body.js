@@ -1,6 +1,7 @@
 // The pull request body: what changed, what ran, and what the second reader listed.
 import { redactKeyShapes } from "./log.js";
-import { stripBannedWords } from "./words-guard.js";
+import { inert } from "./markdown.js";
+import { bannedRanges, REMOVED, stripBannedWords } from "./words-guard.js";
 
 const MAX_TEXT = 1000;
 const SEVERITIES = new Set(["blocking", "should-fix", "nit"]);
@@ -31,20 +32,158 @@ function line(value, max = MAX_TEXT, edit = (text) => text) {
 }
 
 /**
- * Free text for a paragraph or list item. It cannot open a heading, list, quote, rule or code fence
- * at the start of a line, and it cannot open an HTML comment (a forged ledger marker would be one).
+ * The start of one line of text, escaped so it cannot open a block of its own: a heading, a quote, a thematic break
+ * (`***`, `___`, `- - -`), a list, a code fence, a setext underline, a table or a link reference definition. Only
+ * what would open a block is escaped, so `**Check:**` at the start of a line stays bold.
+ */
+function escapeStart(text) {
+	if (/^([-*_])(?:\s*\1){2,}\s*$/.test(text)) return `\\${text}`;
+	// A backslash before a digit would show, so the list marker's own `.` or `)` is escaped.
+	if (/^\d+[.)](?:\s|$)/.test(text)) return text.replace(/^(\d+)/, "$1\\");
+	if (/^[*+](?:\s|$)/.test(text) || /^[#>\-=|]/.test(text) || /^(?:`{3}|~{3})/.test(text)) return `\\${text}`;
+	if (text.startsWith("[") && text.includes("]:")) return `\\${text}`;
+	return text;
+}
+
+/**
+ * Free text for a paragraph or list item. It cannot open a block at the start of a line, and it cannot open raw
+ * HTML (a forged ledger marker would be one) or mention anyone (src/markdown.js).
  */
 function plain(value, max) {
-	return line(value, max)
-		.replace(/^(?=[#>+\-*=|~]|\d+[.)]|`{3})/, "\\")
-		.replaceAll("<", "&lt;");
+	return inert(escapeStart(line(value, max)));
 }
+
+// A short field inside a line: no block can start there, but HTML and mentions still could.
+const field = (value, max, edit) => inert(line(value, max, edit));
 
 // Free text could hold backticks, which would end the code span early.
 function code(value) {
-	// A comment opener is neutralised even inside the span, so no raw scan of the body finds a forged marker.
-	const text = line(value, 300, (flat) => flat.replaceAll("`", "'").replaceAll("<!", "&lt;!"));
+	// The word joiner works inside the span too, so no raw scan of the body finds a forged marker.
+	const text = field(value, 300, (flat) => flat.replaceAll("`", "'"));
 	return `\`${text === "" ? "(empty)" : text}\``;
+}
+
+const SUMMARY_LINES = 20;
+// A bullet in the coder's summary: `-`, `*` or `+`, or a number and `.` or `)`, then a space.
+const BULLET = /^(?:[-*+]|\d+[.)])\s+(?=\S)/;
+const CUT = "...";
+
+function strip(text) {
+	for (let pass = 0; pass < 3; pass++) {
+		const next = stripBannedWords(text);
+		if (next === text) return text;
+		text = next;
+	}
+	return text;
+}
+
+/**
+ * The summary's lines, each without its bullet prefix and filtered. The guard runs on each line, and then over all of
+ * them joined by line breaks with the prefixes taken off, so a phrase split across lines is caught whatever bullet
+ * starts the next line. Each match is cut out where it is, by its own start and end: the text before it and its
+ * `[removed]` stay on the line where it starts, the text after it stays on the line where it ends, and only the lines
+ * wholly inside it go. Text never moves to another line.
+ */
+function summaryLines(value) {
+	const lines = String(value ?? "")
+		.replace(/[\u0000-\u0009\u000b-\u001f\u007f\u0085]/g, " ")
+		.split("\n")
+		.map((raw) => {
+			const trimmed = raw.replace(/\s+/g, " ").trim();
+			const bullet = BULLET.test(trimmed);
+			return { bullet, text: strip(bullet ? trimmed.replace(BULLET, "") : trimmed) };
+		});
+	// A cut cannot build a new phrase, because `[removed]` is no gap between words, so the second pass finds nothing.
+	// The bound is there all the same.
+	for (let pass = 0; pass < 3; pass++) {
+		const starts = [];
+		let joined = "";
+		for (const [index, entry] of lines.entries()) {
+			if (index > 0) joined += "\n";
+			starts.push(joined.length);
+			if (!entry.gone) joined += entry.text;
+		}
+		const matches = bannedRanges(joined);
+		if (matches.length === 0) break;
+		const lineOf = (offset) => {
+			let at = 0;
+			while (at + 1 < starts.length && starts[at + 1] <= offset) at++;
+			return at;
+		};
+		// From the last match back, so the offsets of the earlier ones still point at the same text.
+		for (const [from, to] of matches.reverse()) {
+			const first = lineOf(from);
+			const last = lineOf(to - 1);
+			const head = lines[first].text.slice(0, from - starts[first]);
+			const tail = lines[last].text.slice(to - starts[last]);
+			if (first === last) {
+				lines[first] = { ...lines[first], text: `${head}${REMOVED}${tail}` };
+				continue;
+			}
+			lines[first] = { ...lines[first], text: `${head}${REMOVED}` };
+			for (let inside = first + 1; inside < last; inside++) lines[inside] = { gone: true };
+			lines[last] = tail.trim() === "" ? { gone: true } : { ...lines[last], text: tail };
+		}
+	}
+	return lines;
+}
+
+/**
+ * The coder's summary, line by line. Each non-empty line is its own block: a bullet joins the list of the bullets
+ * next to it, and any other line is a paragraph of its own. No two lines share a paragraph, so a code span cannot
+ * run from one line into the next. A blank line between two bullets is kept once, so the groups stay apart. At most
+ * 20 lines, and 1000 characters for the whole text as it is written into the body, separators, escapes and the `...`
+ * that marks a cut included. The cut falls at a whole line where it can.
+ */
+function summaryBlocks(value) {
+	const entries = [];
+	let gap = false;
+	for (const entry of summaryLines(value)) {
+		if (entry.gone) continue;
+		// Each line again on its own: collapsed, then filtered.
+		const text = line(entry.text, Number.POSITIVE_INFINITY);
+		if (text === "") {
+			gap = true;
+			continue;
+		}
+		entries.push({ bullet: entry.bullet, gap, raw: entry.text, text });
+		gap = false;
+	}
+	const piece = (index, text = entries[index].text) => {
+		const { bullet, gap: blank } = entries[index];
+		const separator = index === 0 ? "" : bullet && entries[index - 1].bullet && !blank ? "\n" : "\n\n";
+		return `${separator}${bullet ? "- " : ""}${inert(escapeStart(text))}`;
+	};
+	const ends = [];
+	let out = "";
+	for (let index = 0; index < entries.length; index++) {
+		const next = index < SUMMARY_LINES ? piece(index) : null;
+		if (next === null || out.length + next.length > MAX_TEXT) {
+			// Whole lines go from the end until the mark fits.
+			let keep = ends.length;
+			while (keep > 0 && ends[keep - 1] + CUT.length > MAX_TEXT) keep--;
+			if (keep > 0) return `${out.slice(0, ends[keep - 1])}${CUT}`;
+			// The first line alone is too long, so it is cut inside, then filtered again by line(): the cut can leave
+			// a banned word whole that was part of a longer one.
+			// Escapes and word joiners make the written line longer than its text, so the longest cut that fits is searched.
+			const whole = line(entries[0].raw, Number.POSITIVE_INFINITY);
+			const cutAt = (max) => {
+				const cut = line(entries[0].raw, max);
+				return piece(0, cut === whole ? `${cut}${CUT}` : cut);
+			};
+			let low = 0;
+			let high = MAX_TEXT - CUT.length;
+			while (low < high) {
+				const middle = Math.ceil((low + high) / 2);
+				if (cutAt(middle).length <= MAX_TEXT) low = middle;
+				else high = middle - 1;
+			}
+			return cutAt(low);
+		}
+		out += next;
+		ends.push(out.length);
+	}
+	return out;
 }
 
 /** 12000 -> "12 s", 345 -> "345 ms", 65000 -> "1 min 5 s". The one place a duration becomes text. */
@@ -60,8 +199,8 @@ export function formatDuration(ms) {
 function renderFinding(finding) {
 	const where = finding.file ? ` ${code(finding.line ? `${finding.file}:${finding.line}` : finding.file)}` : "";
 	const bare = (flat) => flat.replace(/[()*]/g, "");
-	const severity = SEVERITIES.has(finding.severity) ? finding.severity : line(finding.severity, 40, bare) || "unknown";
-	const status = finding.status ? line(finding.status, 40, bare) : "";
+	const severity = SEVERITIES.has(finding.severity) ? finding.severity : field(finding.severity, 40, bare) || "unknown";
+	const status = finding.status ? field(finding.status, 40, bare) : "";
 	const state = status ? ` (${status})` : "";
 	const rank = Number.isFinite(finding.rank) ? finding.rank : line(finding.rank, 10, (flat) => flat.replace(/\D/g, ""));
 	const lines = [`${rank}. **${severity}**${state}${where}: ${plain(finding.claim)}`];
@@ -95,10 +234,10 @@ export function renderPullRequestBody({ issueNumber, summary: rawSummary, files:
 	const files = clean(rawFiles);
 	const run = clean(rawRun);
 	const reader = clean(rawReader);
-	const changed = files.map((file) => `- ${line(file.status, 40)} ${code(file.path)}`);
+	const changed = files.map((file) => `- ${field(file.status, 40)} ${code(file.path)}`);
 	const checkpoints = run.checkpoints?.length ? run.checkpoints.map(code).join(", ") : "none";
 	const findings = reader.findings.length > 0 ? reader.findings.map(renderFinding) : ["The second reader listed no problems."];
-	const summaryText = plain(summary);
+	const summaryText = summaryBlocks(summary);
 	const notChecked = plain(reader.notChecked);
 	return [
 		"## What changed",
@@ -113,7 +252,7 @@ export function renderPullRequestBody({ issueNumber, summary: rawSummary, files:
 		`- Command: ${code(run.command)}`,
 		`- Result: ${run.passed ? "passed" : "failed"}`,
 		`- Duration: ${formatDuration(run.durationMs)}`,
-		`- Attempts: ${Number.isInteger(run.attempts) ? run.attempts : line(run.attempts, 10)}`,
+		`- Attempts: ${Number.isInteger(run.attempts) ? run.attempts : field(run.attempts, 10)}`,
 		`- Checkpoints: ${checkpoints}`,
 		...(fixInterrupted ? ["- Fix round interrupted by a restart; findings left open."] : []),
 		...(fixRound ? [`- A fix round ran for ${fixRound.blocking} blocking finding${fixRound.blocking === 1 ? "" : "s"} of the first read.`] : []),
