@@ -26,7 +26,7 @@ export function buildPrompt({ issue, lessons, testCommand }) {
 	const heading = issue.number === undefined ? "Issue" : `Issue #${issue.number}`;
 	const rules = [
 		"Stay in the current directory. Do not read or write anything outside it.",
-		"Do not commit, push, create branches or change git history. Night Shift does that.",
+		"Do not commit, push, create branches or change git history, and do not mention committing in your summary. Night Shift makes the commit.",
 		"Use no network except the model you are already talking to. Do not install or download anything.",
 	];
 	if (testCommand) rules.push(`Check your work with \`${testCommand}\` when you can.`);

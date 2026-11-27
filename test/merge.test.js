@@ -519,3 +519,46 @@ test("a marker line that is indented is a code example, not a note", async () =>
 	gateway.comment(7, "owner", `An example of a note:\n\n    <!-- night-shift:note ${JSON.stringify({ answers: command.id })} -->`);
 	assert.deepEqual(await build().scan(), [{ pullRequest: 7, result: "merged" }]);
 });
+
+test("the owner's yes and no each leave one log line with the issue, the step and the pull request", async () => {
+	for (const [command, step] of [["/merge", "merged"], ["/close too thin", "declined"]]) {
+		const lines = [];
+		const { build } = await asked();
+		const log = { info: (message, fields) => lines.push({ message, ...fields }), warn() {}, error() {} };
+		await build({ log }).onIssueComment(commentEvent(command));
+		const ledgerLog = lines.filter((l) => l.message.startsWith("ledger: "));
+		assert.deepEqual(ledgerLog, [{ message: `ledger: ${step}`, issue: 5, step, pullRequest: 7 }]);
+		assert.equal(JSON.stringify(ledgerLog).includes("too thin"), false);
+	}
+});
+
+test("a log writer that throws never makes the merge or the decline post its record twice", async () => {
+	for (const [command, step] of [["/merge", "merged"], ["/close too thin", "declined"]]) {
+		const { gateway, build } = await asked();
+		const log = { info(message) { if (message.startsWith("ledger: ")) throw new Error("log is broken"); }, warn() {}, error() {} };
+		await build({ log }).onIssueComment(commentEvent(command));
+		assert.deepEqual(steps(gateway), ["asked", step]);
+		assert.equal(gateway.commentsOn(5).filter((c) => c.body.includes(`"step":"${step}"`)).length, 1);
+	}
+});
+
+test("a 503 after GitHub saved the merged or declined record is retried with the default delays, and logged once", async () => {
+	for (const [command, step] of [["/merge", "merged"], ["/close too thin", "declined"]]) {
+		const { gateway, build } = await asked();
+		const lines = [];
+		const log = { info: (message, fields) => lines.push({ message, ...fields }), warn() {}, error() {} };
+		const call = gateway.call;
+		let lost = true;
+		gateway.call = async (provider, method, route, body, ...rest) => {
+			const res = await call(provider, method, route, body, ...rest);
+			if (lost && method === "POST" && route.endsWith("/issues/5/comments") && String(body?.body).includes(`"step":"${step}"`)) {
+				lost = false;
+				return { status: 503, data: "lost" };
+			}
+			return res;
+		};
+		await build({ log }).onIssueComment(commentEvent(command));
+		assert.deepEqual(steps(gateway), ["asked", step]);
+		assert.equal(lines.filter((l) => l.message === `ledger: ${step}`).length, 1);
+	}
+});

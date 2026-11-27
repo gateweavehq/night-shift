@@ -1,6 +1,7 @@
 // The ledger: every state change is posted to the issue first, as a comment whose last line is
 // a hidden marker. GitHub outlives a Sprite restore, so the issue thread is the source of truth.
 
+import { randomUUID } from "node:crypto";
 import { withRetry } from "./github.js";
 
 export const STEPS = [
@@ -57,24 +58,86 @@ export function readLedger(comments, { login }) {
 	return entries;
 }
 
+// The short fields of an entry, for the log line. Long text (lessons, output, the summary, the findings'
+// text) stays in the ledger comment. The names each step uses for the same thing are mapped to one set.
+function shortFields(step, data) {
+	const fields = {};
+	const count = (value) => (Number.isInteger(value) && value >= 0 ? value : undefined);
+	const put = (name, value) => {
+		if (value !== undefined && value !== null && value !== "") fields[name] = value;
+	};
+	put("attempt", count(data.attempt));
+	put("round", count(data.round));
+	if (typeof data.phase === "string") put("phase", data.phase);
+	put("checkpoint", typeof data.checkpoint === "string" ? data.checkpoint : step === "checkpoint" ? data.id : undefined);
+	put("durationMs", Number.isFinite(data.durationMs) ? data.durationMs : undefined);
+	if (Array.isArray(data.findings)) put("findings", data.findings.length + (count(data.omitted) ?? 0));
+	put("blocking", count(data.blocking));
+	put("pullRequest", count(step === "pull-request" ? data.number : data.pr));
+	return fields;
+}
+
+/**
+ * The one log line for a ledger step: the issue number, the step and its short fields. Every ledger
+ * comment goes through `postStep`, which calls this, so no step is missed. The log redacts it.
+ */
+export function logStep(log, number, step, data = {}) {
+	try {
+		log?.info(`ledger: ${step}`, { issue: number, step, ...shortFields(step, data) });
+	} catch {
+		// A log that cannot write must never undo, or repeat, a state change that is already on GitHub.
+	}
+}
+
+/**
+ * Posts one ledger comment (the text, then the marker line), then logs the step once. This is the only
+ * code that posts ledger comments. The post is retried on a transient failure with the default delays;
+ * `retry` ({ delays, sleep }) changes them, and `retry: false` means one try (for a caller that retries
+ * the whole read-then-post itself). A retry first looks for the comment an earlier try already saved, by
+ * its exact body, so a lost response never posts it twice. The log line is written after the post,
+ * outside the retry, and cannot throw.
+ */
+export async function postStep({ github, log, login, number, step, data = {}, text, retry }) {
+	const body = `${text}\n\n${marker(step, data)}`;
+	const post = async (attempt) => {
+		if (attempt > 1 && login) {
+			const found = (await github.listComments(number)).find(
+				(comment) => String(comment?.user?.login ?? "").toLowerCase() === String(login).toLowerCase() && comment.body === body,
+			);
+			if (found) return found;
+		}
+		return github.createComment(number, body);
+	};
+	const created = retry === false ? await post(1) : await withRetry(post, { log, what: `post ${step}`, ...retry });
+	logStep(log, number, step, data);
+	return created;
+}
+
 export function isFinal(entries) {
 	return entries.some((entry) => FINAL_STEPS.includes(entry.step));
 }
 
-export function claimBody() {
-	return `Night Shift picked this up.\n\n${marker("claimed", { attempt: 1 })}`;
-}
+const CLAIM_TEXT = "Night Shift picked this up.";
 
 // Posts the "picked up" comment unless the ledger already shows this issue was finished or
 // claimed. The ledger is read again on every attempt: a failed post may still have gone through,
-// and a second claim comment would break the one-claim rule.
-export async function claimIssue({ github, login, number, retry }) {
+// and a second claim comment would break the one-claim rule. Every claim body is the same for
+// everyone, so the marker carries a token of this call: a claim with our token was saved by a try
+// of ours whose response was lost, and any other claim is somebody else's. Claims from before the
+// token have none, so they count as somebody else's.
+export async function claimIssue({ github, login, number, retry, log, token = randomUUID() }) {
 	return withRetry(
 		async () => {
 			const entries = readLedger(await github.listComments(number), { login });
 			if (isFinal(entries)) return { posted: false, entries };
-			if (entries.some((entry) => entry.step === "claimed")) return { posted: false, entries };
-			await github.createComment(number, claimBody());
+			const claims = entries.filter((entry) => entry.step === "claimed");
+			if (claims.some((entry) => entry.claim === token)) {
+				// Saved by an earlier try of this call, whose failure kept the log line from being written.
+				logStep(log, number, "claimed", { attempt: 1 });
+				return { posted: true, entries };
+			}
+			if (claims.length > 0) return { posted: false, entries };
+			await postStep({ github, log, number, step: "claimed", data: { attempt: 1, claim: token }, text: CLAIM_TEXT, retry: false });
 			return { posted: true, entries };
 		},
 		{ what: `claim issue ${number}`, ...retry },
