@@ -14,9 +14,10 @@ import { createReader, MAX_DIFF_BYTES } from "../src/reader.js";
 import { marker, readLedger } from "../src/ledger.js";
 import { createLog, createRedactor, overlapFor } from "../src/log.js";
 import { runTests as realRunTests, OUTPUT_TAIL_BYTES } from "../src/tests-runner.js";
-import { blockingCount, createRunner, planFromLedger } from "../src/runner.js";
+import { blockingCount, createRunner, giveUpReason, planFromLedger } from "../src/runner.js";
 import { createFakeGithub } from "./fakes/fake-github.js";
 import { createFakeSpriteEnv, createFakeSpriteStore, ProcessRestarted } from "./fakes/fake-sprite-env.js";
+import { chatReply, createScriptedGateway } from "./fakes/scripted-gateway.js";
 import { createFakeWorkspaceFactory } from "./fakes/fake-workspace.js";
 
 const BOT = "night-shift-bot";
@@ -1415,5 +1416,131 @@ test("a copy that cannot be opened or built again skips the fix round, and the f
 		assert.equal(last.interrupted, true);
 		assert.match(last.reason, /could not be opened or built again/);
 		assert.equal(world.coderCalls.length, 1);
+	});
+});
+
+test("a no-change attempt carries the coder's own words, redacted, on one line and cut to 300 characters", async () => {
+	await withWorld({}, async (world) => {
+		const said = `The issue contradicts the tests.\n\tIt asks for token sk-test-not-a-key-12345 cuts. ${"long ".repeat(100)}END`;
+		world.script.coder.push(async () => ({ ok: true, summary: said }));
+		await assert.rejects(() => world.boot().run({ number: 1 }), ProcessRestarted);
+		const lesson = world.ledger(1).at(-1).lesson;
+		assert.match(lesson, /^Attempt 1: the coding agent changed no file\. It said: The issue contradicts the tests\. It asks for token /);
+		assert.doesNotMatch(lesson, /\n|\t/);
+		assert.doesNotMatch(lesson, /sk-test-not-a-key/);
+		assert.doesNotMatch(lesson, /END/);
+		const spoken = lesson.slice(lesson.indexOf("It said: ") + "It said: ".length);
+		assert.ok(spoken.length > 0 && spoken.length <= 300);
+		assert.doesNotMatch(world.github.commentsOn(1).at(-1).body, /sk-test-not-a-key/);
+	});
+});
+
+test("a no-change attempt without a summary keeps the plain lesson", async () => {
+	await withWorld({}, async (world) => {
+		world.script.coder.push(async () => ({ ok: true, summary: "  \n " }));
+		await assert.rejects(() => world.boot().run({ number: 1 }), ProcessRestarted);
+		assert.equal(world.ledger(1).at(-1).lesson, "Attempt 1: the coding agent changed no file.");
+	});
+});
+
+test("the give-up reason is told from the failed attempts: no change, red tests, or a mix", async () => {
+	const gaveUpWith = async (steps) => {
+		let reason;
+		await withWorld({}, async (world) => {
+			for (const step of steps) {
+				if (step === "none") world.script.coder.push(async () => ({ ok: true, summary: "nothing to do" }));
+				else world.script.tests.push(red("failure"));
+			}
+			for (let i = 0; i < steps.length; i++) await assert.rejects(() => world.boot().run({ number: 1 }), ProcessRestarted);
+			assert.equal((await world.boot().run({ number: 1 })).status, "gave-up");
+			reason = world.ledger(1).at(-1).reason;
+			assert.match(world.github.commentsOn(1).at(-1).body, new RegExp(`^Night Shift gave up: ${reason.replace(/[.]/g, "\.")}`));
+			assert.match(world.github.commentsOn(1).at(-1).body, /What it learned:/);
+		});
+		return reason;
+	};
+	assert.equal(await gaveUpWith(["none", "none"]), "the coding agent changed no file in 2 attempts.");
+	assert.equal(await gaveUpWith(["red", "red"]), "2 attempts ended with red tests.");
+	assert.equal(await gaveUpWith(["red", "none"]), "2 attempts failed.");
+	assert.equal(await gaveUpWith(["none", "red"]), "2 attempts failed.");
+});
+
+test("giveUpReason counts only attempts, not failed fix rounds, and calls an unknown lesson a failure", () => {
+	const fail = (lesson, extra = {}) => ({ step: "attempt-failed", lesson, ...extra });
+	assert.equal(
+		giveUpReason([fail("Attempt 1: the coding agent changed no file. It said: x."), fail("Attempt 2: the fix", { phase: "fix" }), fail("Attempt 2: the coding agent changed no file.")], 2),
+		"the coding agent changed no file in 2 attempts.",
+	);
+	assert.equal(giveUpReason([fail("Attempt 1: `npm test` failed with exit code 1."), fail("Attempt 2: `npm test` timed out.")], 2), "2 attempts ended with red tests.");
+	assert.equal(giveUpReason([fail("Attempt 1: the coding agent ran out of time."), fail("Attempt 2: `npm test` timed out.")], 2), "2 attempts failed.");
+	assert.equal(giveUpReason([], 2), "2 attempts failed.");
+});
+
+// Two attempts that fail the same way, then the run that gives up. Returns the reason the ledger holds.
+async function giveUpAfter(options, arrange) {
+	let reason;
+	await withWorld(options, async (world) => {
+		arrange(world);
+		for (let i = 0; i < 2; i++) await assert.rejects(() => world.boot().run({ number: 1 }), ProcessRestarted);
+		assert.equal((await world.boot().run({ number: 1 })).status, "gave-up");
+		reason = world.ledger(1).at(-1).reason;
+		for (const failed of world.ledger(1).filter((e) => e.step === "attempt-failed")) assert.equal(typeof failed.kind, "string");
+	});
+	return reason;
+}
+
+test("two red attempts of a long test command still end in 'red tests', as the kind is saved before the lesson is cut", async () => {
+	const command = `node -e "${"x".repeat(640)}"`;
+	const repos = { default: { "src/app.js": "export const value = 1;\n", ".night-shift.json": JSON.stringify({ test: command }) } };
+	const reason = await giveUpAfter({ repos }, (world) => {
+		world.script.tests.push(red("failure"), red("failure"));
+	});
+	assert.equal(reason, "2 attempts ended with red tests.");
+});
+
+test("two tests that never started end in the generic reason, not in 'red tests'", async () => {
+	const reason = await giveUpAfter({}, (world) => {
+		const neverStarted = { exitCode: null, started: false, output: "could not start the tests: spawn ENOENT" };
+		world.script.tests.push(neverStarted, neverStarted);
+	});
+	assert.equal(reason, "2 attempts failed.");
+});
+
+test("giveUpReason trusts the kind an entry names, and reads an older entry from its lesson", () => {
+	const fail = (extra) => ({ step: "attempt-failed", lesson: "Attempt 1: something.", ...extra });
+	assert.equal(giveUpReason([fail({ kind: "red-tests" }), fail({ kind: "red-tests" })], 2), "2 attempts ended with red tests.");
+	assert.equal(giveUpReason([fail({ kind: "no-change" }), fail({ kind: "no-change" })], 2), "the coding agent changed no file in 2 attempts.");
+	assert.equal(giveUpReason([fail({ kind: "launch" }), fail({ kind: "launch" })], 2), "2 attempts failed.");
+	assert.equal(giveUpReason([fail({ kind: "red-tests" }), fail({ kind: "launch" })], 2), "2 attempts failed.");
+	assert.equal(giveUpReason([fail({ lesson: "Attempt 1: `npm test` failed with exit code 1." }), fail({ kind: "red-tests" })], 2), "2 attempts ended with red tests.");
+});
+
+test("giveUpReason does not count an older could-not-run lesson as red tests", () => {
+	const fail = (lesson) => ({ step: "attempt-failed", lesson });
+	assert.equal(giveUpReason([fail("Attempt 1: `npm test` could not run."), fail("Attempt 2: `npm test` could not run.")], 2), "2 attempts failed.");
+});
+
+test("the edit loop's explicit no-edit result gets the shared no-change lesson and the true give-up reason", async () => {
+	const gateway = createScriptedGateway([
+		chatReply({ files: [] }),
+		chatReply({ files: [] }),
+		chatReply({ files: [] }),
+		chatReply({ files: [] }),
+	]);
+	const models = createModelClient({ gateway, retryDelayMs: 0, sleep: async () => {} });
+	const adapter = createCoder({ coder: { kind: "edit-loop", model: "test/coder", family: "alpha" } }, { models });
+	const reason = await giveUpAfter({}, (world) => {
+		world.script.coder.push((task) => adapter.run(task), (task) => adapter.run(task));
+	});
+	assert.equal(reason, "the coding agent changed no file in 2 attempts.");
+	assert.equal(gateway.calls.length, 4);
+	await withWorld({}, async (world) => {
+		const again = createModelClient({ gateway: createScriptedGateway([chatReply({ files: [] }), chatReply({ files: [] })]), retryDelayMs: 0, sleep: async () => {} });
+		const coder = createCoder({ coder: { kind: "edit-loop", model: "test/coder", family: "alpha" } }, { models: again });
+		world.script.coder.push((task) => coder.run(task));
+		await assert.rejects(() => world.boot().run({ number: 1 }), ProcessRestarted);
+		const failed = world.ledger(1).at(-1);
+		assert.equal(failed.lesson, "Attempt 1: the coding agent changed no file. It said: The model changed no files.");
+		assert.equal(failed.kind, "no-change");
 	});
 });
