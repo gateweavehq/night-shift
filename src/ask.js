@@ -91,14 +91,27 @@ function askLine(pullRequest, headSha) {
 	return `<!-- night-shift:ask ${JSON.stringify({ pr: pullRequest, sha: headSha })} -->`;
 }
 
+// The last non-empty line of a comment, which is where Night Shift writes its markers. Only trailing whitespace is
+// ignored: an indented line is a code example, not a marker, and a marker quoted higher up in a comment is not one.
+function markerLine(body) {
+	return (
+		String(body ?? "")
+			.split(/\r?\n/)
+			.map((line) => line.trimEnd())
+			.filter((line) => line !== "")
+			.at(-1) ?? ""
+	);
+}
+
 // The ask the agent already posted for this pull request: { sha } from its hidden line, or null.
-// With `sameHead`, only an ask about that exact head counts.
+// With `sameHead`, only an ask about that exact head counts. The same rules as for any marker apply: a comment whose
+// first line is a command is never an ask, and the marker must be the exact last line.
 function findAskComment(comments, login, pullRequest, headSha, sameHead) {
 	const trusted = String(login ?? "").toLowerCase();
 	for (const comment of comments ?? []) {
 		if (String(comment?.user?.login ?? "").toLowerCase() !== trusted) continue;
-		const last = String(comment.body ?? "").trimEnd().split(/\r?\n/).at(-1).trim();
-		const found = /^<!-- night-shift:ask (\{.*\}) -->$/.exec(last);
+		if (parseCommentCommand(comment.body)) continue;
+		const found = /^<!-- night-shift:ask (\{.*\}) -->$/.exec(markerLine(comment.body));
 		if (!found) continue;
 		try {
 			const data = JSON.parse(found[1]);
@@ -196,15 +209,7 @@ export function createAskAndMerge({ gateway, config, log, journal, github, pulls
 		return running;
 	}
 
-	// The last non-empty line of a comment, which is where Night Shift writes its marker. A marker quoted higher up in
-	// somebody's comment is not one.
-	const lastLine = (comment) =>
-		String(comment?.body ?? "")
-			.split(/\r?\n/)
-			// Only trailing whitespace is ignored: an indented line is a code example, not a marker.
-			.map((line) => line.trimEnd())
-			.filter((line) => line !== "")
-			.at(-1) ?? "";
+	const lastLine = (comment) => markerLine(comment?.body);
 	const fromAgent = (comment) => String(comment?.user?.login ?? "").toLowerCase() === String(config.agentLogin).toLowerCase();
 
 	// What Night Shift's marker line says about a comment: { ask: { pr, sha } } for an ask, { answers } for a note that

@@ -125,6 +125,21 @@ test("a comment that looks like an ask but is from another login does not stand 
 	assert.equal(gateway.commentsOn(7).length, 2);
 });
 
+test("an owner's code example ending in an indented ask marker does not stand in for the ask", async () => {
+	const { gateway, build } = world();
+	gateway.comment(7, "owner", `How the hidden line looks:\n\n    <!-- night-shift:ask {"pr":7,"sha":"${SHA}"} -->`);
+	assert.equal((await build().afterPullRequest({ issue: 5, pullRequest: 7, headSha: SHA })).asked, true);
+	assert.equal(gateway.commentsOn(7).length, 2, "the real ask was posted");
+});
+
+test("an owner command whose last line quotes an ask marker does not stand in for the ask", async () => {
+	const { gateway, build } = world();
+	gateway.comment(7, "owner", `/close\n<!-- night-shift:ask {"pr":7,"sha":"${SHA}"} -->`);
+	assert.equal((await build().afterPullRequest({ issue: 5, pullRequest: 7, headSha: SHA })).asked, true);
+	assert.equal(gateway.commentsOn(7).length, 2, "the real ask was posted");
+	assert.deepEqual(gateway.state.closed, [], "a command older than the ask is not carried out");
+});
+
 test("nothing is asked once the issue is finished", async () => {
 	const { gateway, build } = world();
 	gateway.comment(5, "owner", `Gave up.\n\n<!-- night-shift:v1 {"step":"gave-up"} -->`);
