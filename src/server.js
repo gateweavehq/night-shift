@@ -70,7 +70,7 @@ export function createApp({ config, webhookSecret, gateway, log, onIssue = async
 
 	async function work(number) {
 		if (!(await confirmed(number))) return;
-		const { entries } = await claimIssue({ github, login: config.agentLogin, number, retry: { log, ...retry } });
+		const { entries } = await claimIssue({ github, login: config.agentLogin, number, retry: { log, ...retry }, log });
 		if (isFinal(entries)) return;
 		await onIssue({ number, entries });
 	}

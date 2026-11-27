@@ -272,6 +272,10 @@ npm test
 The tests use fakes only: no Sprite, no network, no keys. See `AGENTS.md` for the layout and the
 contracts between modules.
 
+## Author
+
+Yiğit Tanrıverdi ([@xgame92](https://github.com/xgame92))
+
 ## License
 
 MIT

@@ -391,6 +391,19 @@ test("a claim that was posted but answered with an error is found again, not pos
 	}
 });
 
+test("a claim saved by GitHub whose response was lost is logged once", async () => {
+	const t = await setup({ retry: fastRetry });
+	try {
+		t.fake.fail("POST", /comments$/, 503, { times: 1, commit: true });
+		await t.post("issues", labeled(5));
+		await t.app.queue.idle();
+		assert.equal(t.fake.commentsOn(5).length, 1);
+		assert.equal(t.logs.filter((line) => line.includes('"message":"ledger: claimed"')).length, 1);
+	} finally {
+		await t.stop();
+	}
+});
+
 test("a failure that will not pass is logged after the retries, and a 4xx is not retried", async () => {
 	const t = await setup({ retry: fastRetry });
 	try {
