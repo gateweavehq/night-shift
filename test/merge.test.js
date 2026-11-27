@@ -541,3 +541,24 @@ test("a log writer that throws never makes the merge or the decline post its rec
 		assert.equal(gateway.commentsOn(5).filter((c) => c.body.includes(`"step":"${step}"`)).length, 1);
 	}
 });
+
+test("a 503 after GitHub saved the merged or declined record is retried with the default delays, and logged once", async () => {
+	for (const [command, step] of [["/merge", "merged"], ["/close too thin", "declined"]]) {
+		const { gateway, build } = await asked();
+		const lines = [];
+		const log = { info: (message, fields) => lines.push({ message, ...fields }), warn() {}, error() {} };
+		const call = gateway.call;
+		let lost = true;
+		gateway.call = async (provider, method, route, body, ...rest) => {
+			const res = await call(provider, method, route, body, ...rest);
+			if (lost && method === "POST" && route.endsWith("/issues/5/comments") && String(body?.body).includes(`"step":"${step}"`)) {
+				lost = false;
+				return { status: 503, data: "lost" };
+			}
+			return res;
+		};
+		await build({ log }).onIssueComment(commentEvent(command));
+		assert.deepEqual(steps(gateway), ["asked", step]);
+		assert.equal(lines.filter((l) => l.message === `ledger: ${step}`).length, 1);
+	}
+});

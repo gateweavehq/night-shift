@@ -1293,3 +1293,25 @@ test("the green comment says how long the tests took, in milliseconds under a se
 		assert.match(comment.body, /The tests passed in 345 ms\./);
 	});
 });
+
+// Production gives the runner no retry option, so the default delays apply: this waits for the first one (a second).
+test("a 503 after GitHub saved the green comment is retried with the default delays, and logged once", async () => {
+	await withWorld({}, async (world) => {
+		const lines = [];
+		const log = createLog({ write: (line) => lines.push(JSON.parse(line)) });
+		const call = world.github.call;
+		let lost = true;
+		world.github.call = async (provider, method, route, body, ...rest) => {
+			const res = await call(provider, method, route, body, ...rest);
+			if (lost && method === "POST" && route.endsWith("/issues/1/comments") && String(body?.body).includes('"step":"green"')) {
+				lost = false;
+				return { status: 503, data: "lost" };
+			}
+			return res;
+		};
+		const result = await world.boot({ log, retry: undefined }).run({ number: 1 });
+		assert.equal(result.status, "pull-request");
+		assert.equal(world.ledger(1).filter((e) => e.step === "green").length, 1);
+		assert.equal(lines.filter((l) => l.message === "ledger: green").length, 1);
+	});
+});

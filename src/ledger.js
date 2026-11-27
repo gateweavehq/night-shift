@@ -1,6 +1,7 @@
 // The ledger: every state change is posted to the issue first, as a comment whose last line is
 // a hidden marker. GitHub outlives a Sprite restore, so the issue thread is the source of truth.
 
+import { randomUUID } from "node:crypto";
 import { withRetry } from "./github.js";
 
 export const STEPS = [
@@ -90,10 +91,11 @@ export function logStep(log, number, step, data = {}) {
 
 /**
  * Posts one ledger comment (the text, then the marker line), then logs the step once. This is the only
- * code that posts ledger comments. With `retry` ({ what, log, delays, sleep }) the post is retried on a
- * transient failure, and a retry first looks for the comment an earlier try already saved, so a lost
- * response never posts it twice. Without `retry` there is one try. The log line is written after the
- * post, outside the retry, and cannot throw.
+ * code that posts ledger comments. The post is retried on a transient failure with the default delays;
+ * `retry` ({ delays, sleep }) changes them, and `retry: false` means one try (for a caller that retries
+ * the whole read-then-post itself). A retry first looks for the comment an earlier try already saved, by
+ * its exact body, so a lost response never posts it twice. The log line is written after the post,
+ * outside the retry, and cannot throw.
  */
 export async function postStep({ github, log, login, number, step, data = {}, text, retry }) {
 	const body = `${text}\n\n${marker(step, data)}`;
@@ -106,7 +108,7 @@ export async function postStep({ github, log, login, number, step, data = {}, te
 		}
 		return github.createComment(number, body);
 	};
-	const created = retry ? await withRetry(post, { log, what: `post ${step}`, ...retry }) : await post(1);
+	const created = retry === false ? await post(1) : await withRetry(post, { log, what: `post ${step}`, ...retry });
 	logStep(log, number, step, data);
 	return created;
 }
@@ -117,28 +119,25 @@ export function isFinal(entries) {
 
 const CLAIM_TEXT = "Night Shift picked this up.";
 
-export function claimBody() {
-	return `${CLAIM_TEXT}\n\n${marker("claimed", { attempt: 1 })}`;
-}
-
 // Posts the "picked up" comment unless the ledger already shows this issue was finished or
 // claimed. The ledger is read again on every attempt: a failed post may still have gone through,
-// and a second claim comment would break the one-claim rule.
-export async function claimIssue({ github, login, number, retry, log }) {
-	let tried = false;
+// and a second claim comment would break the one-claim rule. Every claim body is the same for
+// everyone, so the marker carries a token of this call: a claim with our token was saved by a try
+// of ours whose response was lost, and any other claim is somebody else's. Claims from before the
+// token have none, so they count as somebody else's.
+export async function claimIssue({ github, login, number, retry, log, token = randomUUID() }) {
 	return withRetry(
 		async () => {
 			const entries = readLedger(await github.listComments(number), { login });
 			if (isFinal(entries)) return { posted: false, entries };
-			if (entries.some((entry) => entry.step === "claimed")) {
-				// A try of this call that failed may still have saved the claim: that claim has not been logged yet.
-				if (tried) logStep(log, number, "claimed", { attempt: 1 });
-				tried = false;
-				return { posted: false, entries };
+			const claims = entries.filter((entry) => entry.step === "claimed");
+			if (claims.some((entry) => entry.claim === token)) {
+				// Saved by an earlier try of this call, whose failure kept the log line from being written.
+				logStep(log, number, "claimed", { attempt: 1 });
+				return { posted: true, entries };
 			}
-			tried = true;
-			await postStep({ github, log, number, step: "claimed", data: { attempt: 1 }, text: CLAIM_TEXT });
-			tried = false;
+			if (claims.length > 0) return { posted: false, entries };
+			await postStep({ github, log, number, step: "claimed", data: { attempt: 1, claim: token }, text: CLAIM_TEXT, retry: false });
 			return { posted: true, entries };
 		},
 		{ what: `claim issue ${number}`, ...retry },

@@ -200,7 +200,7 @@ test("a log writer that throws never makes the ask post its record twice", async
 	assert.equal(gateway.commentsOn(7).length, 1);
 });
 
-test("a lost response to the record of the ask is found on the retry and logged once", async () => {
+test("a lost response to the record of the ask is found on the retry with the default delays (as in production) and logged once", async () => {
 	const { gateway, build } = world();
 	const lines = [];
 	const log = { info: (message, fields) => lines.push({ message, ...fields }), warn() {}, error() {} };
@@ -214,7 +214,7 @@ test("a lost response to the record of the ask is found on the retry and logged 
 		}
 		return res;
 	};
-	await build({ log, retry: { delays: [0], sleep: async () => {} } }).afterPullRequest({ issue: 5, pullRequest: 7, headSha: SHA, run, reader });
+	await build({ log }).afterPullRequest({ issue: 5, pullRequest: 7, headSha: SHA, run, reader });
 	assert.deepEqual(readLedger(gateway.commentsOn(5), { login: "owner" }).map((e) => e.step), ["asked"]);
 	assert.equal(lines.filter((l) => l.message === "ledger: asked").length, 1);
 });

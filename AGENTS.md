@@ -83,12 +83,19 @@ Every state change is posted to the issue first, as a comment whose last line is
 - Steps: `claimed`, `checkpoint`, `attempt-failed`, `green`, `review`, `fix-started`, `publishing`,
   `pull-request`, `asked`, and the final ones `merged`, `declined`, `gave-up`.
 - `postStep({ github, log, login, number, step, data, text, retry })` is the one code path that posts a ledger comment (the runner,
-  the claim, the ask and the merge all use it). With `retry` it retries the post, and a retry first looks for the comment an
-  earlier try saved. After the post, outside the retry, it writes one `log.info` line, `ledger: <step>`, with `issue`, `step`
-  and the short fields (`attempt`, `round`, `phase`, `checkpoint`, `durationMs`, `findings`, `blocking`, `pullRequest`). A log
-  that throws is ignored: logging is never retried and never undoes a post. The claim logs a claim its own retry found.
-  Lessons, output, summaries and finding text stay in the ledger. `formatDuration` in src/pr-body.js is the one place a
-  duration becomes text: whole milliseconds under a second ("345 ms"), then "12 s" and "1 min 5 s".
+  the claim, the ask and the merge all use it). The post is retried with backoff by default (an undefined `retry` means the
+  default delays, an object `{ delays, sleep }` changes them, and only `retry: false` means one try). A retry first looks for the
+  comment an earlier try saved, by its exact body, so a lost response never posts it twice. After the post, outside the retry,
+  it writes one `log.info` line, `ledger: <step>`, with `issue`, `step` and the short fields (`attempt`, `round`, `phase`,
+  `checkpoint`, `durationMs`, `findings`, `blocking`, `pullRequest`). A log that throws is ignored: logging is never retried and
+  never undoes a post. Lessons, output, summaries and finding text stay in the ledger.
+- `claimIssue` retries its whole read-then-post itself, so its post is `retry: false`. A claim body is the same for everyone, so
+  each call puts a random `claim` token in the marker: a claim with our token was saved by a try of ours whose response was
+  lost (logged once, `posted: true`); any other claim, including one from before the token, is somebody else's (no log,
+  `posted: false`).
+- Limit: if every try fails, the step may be on GitHub without a log line. The next start-up reconcile reads the ledger.
+- `formatDuration` in src/pr-body.js is the one place a duration becomes text: whole milliseconds under a second ("345 ms"),
+  then "12 s" and "1 min 5 s".
 
 ### `spriteEnv` (src/sprite.js)
 
