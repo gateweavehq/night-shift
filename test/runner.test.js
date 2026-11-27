@@ -1,14 +1,16 @@
 import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { main } from "../bin/night-shift.js";
+import { createCoder } from "../src/coder/index.js";
 import { commitAndOpenPullRequest } from "../src/commit.js";
 import { createJournal } from "../src/journal.js";
 import { marker, readLedger } from "../src/ledger.js";
-import { createLog } from "../src/log.js";
+import { createLog, createRedactor } from "../src/log.js";
 import { blockingCount, createRunner, planFromLedger } from "../src/runner.js";
 import { createFakeGithub } from "./fakes/fake-github.js";
 import { createFakeSpriteEnv, createFakeSpriteStore, ProcessRestarted } from "./fakes/fake-sprite-env.js";
@@ -145,7 +147,7 @@ function createWorld({ issues = { 1: { title: "Fix the value", body: "Make the v
 				let next = world.script.tests.shift() ?? green;
 				if (next instanceof Error) throw next;
 				if (typeof next === "function") next = await next(options);
-				return { source: "given", timedOut: false, cleanup: null, durationMs: 1200, ...next, command: options.command };
+				return { source: "given", timedOut: false, cleanup: null, started: true, durationMs: 1200, ...next, command: options.command };
 			},
 			commitAndOpenPullRequest: async (input) => {
 				events.push("commit");
@@ -533,6 +535,11 @@ test("the plan follows the ledger", () => {
 	const reviewed = [e("checkpoint", { attempt: 1, id: "v0" }), e("green", { attempt: 1, checkpoint: "v1" }), e("review", { attempt: 1, round: 1, findings: [], blocking: 3 })];
 	assert.equal(planFromLedger(reviewed, limits).current.fixStarted, false);
 	assert.equal(planFromLedger([...reviewed, e("fix-started", { attempt: 1 })], limits).current.fixStarted, true);
+	// A fix round that a restart cut short is told apart from one that failed.
+	const cut = [...reviewed, e("fix-started", { attempt: 1 }), e("attempt-failed", { attempt: 1, phase: "fix", interrupted: true })];
+	assert.equal(planFromLedger(cut, limits).current.fixInterrupted, true);
+	assert.equal(planFromLedger(cut, limits).current.fixFailed, true);
+	assert.equal(planFromLedger([...reviewed, e("attempt-failed", { attempt: 1, phase: "fix" })], limits).current.fixInterrupted, false);
 	// Blockers are counted from the number the ledger holds, not from the findings it kept.
 	assert.equal(blockingCount({ findings: [], blocking: 3 }), 3);
 	assert.equal(blockingCount({ findings: [{ severity: "blocking" }, { severity: "nit" }] }), 1);
@@ -735,13 +742,24 @@ test("a run that stopped inside the fix round goes back to the green work and do
 		assert.equal(steps(world).at(-1), "fix-started");
 
 		await assert.rejects(() => world.boot().run({ number: 1 }), ProcessRestarted);
-		assert.equal(world.ledger(1).at(-1).phase, "fix");
+		const interrupted = world.ledger(1).at(-1);
+		assert.equal(interrupted.phase, "fix");
+		assert.equal(interrupted.interrupted, true);
+		assert.equal(interrupted.lesson, undefined);
+		// Said as an interruption, not as a failure, on the issue and in the pull request.
+		const comment = world.github.commentsOn(1).at(-1).body.split("<!--")[0];
+		assert.match(comment, /Fix round of attempt 1 interrupted by a restart; findings left open\./);
+		assert.doesNotMatch(comment, /failed/);
 		assert.equal(world.events.at(-1), "restore v1");
+		await world.boot().recover();
+		assert.doesNotMatch(await world.journal().lessons(), /interrupted/);
 
 		await world.boot().run({ number: 1 });
 		assert.equal(world.coderCalls.length, 2);
 		assert.equal(world.github.state.blobs[0].toString("utf8"), "export const value = 1.5;\n");
 		assert.match(world.github.state.pulls[0].body, /\(open\)/);
+		assert.match(world.github.state.pulls[0].body, /Fix round interrupted by a restart; findings left open\./);
+		assert.doesNotMatch(world.github.state.pulls[0].body, /fix attempted/);
 	});
 });
 
@@ -755,11 +773,14 @@ test("a fix round that cannot reopen the working copy is skipped, and the findin
 		await writeFile(path.join(world.issueDir(1), "work", "src", "app.js"), "export const value = -1;\n");
 		await assert.rejects(() => world.boot().run({ number: 1 }), ProcessRestarted);
 		assert.equal(world.ledger(1).at(-1).phase, "fix");
-		assert.match(world.ledger(1).at(-1).lesson, /no longer matched/);
+		assert.equal(world.ledger(1).at(-1).interrupted, true);
+		assert.match(world.ledger(1).at(-1).reason, /no longer matched/);
+		assert.match(world.github.commentsOn(1).at(-1).body, /Fix round of attempt 1 interrupted by a restart; findings left open\./);
 		await world.boot().run({ number: 1 });
 		assert.equal(world.coderCalls.length, 1);
 		assert.equal(world.github.state.blobs[0].toString("utf8"), "export const value = 1.5;\n");
 		assert.match(world.github.state.pulls[0].body, /\(open\)/);
+		assert.match(world.github.state.pulls[0].body, /Fix round interrupted by a restart; findings left open\./);
 	});
 });
 
@@ -818,15 +839,23 @@ test("a job waits for start-up recovery, so it reads a complete journal", async 
 	});
 });
 
-test("a test run that timed out has started its command, and one that never started has not", async () => {
+test("a command that started is recorded whatever ended it, and one that never started is not", async () => {
 	await withWorld({}, async (world) => {
-		world.script.tests.push({ exitCode: null, timedOut: true, output: "timed out after 60000 ms" });
+		world.script.tests.push({ exitCode: null, timedOut: true, started: true, output: "timed out after 60000 ms" });
 		await assert.rejects(() => world.boot().run({ number: 1 }), ProcessRestarted);
 		assert.equal(world.ledger(1).at(-1).testCommand, "npm test");
 		assert.match(world.ledger(1).at(-1).lesson, /timed out/);
 	});
 	await withWorld({}, async (world) => {
-		world.script.tests.push({ exitCode: null, timedOut: false, output: "could not start the tests: spawn failed" });
+		// The child was created and then died on a signal: no exit code and no timeout, but the command ran.
+		world.script.tests.push({ exitCode: null, timedOut: false, started: true, output: "" });
+		await assert.rejects(() => world.boot().run({ number: 1 }), ProcessRestarted);
+		assert.equal(world.ledger(1).at(-1).testCommand, "npm test");
+		await world.boot().recover();
+		assert.equal(await world.journal().testCommand(), "npm test");
+	});
+	await withWorld({}, async (world) => {
+		world.script.tests.push({ exitCode: null, timedOut: false, started: false, output: "could not start the tests: spawn failed" });
 		await assert.rejects(() => world.boot().run({ number: 1 }), ProcessRestarted);
 		assert.equal(world.ledger(1).at(-1).testCommand, undefined);
 	});
@@ -878,5 +907,111 @@ test("a test command with a key-shaped value stays off the ledger and out of the
 		assert.equal(world.ledger(1).some((e) => e.testCommand !== undefined), false);
 		assert.doesNotMatch(publicText(world), /sk-/);
 		assert.doesNotMatch(world.github.state.pulls[0].body, /sk-/);
+	});
+});
+
+// ---- the second re-check ----
+
+const workFile = (world) => path.join(world.issueDir(1), "work", "src", "app.js");
+
+test("a write to the working copy after the check reaches neither the reader nor the pull request, in both rounds", async () => {
+	// No blocking finding: one round. The copy changes once the green checkpoint and its comment are done.
+	await withWorld({}, async (world) => {
+		world.github.state.onComment = (step) => {
+			world.events.push(`comment:${step}`);
+			if (step === "green") writeFileSync(workFile(world), "export const value = 777;\n");
+		};
+		await world.boot().run({ number: 1 });
+		assert.match(world.readerCalls[0].diff, /value = 2;/);
+		assert.doesNotMatch(world.readerCalls[0].diff, /777/);
+		assert.equal(world.github.state.blobs[0].toString("utf8"), "export const value = 2;\n");
+	});
+	// Two rounds: the first change is read as it was saved, and the fixed change is published as it was saved.
+	await withWorld({}, async (world) => {
+		world.script.reviews.push(blocking);
+		world.script.coder.push(writes("export const value = 1.5;\n"), writes("export const value = 2;\n"));
+		world.github.state.onComment = (step, comment) => {
+			world.events.push(`comment:${step}`);
+			if (step === "green") writeFileSync(workFile(world), "export const value = 777;\n");
+			if (step === "review" && comment.body.includes('"round":2')) writeFileSync(workFile(world), "export const value = 888;\n");
+		};
+		await world.boot().run({ number: 1 });
+		assert.match(world.readerCalls[0].diff, /value = 1\.5;/);
+		assert.doesNotMatch(world.readerCalls[0].diff, /777/);
+		assert.equal(world.github.state.blobs.length, 1);
+		assert.equal(world.github.state.blobs[0].toString("utf8"), "export const value = 2;\n");
+		assert.doesNotMatch(world.github.state.pulls[0].body, /888|777/);
+	});
+});
+
+// ---- redaction before the first cut, through the real adapter ----
+
+const SECRET = "whsec-test-not-a-secret-R5Tn8Vc3Jm";
+const KEY = "sk-test-not-a-key-Q7Zk9Xw2Lp4Rt8Vb";
+const KEY_TAIL = "Q7Zk9Xw2Lp4Rt8Vb";
+const pieces = (text) => Array.from({ length: text.length - 5 }, (_, i) => text.slice(i, i + 6));
+const leaks = (text) => [...pieces(KEY_TAIL), ...pieces("R5Tn8Vc3Jm")].some((piece) => String(text).includes(piece));
+// The last 2000 characters of this begin inside the key.
+const straddling = `${"a".repeat(4)} ${KEY} ${"z".repeat(1978)}`;
+
+// A `claude` that changes the file in its working directory and says `reply` (or fails with `stderr`).
+function fakeClaude({ result, stderr = "", code = 0, value = "export const value = 2;" }) {
+	return (command, args, options) => {
+		const child = new EventEmitter();
+		child.stdout = new EventEmitter();
+		child.stderr = new EventEmitter();
+		setImmediate(() => {
+			if (code === 0) writeFileSync(path.join(options.cwd, "src", "app.js"), `${value}\n`);
+			child.stdout.emit("data", code === 0 ? JSON.stringify({ result }) : "");
+			child.stderr.emit("data", stderr);
+			child.emit("close", code, null);
+		});
+		return child;
+	};
+}
+
+test("a key or the webhook secret that straddles the first cut reaches no pull request body and no ledger comment", async () => {
+	const redact = createRedactor({ secrets: [SECRET] });
+	const coderFor = (spawn) =>
+		createCoder({ coder: { kind: "claude-code", model: "m", family: "alpha" } }, { baseUrl: "http://gateway.test", parentEnv: {}, redact, spawn });
+
+	// A green run: the coder's summary goes into the pull request body.
+	await withWorld({}, async (world) => {
+		world.script.reviews.push({
+			findings: [{ rank: 1, severity: "nit", file: "src/app.js", line: 1, claim: `${"c".repeat(380)} ${SECRET} ${"d".repeat(40)}`, evidence: "e", fix: "f" }],
+			notChecked: "runtime behaviour",
+		});
+		const runner = world.boot({ coder: coderFor(fakeClaude({ result: `${straddling} ${SECRET}` })), redact });
+		await runner.run({ number: 1 });
+		assert.equal(world.github.state.pulls.length, 1);
+		assert.match(world.github.state.pulls[0].body, /\[redacted\]/);
+		assert.equal(leaks(world.github.state.pulls[0].body), false);
+		assert.equal(leaks(publicText(world)), false);
+		assert.equal(world.github.state.pulls[0].body.includes("whsec"), false);
+		assert.equal(publicText(world).includes("whsec"), false);
+		assert.equal(world.github.state.commits.some((c) => leaks(c.message)), false);
+	});
+
+	// A coder that fails: its error output goes into the lesson on the issue.
+	await withWorld({}, async (world) => {
+		const runner = world.boot({ coder: coderFor(fakeClaude({ stderr: `${straddling} ${SECRET}`, code: 1 })), redact });
+		await assert.rejects(() => runner.run({ number: 1 }), ProcessRestarted);
+		const failed = world.ledger(1).at(-1);
+		assert.equal(failed.step, "attempt-failed");
+		assert.match(failed.lesson, /\[redacted\]/);
+		assert.equal(leaks(JSON.stringify(failed)), false);
+		assert.equal(leaks(publicText(world)), false);
+		assert.equal(publicText(world).includes("whsec"), false);
+	});
+
+	// The reader's own text, cut at the runner: a webhook secret that the key shapes alone would not catch.
+	await withWorld({}, async (world) => {
+		world.script.reviews.push({
+			findings: [{ rank: 1, severity: "nit", file: "src/app.js", line: 1, claim: `${"c".repeat(396)} ${SECRET}`, evidence: "e", fix: "f" }],
+			notChecked: `${"n".repeat(590)} ${SECRET}`,
+		});
+		await world.boot({ redact }).run({ number: 1 });
+		assert.equal(publicText(world).includes("R5Tn8Vc3"), false);
+		assert.equal(world.github.state.pulls[0].body.includes("R5Tn8Vc3"), false);
 	});
 });

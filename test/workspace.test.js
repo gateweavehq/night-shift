@@ -382,3 +382,51 @@ test("a later process opens the same working copy again with the two saved commi
 		assert.throws(() => openWorkspace({ dir }), /needs its directory and its baseline commit/);
 	});
 });
+
+test("diffOf shows the files it is given, whatever the working copy holds now, and leaves the copy and its index alone", async () => {
+	const { gateway } = fakeGitHub(sample);
+	await withDir(async (dir) => {
+		const ws = await createWorkspace({ gateway, repo: REPO, dir });
+		await writeFile(path.join(dir, "src", "index.js"), "export const one = 1;\r\nexport const two = 3;\r\n");
+		await writeFile(path.join(dir, "NEW.md"), "new file\n");
+		await rm(path.join(dir, "docs", "old.md"));
+		const saved = await ws.changedFiles();
+
+		// The copy changes after the files were read: a new value, another new file, the deleted file is back.
+		await writeFile(path.join(dir, "src", "index.js"), "LATE WRITE\n");
+		await writeFile(path.join(dir, "LATE.md"), "late\n");
+		await writeFile(path.join(dir, "docs", "old.md"), "old\n");
+		const indexBefore = (await defaultRunGit(["ls-files", "--stage"], { cwd: dir })).toString();
+
+		const diff = await ws.diffOf(saved);
+		assert.match(diff, /^\+export const two = 3;/m);
+		assert.match(diff, /^-export const two = 2;/m);
+		assert.match(diff, /^diff --git a\/NEW\.md b\/NEW\.md$/m);
+		assert.match(diff, /^deleted file mode/m);
+		assert.doesNotMatch(diff, /LATE/);
+		assert.equal(await ws.diffOf([]), "");
+
+		// The real index was not touched, and no scratch index is left behind.
+		assert.equal((await defaultRunGit(["ls-files", "--stage"], { cwd: dir })).toString(), indexBefore);
+		assert.deepEqual((await readdir(path.join(dir, ".git"))).filter((name) => name.includes("night-shift-diff")), []);
+		// The live diff does see the late write, which is why the reader must not use it.
+		assert.match(await ws.diff(), /LATE/);
+	});
+});
+
+test("diffOf keeps modes and binary content", async () => {
+	const { gateway } = fakeGitHub(sample);
+	await withDir(async (dir) => {
+		const ws = await createWorkspace({ gateway, repo: REPO, dir });
+		await writeFile(path.join(dir, "bin", "run.sh"), "#!/bin/sh\necho changed\n");
+		await writeFile(path.join(dir, "data", "blob.bin"), Buffer.from([9, 8, 7, 0]));
+		const saved = await ws.changedFiles();
+		await writeFile(path.join(dir, "bin", "run.sh"), "late\n");
+		const diff = await ws.diffOf(saved);
+		assert.match(diff, /^\+echo changed$/m);
+		assert.match(diff, /data\/blob\.bin/);
+		assert.doesNotMatch(diff, /late/);
+		// The mode of the saved file is the one in the index, executable on a git that tracks it.
+		assert.doesNotMatch(diff, /old mode|new mode/);
+	});
+});

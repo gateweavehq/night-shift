@@ -2,6 +2,7 @@
 // process. createCoder picks the adapter named in config.coder.kind.
 import { spawn as nodeSpawn } from "node:child_process";
 import { homedir } from "node:os";
+import { redactKeyShapes } from "../log.js";
 import { createClaudeCodeCoder } from "./claude-code.js";
 import { createCodexCoder } from "./codex.js";
 import { createEditLoopCoder } from "./edit-loop.js";
@@ -226,16 +227,17 @@ export function tail(text, max = 2000) {
 /**
  * @param {{ coder: { kind: string, model: string } }} config
  * @param {object} [deps] `baseUrl` is the model gateway's base URL for Claude Code; `models` is the
- *   client from src/models.js for the edit loop; `spawn`, `parentEnv`, `wallClockMs`, `platform` and `taskkill` are for tests.
+ *   client from src/models.js for the edit loop; `redact` cleans every summary and failure detail before it is cut to length
+ *   (the webhook secret and key shapes; it defaults to key shapes only); `spawn`, `parentEnv`, `wallClockMs`, `platform` and `taskkill` are for tests.
  * @returns {{ kind: string, family: string, run: (task: object) => Promise<object> }}
  */
 export function createCoder(config, deps = {}) {
 	const { kind, model, family } = config.coder;
-	const options = { model, wallClockMs: deps.wallClockMs, spawn: deps.spawn, parentEnv: deps.parentEnv, platform: deps.platform, taskkill: deps.taskkill };
+	const options = { model, wallClockMs: deps.wallClockMs, spawn: deps.spawn, parentEnv: deps.parentEnv, platform: deps.platform, taskkill: deps.taskkill, redact: deps.redact ?? redactKeyShapes };
 	let adapter;
 	if (kind === "claude-code") adapter = createClaudeCodeCoder({ ...options, baseUrl: deps.baseUrl, maxTurns: deps.maxTurns, command: deps.command });
 	else if (kind === "codex") adapter = createCodexCoder({ ...options, env: deps.env, command: deps.command });
-	else if (kind === "edit-loop") adapter = createEditLoopCoder({ models: deps.models, model });
+	else if (kind === "edit-loop") adapter = createEditLoopCoder({ models: deps.models, model, redact: options.redact });
 	else throw new Error(`unknown coder kind "${kind}"`);
 	return {
 		kind,

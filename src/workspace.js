@@ -2,7 +2,7 @@
 // forwards the GitHub REST API. A local baseline commit lets `git diff` show what the coder did.
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmod, mkdir, readdir, symlink, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 
 export const MAX_FILES = 2000;
@@ -19,13 +19,13 @@ export class WorkspaceError extends Error {
 	}
 }
 
-/** Runs git and resolves with its stdout. `input` goes to stdin. */
-export function defaultRunGit(args, { cwd, input } = {}) {
+/** Runs git and resolves with its stdout. `input` goes to stdin, `env` is added to the environment. */
+export function defaultRunGit(args, { cwd, input, env } = {}) {
 	return new Promise((resolve, reject) => {
 		const child = execFile(
 			"git",
 			args,
-			{ cwd, encoding: "buffer", maxBuffer: 256 * 1024 * 1024, windowsHide: true },
+			{ cwd, encoding: "buffer", maxBuffer: 256 * 1024 * 1024, windowsHide: true, ...(env ? { env: { ...process.env, ...env } } : {}) },
 			(error, stdout, stderr) => {
 				if (error) {
 					const detail = Buffer.from(stderr ?? "").toString("utf8").trim().slice(-500);
@@ -76,7 +76,7 @@ async function mapLimit(items, limit, fn) {
 }
 
 /**
- * The handle on a working copy that already exists: `{ dir, baseSha, commitSha, changedFiles, diff }`.
+ * The handle on a working copy that already exists: `{ dir, baseSha, commitSha, changedFiles, diff, diffOf }`.
  * `createWorkspace` returns one. A later process opens the same directory again with the two SHAs it
  * saved: `baseSha` is the local baseline commit, `commitSha` the GitHub commit the copy was built from.
  *
@@ -135,7 +135,32 @@ export function openWorkspace({ dir, baseSha, commitSha, runGit = defaultRunGit 
 		return (await git(["diff", "--cached", "--no-renames", "--no-ext-diff", "--no-color", baseSha])).toString("utf8");
 	}
 
-	return { dir: root, baseSha, commitSha, changedFiles, diff };
+	// The unified diff of a list of changed files that was read earlier (and saved), without looking at the
+	// working copy at all. The files are written into a scratch index of their own: the baseline tree, then
+	// each file as it was given. Neither the working tree nor the real index takes part, so a write to the
+	// copy after the files were read cannot change what this returns.
+	async function diffOf(files) {
+		const scratch = path.join(root, ".git", `night-shift-diff-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}.index`);
+		const env = { GIT_INDEX_FILE: scratch };
+		try {
+			await git(["read-tree", baseSha], { env });
+			const lines = [];
+			for (const file of files) {
+				if (file.status === "deleted" || file.content === null || file.content === undefined) {
+					lines.push(`0 ${"0".repeat(40)}\t${file.path}\0`);
+					continue;
+				}
+				const sha = (await git(["hash-object", "-w", "--no-filters", "--stdin"], { input: file.content, env })).toString("utf8").trim();
+				lines.push(`${file.mode} ${sha}\t${file.path}\0`);
+			}
+			if (lines.length > 0) await git(["update-index", "--add", "--remove", "-z", "--index-info"], { input: lines.join(""), env });
+			return (await git(["diff", "--cached", "--no-renames", "--no-ext-diff", "--no-color", baseSha], { env })).toString("utf8");
+		} finally {
+			await rm(scratch, { force: true });
+		}
+	}
+
+	return { dir: root, baseSha, commitSha, changedFiles, diff, diffOf };
 }
 
 /**

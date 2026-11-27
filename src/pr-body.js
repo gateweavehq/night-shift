@@ -74,8 +74,9 @@ function renderFinding(finding) {
  * @param {Array<{ path: string, status: string }>} input.files
  * @param {{ command: string, passed: boolean, durationMs: number, attempts: number, checkpoints: string[] }} input.run
  * @param {{ findings: object[], notChecked: string }} input.reader findings as src/reader.js returns them
+ * @param {boolean} [input.fixInterrupted] a restart cut the fix round short, so the findings are left open
  */
-export function renderPullRequestBody({ issueNumber, summary, files, run, reader }) {
+export function renderPullRequestBody({ issueNumber, summary, files, run, reader, fixInterrupted = false }) {
 	const changed = files.map((file) => `- ${line(file.status, 40)} ${code(file.path)}`);
 	const checkpoints = run.checkpoints?.length ? run.checkpoints.map(code).join(", ") : "none";
 	const findings = reader.findings.length > 0 ? reader.findings.map(renderFinding) : ["The second reader listed no problems."];
@@ -96,6 +97,7 @@ export function renderPullRequestBody({ issueNumber, summary, files, run, reader
 		`- Duration: ${formatDuration(run.durationMs)}`,
 		`- Attempts: ${Number.isInteger(run.attempts) ? run.attempts : line(run.attempts, 10)}`,
 		`- Checkpoints: ${checkpoints}`,
+		...(fixInterrupted ? ["- Fix round interrupted by a restart; findings left open."] : []),
 		"",
 		"## Second reader's findings (not an approval)",
 		"",

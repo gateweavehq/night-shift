@@ -180,7 +180,9 @@ export function defaultKillTree(child, { platform = process.platform, spawn = no
  * Runs the repository's tests. Resolves with the exit code, the duration and the last 2 KB of
  * output. After a timeout `exitCode` is null and `timedOut` is true, and `cleanup` says whether the
  * process tree was confirmed stopped: `{ confirmed: true }`, or `{ confirmed: false, detail }`, in
- * which case the output also says so. Without a timeout `cleanup` is null.
+ * which case the output also says so. Without a timeout `cleanup` is null. `started` is true once the
+ * child process was created (its "spawn" event), whatever came after: a signal, a timeout or a bad exit.
+ * A command that never started has `started: false`.
  *
  * @param {object} options
  * @param {string} options.dir
@@ -192,6 +194,7 @@ export function defaultKillTree(child, { platform = process.platform, spawn = no
  *   stops the tree. A result of `{ confirmed: false }`, or a throw, is reported as a cleanup failure.
  * @param {number} [options.graceMs] how long to wait for the child to close after the kill
  * @param {() => number} [options.now] milliseconds
+ * @param {(text: string) => string} [options.redact] cleans the output before it is cut to its last 2 KB
  * @param {NodeJS.ProcessEnv} [options.env]
  */
 export async function runTests({
@@ -204,6 +207,7 @@ export async function runTests({
 	graceMs = KILL_GRACE_MS,
 	now = Date.now,
 	env = process.env,
+	redact = (text) => text,
 }) {
 	const chosen = command ? { command, source: "given" } : await chooseTestCommand({ dir, journal });
 	const startedAt = now();
@@ -214,6 +218,7 @@ export async function runTests({
 		let settled = false;
 		let closed = false;
 		let cleanup = null;
+		let started = false;
 		let timer;
 		let onClosed = () => {};
 
@@ -226,13 +231,15 @@ export async function runTests({
 				extra = `timed out after ${timeoutMs} ms`;
 				if (cleanup && !cleanup.confirmed) extra += `\ncould not confirm that the test processes ended: ${cleanup.detail}`;
 			}
-			let output = tail.toString("utf8").replace(/^�+/, "");
+			// Redacted before the cut below, so the cut cannot leave a piece of a key behind.
+			let output = redact(tail.toString("utf8").replace(/^�+/, ""));
 			if (extra) output = `${output}${output.endsWith("\n") || output === "" ? "" : "\n"}${extra}`;
 			resolve({
 				command: chosen.command,
 				source: chosen.source,
 				exitCode,
 				timedOut,
+				started,
 				cleanup,
 				durationMs: Math.max(0, now() - startedAt),
 				output: Buffer.from(output, "utf8").subarray(-OUTPUT_TAIL_BYTES).toString("utf8").replace(/^�+/, ""),
@@ -253,6 +260,9 @@ export async function runTests({
 		}
 		child.stdout?.on("data", collect);
 		child.stderr?.on("data", collect);
+		child.on("spawn", () => {
+			started = true;
+		});
 		child.on("error", (error) => {
 			if (!timedOut) finish(null, `could not start the tests: ${error.message}`);
 		});

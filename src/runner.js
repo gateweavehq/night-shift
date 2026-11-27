@@ -18,7 +18,7 @@ import path from "node:path";
 import { commitAndOpenPullRequest as defaultCommit } from "./commit.js";
 import { createGithub, withRetry } from "./github.js";
 import { isFinal, marker, readLedger } from "./ledger.js";
-import { hasKeyShape, redactKeyShapes } from "./log.js";
+import { redactKeyShapes } from "./log.js";
 import { renderPullRequestBody } from "./pr-body.js";
 import { assertFamilies } from "./reader.js";
 import { chooseTestCommand, NoTestCommandError, OUTPUT_TAIL_BYTES, runTests as defaultRunTests } from "./tests-runner.js";
@@ -49,9 +49,6 @@ function headBytes(text, limit) {
 }
 
 const oneLine = (text) => String(text ?? "").replace(/\s+/g, " ").trim();
-
-// Anything that reaches a public issue passes here first.
-const safe = (text) => redactKeyShapes(String(text ?? ""));
 
 // A code fence that the text inside cannot close.
 function fenced(text) {
@@ -84,11 +81,14 @@ export function planFromLedger(entries, { maxAttempts }) {
 	let asked = false;
 	for (const entry of entries) {
 		if (entry.step === "checkpoint") {
-			current = { attempt: entry.attempt, checkpoint: entry.id, green: null, review: null, fixStarted: false, fixFailed: false, fixed: false };
+			current = { attempt: entry.attempt, checkpoint: entry.id, green: null, review: null, fixStarted: false, fixFailed: false, fixInterrupted: false, fixed: false };
 		} else if (entry.step === "attempt-failed") {
 			// A failed fix round does not use up an attempt: the green work is kept.
 			if (entry.phase === "fix") {
-				if (current) current.fixFailed = true;
+				if (current) {
+					current.fixFailed = true;
+					if (entry.interrupted === true) current.fixInterrupted = true;
+				}
 			} else {
 				failedAttempts++;
 				current = null;
@@ -201,7 +201,7 @@ async function loadSnapshot(dir) {
 // What goes into the ledger about a finding: enough to write the pull request body and the fix prompt
 // later. Every text is redacted before it is cut, so a cut cannot leave half a key behind. Blocking
 // findings are kept first, so the cap never drops one, and the reader's order is kept.
-function compactFindings(findings) {
+function compactFindings(findings, safe) {
 	const clean = findings.map((f, index) => ({
 		index,
 		blocking: f.severity === "blocking",
@@ -236,8 +236,9 @@ function changedPaths(before, after) {
 	return [...out].sort();
 }
 
-// The command has started when it ran to an exit code or was still running when the timeout hit.
-const startedCommand = (result) => result.timedOut === true || result.exitCode !== null;
+// The test runner says whether the child process was created. A child that was created and then died on a
+// signal, or timed out, has still run the command.
+const startedCommand = (result) => result.started === true;
 
 /**
  * @param {object} deps
@@ -251,6 +252,8 @@ const startedCommand = (result) => result.timedOut === true || result.exitCode !
  * @param {string} deps.dataDir where the working copies and saved changes live; it must be on the
  *   disk a checkpoint covers
  * @param {{ afterPullRequest?: Function, onIssueComment?: Function }} [deps.hooks] see AGENTS.md
+ * @param {(text: string) => string} [deps.redact] cleans every text that reaches the ledger or a pull request, before
+ *   it is cut to length: the webhook secret and key shapes (from `createRedactor` in src/log.js). Key shapes only by default.
  * @param {object} [deps.retry] `{ delays, sleep }` for GitHub calls
  * @param {number} [deps.heartbeatMs]
  * @param {string} [deps.heartbeatExpire]
@@ -267,6 +270,7 @@ export function createRunner({
 	log,
 	dataDir,
 	hooks = {},
+	redact = redactKeyShapes,
 	retry,
 	heartbeatMs = 60_000,
 	heartbeatExpire = "5m",
@@ -279,6 +283,8 @@ export function createRunner({
 	for (const [name, value] of Object.entries({ gateway, spriteEnv, coder, reader, journal, log, dataDir })) {
 		if (!value) throw new TypeError(`createRunner needs ${name}`);
 	}
+	// Anything that reaches a public issue passes here first.
+	const safe = (text) => redact(String(text ?? ""));
 	const resolvedHooks = { afterPullRequest: hooks.afterPullRequest ?? noop, onIssueComment: hooks.onIssueComment ?? noop };
 	const github = createGithub({ gateway, repo: config.repo });
 	const limits = { maxAttempts: 2, coderMinutes: 15, testMinutes: 10, ...config.limits };
@@ -373,16 +379,25 @@ export function createRunner({
 
 		// Order matters: the marker first (it is on the disk the restore rolls back), then the ledger, then the
 		// restore as the last call. A restore that fails leaves the marker, and the next run does it again.
-		async function failAttempt({ attempt, checkpoint, phase, lesson, output = "", testCommand }) {
-			const cleanLesson = headBytes(oneLine(safe(lesson)), LESSON_BYTES);
+		//
+		// `interrupted` is a fix round that a restart cut short. It is not a failure and teaches nothing, so it
+		// carries a reason instead of a lesson, and the journal never sees it.
+		async function failAttempt({ attempt, checkpoint, phase, lesson, output = "", testCommand, interrupted = false, reason = "" }) {
+			const cleanLesson = interrupted ? "" : headBytes(oneLine(safe(lesson)), LESSON_BYTES);
+			const cleanReason = headBytes(oneLine(safe(reason)), LESSON_BYTES);
 			const cleanOutput = tailBytes(safe(output), OUTPUT_TAIL_BYTES);
 			const what = phase === "fix" ? `The fix round of attempt ${attempt}` : `Attempt ${attempt} of ${limits.maxAttempts}`;
-			const text = [
-				`${what} failed. Night Shift is going back to checkpoint ${checkpoint}.`,
-				"",
-				`Lesson: ${cleanLesson}`,
-				...(cleanOutput === "" ? [] : ["", "Last output:", "", fenced(cleanOutput)]),
-			].join("\n");
+			const text = interrupted
+				? [
+						`Fix round of attempt ${attempt} interrupted by a restart; findings left open. Night Shift is going back to checkpoint ${checkpoint}.`,
+						...(cleanReason === "" ? [] : ["", `Reason: ${cleanReason}`]),
+					].join("\n")
+				: [
+						`${what} failed. Night Shift is going back to checkpoint ${checkpoint}.`,
+						"",
+						`Lesson: ${cleanLesson}`,
+						...(cleanOutput === "" ? [] : ["", "Last output:", "", fenced(cleanOutput)]),
+					].join("\n");
 			await writeRollback({ issue: number, checkpoint });
 			await post(
 				number,
@@ -391,7 +406,7 @@ export function createRunner({
 					attempt,
 					...(phase ? { phase } : {}),
 					checkpoint,
-					lesson: cleanLesson,
+					...(interrupted ? { interrupted: true, reason: cleanReason } : { lesson: cleanLesson }),
 					output: cleanOutput,
 					...(testCommand ? { testCommand } : {}),
 				},
@@ -462,6 +477,7 @@ export function createRunner({
 					checkpoints: [current.checkpoint, current.green.checkpoint],
 				},
 				reader: { findings, notChecked: review.notChecked },
+				fixInterrupted: current.fixInterrupted === true,
 			});
 			// Every commit a run put on the branch, so the branch is recognised as ours. A commit is written to the
 			// ledger before the branch points at it: if the pull request call fails after that, the next run can still
@@ -511,7 +527,7 @@ export function createRunner({
 		// `before` is the verified change. Whatever is saved and reviewed afterwards is that list, not a new read.
 		async function testChange(workspace, command, before) {
 			await heartbeat.beat();
-			const result = await runTests({ dir: workspace.dir, command, timeoutMs: testTimeoutMs });
+			const result = await runTests({ dir: workspace.dir, command, timeoutMs: testTimeoutMs, redact: safe });
 			await heartbeat.beat();
 			const touched = result.exitCode === 0 ? changedPaths(before, await workspace.changedFiles()) : [];
 			return { ...result, command, touched };
@@ -581,7 +597,8 @@ export function createRunner({
 					attempt: current.attempt,
 					checkpoint: current.green.checkpoint,
 					phase: "fix",
-					lesson: `Attempt ${current.attempt}: the run stopped before the fix round began and ${why}, so the fix round was skipped.`,
+					interrupted: true,
+					reason: `the run stopped before the fix round began and ${why}, so the fix round was skipped`,
 				});
 			}
 			return fixRound({
@@ -608,7 +625,8 @@ export function createRunner({
 					attempt: current.attempt,
 					checkpoint: current.green.checkpoint,
 					phase: "fix",
-					lesson: `Attempt ${current.attempt}: the run stopped during the fix round, so its changes were undone.`,
+					interrupted: true,
+					reason: "the run stopped during the fix round, so its changes were undone",
 				});
 			}
 			return failAttempt({
@@ -638,7 +656,7 @@ export function createRunner({
 			throw error;
 		}
 		// A command with a key-shaped value stays off the ledger: it is chosen again from the repository next time.
-		const learned = chosen.source === "journal" || hasKeyShape(chosen.command) ? {} : { testCommand: chosen.command };
+		const learned = chosen.source === "journal" || safe(chosen.command) !== chosen.command ? {} : { testCommand: chosen.command };
 
 		const first = await runCoder(workspace, chosen.command, { issue });
 		if (!first.ok) return failAttempt({ attempt, checkpoint: startId, lesson: coderLesson(attempt, first) });
@@ -670,12 +688,16 @@ export function createRunner({
 		}
 
 		await heartbeat.beat();
-		const found = await reader.review({ issue: { title: issue.title, body: issue.body }, diff: await workspace.diff() });
+		// The reader's diff is built from the bytes that were verified and saved, read back from the disk. The working
+		// copy is not looked at again: a write to it after the check cannot reach the reader or the pull request.
+		const saved = await loadSnapshot(snapshotDir(number, 1));
+		if (!saved) throw new Error("the saved change could not be read back, so there is nothing to show the reader");
+		const found = await reader.review({ issue: { title: issue.title, body: issue.body }, diff: await workspace.diffOf(saved.files) });
 		await heartbeat.beat();
 		// Blockers are counted on the whole answer, before the list is cut down for the ledger.
 		const listed = Array.isArray(found?.findings) ? found.findings : [];
 		const blockingTotal = listed.filter((f) => f.severity === "blocking").length;
-		const findings = compactFindings(listed);
+		const findings = compactFindings(listed, safe);
 		const notChecked = headBytes(safe(found?.notChecked ?? ""), 600);
 		await post(
 			number,

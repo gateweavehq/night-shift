@@ -41,13 +41,18 @@ export function createFakeWorkspaceFactory(repos, { calls = [], baseSha = "base-
 			}
 			return files.sort((a, b) => a.path.localeCompare(b.path));
 		}
+		const show = (files) => files.map((f) => `--- ${f.path} (${f.status})\n${f.content?.toString("utf8") ?? ""}`).join("\n");
 		return {
 			dir,
 			baseSha: "local-baseline",
 			commitSha: baseSha,
 			changedFiles,
 			async diff() {
-				return (await changedFiles()).map((f) => `--- ${f.path} (${f.status})\n${f.content?.toString("utf8") ?? ""}`).join("\n");
+				return show(await changedFiles());
+			},
+			// Like the real one: the diff of the files it is given, with no look at the directory.
+			async diffOf(files) {
+				return show(files);
 			},
 		};
 	}

@@ -13,17 +13,28 @@ export function redactKeyShapes(text) {
 	return String(text).replace(new RegExp(KEY_SOURCE, "g"), "[redacted]");
 }
 
-export function createLog({ secrets = [], write = (line) => process.stderr.write(line), now = () => new Date() } = {}) {
+/**
+ * The redactor the log uses, for anything else that must not carry a secret: the given secrets and
+ * every key-shaped value become "[redacted]". Run it before a text is cut to length, so a cut can
+ * never leave the start or the end of a secret behind.
+ * @param {{ secrets?: string[] }} [options]
+ * @returns {(text: unknown) => string}
+ */
+export function createRedactor({ secrets = [] } = {}) {
 	// Longest first, so a secret that contains another one is removed whole.
 	const raw = secrets.filter((secret) => typeof secret === "string" && secret.length > 0);
 	const escaped = raw.map((secret) => JSON.stringify(secret).slice(1, -1));
 	const needles = [...new Set([...raw, ...escaped])].sort((a, b) => b.length - a.length);
 
-	function redactText(text) {
+	return function redactText(text) {
 		let out = String(text);
 		for (const needle of needles) out = out.split(needle).join("[redacted]");
 		return redactKeyShapes(out);
-	}
+	};
+}
+
+export function createLog({ secrets = [], write = (line) => process.stderr.write(line), now = () => new Date() } = {}) {
+	const redactText = createRedactor({ secrets });
 
 	// Copies a value with every string (and every object key) redacted. Errors become plain
 	// objects, including their cause, because JSON.stringify would drop their message.

@@ -77,7 +77,9 @@ await spriteEnv.task.end(name);
 
 `workspace.changedFiles()` returns
 `[{ path, status: "added" | "modified" | "deleted", mode: "100644" | "100755" | "120000", content }]`,
-where `content` is a Buffer (the link target for mode 120000), or null for a deleted file. `workspace.diff()` returns a unified diff.
+where `content` is a Buffer (the link target for mode 120000), or null for a deleted file. `workspace.diff()` returns a unified diff of the working copy as it is now.
+`workspace.diffOf(files)` returns the unified diff of a list like that one without reading the working copy, so
+the diff of a saved change cannot differ from the saved bytes.
 
 ### Reader findings (src/reader.js)
 
@@ -120,7 +122,9 @@ hooks.onIssueComment(event);
   logged and never fails the delivery.
 - The ledger steps the runner writes: `checkpoint` `{ attempt, id }`, `attempt-failed`
   `{ attempt, checkpoint, lesson, output, testCommand?, phase? }` (`phase: "fix"` for a failed fix
-  round, which does not use up an attempt), `green` `{ attempt, checkpoint, testCommand? }`,
+  round, which does not use up an attempt; a fix round that a restart cut short has
+  `{ phase: "fix", interrupted: true, reason }` and no lesson, and its comment and the pull request body say
+  "fix round interrupted by a restart; findings left open"), `green` `{ attempt, checkpoint, testCommand? }`,
   `review` `{ attempt, round, findings, notChecked, blocking? }` (`round: 1` is the reader's answer:
   `findings` keeps at most 20, blocking ones first, and `blocking` counts all of them; `round: 2`
   marks a finished fix round), `fix-started` `{ attempt }` (written before the fix coder runs, so a
@@ -130,11 +134,15 @@ hooks.onIssueComment(event);
   `commits` lists every commit SHA the pull request writer returned or the runner recorded as
   `publishing`. It is passed back as `ownedCommits` on a later call, so a branch left behind by a
   failed pull request call is still recognised as the runner's own.
-- Everything that reaches the ledger or a pull request is redacted for key-shaped values before it is
-  cut to length, hidden marker fields included. A test command with a key-shaped value is never written
-  to the ledger.
-- `testCommand` is recorded once, by the first test run that really started the command (a timeout
-  counts as started). A fix round never records it.
+- Everything that reaches the ledger or a pull request is redacted before it is cut to length, hidden
+  marker fields included, with the webhook secret and key-shaped values (`createRedactor` in src/log.js, passed
+  as `redact` to the runner and to `createCoder`). The coder adapters and the test runner redact their own summaries,
+  failure details and output before their first cut. A test command with a secret in it is never written to the ledger.
+- The reader sees the diff of the saved change (read back from disk), and the pull request is made from the same
+  saved files, in both rounds. A write to the working copy after the check reaches neither.
+- `testCommand` is recorded once, by the first test run that really started the command: `runTests` returns
+  `started: true` once the child process was created, so a timeout or a death on a signal counts as started.
+  A fix round never records it.
 - A failed attempt writes a rollback marker (`rollback.json` in the data directory) before it posts
   `attempt-failed`. The marker is on the disk a checkpoint covers, so the restore removes it. A run that
   finds one restores that checkpoint first and starts no work. Jobs wait for start-up recovery

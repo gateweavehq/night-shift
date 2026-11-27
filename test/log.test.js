@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { createLog, hasKeyShape } from "../src/log.js";
+import { createLog, createRedactor, hasKeyShape } from "../src/log.js";
 
 function capture(secrets) {
 	const lines = [];
@@ -54,4 +54,10 @@ test("log redacts a secret that follows a newline, and a caller cannot overwrite
 	log.warn(`a\n${secret}`, { level: "debug", error: new Error(`b\n${secret}`) });
 	assert.equal(lines[0].includes("secret-value"), false);
 	assert.equal(JSON.parse(lines[0]).level, "warn");
+});
+
+test("createRedactor removes the given secrets and key shapes", () => {
+	const redact = createRedactor({ secrets: ["whsec-test-not-a-secret"] });
+	assert.equal(redact("a whsec-test-not-a-secret b sk-test-not-a-key-1 c"), "a [redacted] b [redacted] c");
+	assert.equal(createRedactor()("plain text"), "plain text");
 });

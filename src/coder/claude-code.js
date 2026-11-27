@@ -1,4 +1,5 @@
 // Claude Code in headless mode, pointed at the model gateway with a placeholder token.
+import { redactKeyShapes } from "../log.js";
 import { buildEnv, DEFAULT_WALL_CLOCK_MS, runProcess, tail } from "./index.js";
 
 const BASE_TOOLS = ["Read", "Edit", "Write", "Glob", "Grep"];
@@ -10,8 +11,10 @@ const BASE_TOOLS = ["Read", "Edit", "Write", "Glob", "Grep"];
  * @param {number} [options.maxTurns]
  * @param {number} [options.wallClockMs]
  * @param {string} [options.command]
+ * @param {(text: string) => string} [options.redact] runs on every text before it is cut to length, so a cut
+ *   cannot leave a piece of a secret behind
  */
-export function createClaudeCodeCoder({ model, baseUrl, maxTurns = 40, wallClockMs, command = "claude", parentEnv = process.env, spawn, platform, taskkill }) {
+export function createClaudeCodeCoder({ model, baseUrl, maxTurns = 40, wallClockMs, command = "claude", parentEnv = process.env, spawn, platform, taskkill, redact = redactKeyShapes }) {
 	if (!model) throw new TypeError("the Claude Code coder needs a model");
 	if (!baseUrl) throw new TypeError("the Claude Code coder needs the gateway baseUrl");
 
@@ -43,12 +46,12 @@ export function createClaudeCodeCoder({ model, baseUrl, maxTurns = 40, wallClock
 			const summary = typeof reply?.result === "string" ? reply.result : "";
 			return {
 				ok: !failed,
-				summary: tail(summary),
+				summary: tail(redact(summary)),
 				timedOut: run.timedOut,
 				...(run.cleanupFailed ? { cleanupFailed: true } : {}),
 				exitCode: run.exitCode,
 				durationMs: run.durationMs,
-				...(failed ? { detail: tail(run.error ?? run.stderr) } : {}),
+				...(failed ? { detail: tail(redact(run.error ?? run.stderr)) } : {}),
 			};
 		},
 	};

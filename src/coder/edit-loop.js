@@ -2,6 +2,7 @@
 // then it returns the new content of the files it changes. We write them, after checking every path.
 import { lstat, mkdir, readdir, readFile, realpath, writeFile } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { redactKeyShapes } from "../log.js";
 
 const MAX_READ_FILES = 10;
 const MAX_WRITE_FILES = 20;
@@ -107,8 +108,9 @@ async function listFiles(root) {
  * @param {object} options
  * @param {{ chat: Function }} options.models the client from src/models.js
  * @param {string} options.model
+ * @param {(text: string) => string} [options.redact] runs on the summary, which lists file names the model chose
  */
-export function createEditLoopCoder({ models, model }) {
+export function createEditLoopCoder({ models, model, redact = redactKeyShapes }) {
 	if (!models || !model) throw new TypeError("the edit loop needs models and a model");
 
 	return {
@@ -163,7 +165,7 @@ export function createEditLoopCoder({ models, model }) {
 				await writeFile(target.path, target.content);
 			}
 			const files = targets.map((target) => target.name);
-			return { ok: true, summary: `Wrote ${files.length} file(s): ${files.join(", ")}`, durationMs: Date.now() - started, files };
+			return { ok: true, summary: redact(`Wrote ${files.length} file(s): ${files.join(", ")}`), durationMs: Date.now() - started, files };
 		},
 	};
 }

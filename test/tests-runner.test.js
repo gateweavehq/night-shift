@@ -323,3 +323,69 @@ test("a command that cannot start is reported, not thrown", async () => {
 	assert.equal(result.exitCode, null);
 	assert.match(result.output, /spawn failed/);
 });
+
+// A child that is created ("spawn") and then ends the way the test says.
+function startedChild(end) {
+	const fake = new EventEmitter();
+	fake.pid = 1;
+	fake.stdout = new EventEmitter();
+	fake.stderr = new EventEmitter();
+	setImmediate(() => {
+		fake.emit("spawn");
+		end(fake);
+	});
+	return fake;
+}
+
+test("a child that was created and then died on a signal has started, though it has no exit code", async () => {
+	const result = await runTests({ dir: ".", command: "x", spawn: () => startedChild((child) => child.emit("close", null, "SIGKILL")) });
+	assert.equal(result.started, true);
+	assert.equal(result.exitCode, null);
+	assert.equal(result.timedOut, false);
+});
+
+test("a child that was created and then timed out has started", async () => {
+	const result = await runTests({
+		dir: ".",
+		command: "x",
+		timeoutMs: 20,
+		spawn: () => startedChild(() => {}),
+		killTree: (child) => {
+			setImmediate(() => child.emit("close", null, "SIGKILL"));
+			return { confirmed: true };
+		},
+	});
+	assert.equal(result.timedOut, true);
+	assert.equal(result.started, true);
+});
+
+test("a command that ran to an exit code has started, and one that could not be created has not", async () => {
+	await withDir({}, async (dir) => {
+		const result = await runTests({ dir, command: `node -e "process.exit(4)"` });
+		assert.equal(result.exitCode, 4);
+		assert.equal(result.started, true);
+	});
+	const failed = await runTests({ dir: ".", command: "x", spawn: () => { throw new Error("no process for you"); } });
+	assert.equal(failed.started, false);
+	const noSpawn = new EventEmitter();
+	noSpawn.stdout = new EventEmitter();
+	noSpawn.stderr = new EventEmitter();
+	const pending = runTests({ dir: ".", command: "x", spawn: () => noSpawn });
+	noSpawn.emit("error", new Error("spawn failed"));
+	assert.equal((await pending).started, false);
+});
+
+test("the output is redacted before it is cut to its last 2 KB", async () => {
+	const key = "sk-test-not-a-key-Q7Zk9Xw2Lp4Rt8Vb";
+	const text = `${"a".repeat(4)} ${key} ${"z".repeat(OUTPUT_TAIL_BYTES - 20)}`;
+	const redact = (value) => value.replaceAll(key, "[redacted]");
+	const run = (options) => runTests({ dir: ".", command: "x", ...options, spawn: () => startedChild((child) => {
+		child.stdout.emit("data", Buffer.from(text));
+		child.emit("close", 1, null);
+	}) });
+	// Without it, the cut lands in the key and leaves its end.
+	assert.match((await run({})).output, /Q7Zk9Xw2Lp4Rt8Vb|Zk9Xw2Lp4Rt8Vb|Xw2Lp4Rt8Vb/);
+	const clean = await run({ redact });
+	assert.doesNotMatch(clean.output, /Xw2Lp4Rt8Vb/);
+	assert.match(clean.output, /\[redacted\]/);
+});

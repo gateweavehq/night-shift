@@ -9,7 +9,7 @@ import { configPaths, loadConfig } from "../src/config.js";
 import { createCoder } from "../src/coder/index.js";
 import { createGateway } from "../src/gateway.js";
 import { createJournal } from "../src/journal.js";
-import { createLog, hasKeyShape } from "../src/log.js";
+import { createLog, createRedactor, hasKeyShape } from "../src/log.js";
 import { createModelClient } from "../src/models.js";
 import { createReader } from "../src/reader.js";
 import { createRunner } from "../src/runner.js";
@@ -47,6 +47,8 @@ export function doctor({ env = process.env, claudeDir, codexDir, home = homedir(
 async function serve({ env, stdout, hooks }) {
 	const { config, webhookSecret } = await loadConfig({ env });
 	const log = createLog({ secrets: [webhookSecret] });
+	// What the coder or the reader wrote is cleaned with the same secrets as the log, before any text is cut.
+	const redact = createRedactor({ secrets: [webhookSecret] });
 	const gateway = createGateway();
 	const models = createModelClient({ gateway });
 	const stateDir = dirname(configPaths({ env }).configPath);
@@ -58,6 +60,7 @@ async function serve({ env, stdout, hooks }) {
 		spriteEnv: createSpriteEnv(),
 		coder: createCoder(config, {
 			models,
+			redact,
 			baseUrl: config.coder?.baseUrl ?? env.NIGHT_SHIFT_MODEL_BASE_URL,
 			wallClockMs: (config.limits?.coderMinutes ?? 15) * minute,
 		}),
@@ -65,6 +68,7 @@ async function serve({ env, stdout, hooks }) {
 		journal: createJournal({ dir: join(stateDir, "journal") }),
 		dataDir: join(stateDir, "runs"),
 		log,
+		redact,
 		hooks,
 	});
 	// The journal is rebuilt from the ledger first, because a restore rolled it back. It starts before the

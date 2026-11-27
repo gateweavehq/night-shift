@@ -1,12 +1,14 @@
 import assert from "node:assert/strict";
 import { spawn as nodeSpawn } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { EventEmitter } from "node:events";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { after, before, test } from "node:test";
-import { buildEnv, buildPrompt, createCoder, killTree, killTreeDetailed, runProcess, taskkill } from "../src/coder/index.js";
+import { buildEnv, buildPrompt, createCoder, killTree, killTreeDetailed, runProcess, tail, taskkill } from "../src/coder/index.js";
 import { resolveInside } from "../src/coder/edit-loop.js";
+import { createRedactor } from "../src/log.js";
 import { createModelClient } from "../src/models.js";
 import { chatReply, createScriptedGateway } from "./fakes/scripted-gateway.js";
 
@@ -545,5 +547,88 @@ test("exit 128 with a root that has exited is unconfirmed cleanup for either way
 		assert.match(outcome.detail, /could not be stopped/);
 	} finally {
 		running.kill("SIGKILL");
+	}
+});
+
+// ---- redaction comes before the cut ----
+
+const FAKE_KEY = "sk-test-not-a-key-Q7Zk9Xw2Lp4Rt8Vb";
+const KEY_TAIL = "Q7Zk9Xw2Lp4Rt8Vb";
+// Any six characters in a row of the part of the key that cannot be mistaken for a prefix.
+const leaksPiece = (text) => Array.from({ length: KEY_TAIL.length - 5 }, (_, i) => KEY_TAIL.slice(i, i + 6)).some((piece) => String(text).includes(piece));
+// A text whose last 2000 characters begin in the middle of the key, as a cut that comes first would leave it.
+const straddling = `${"a".repeat(4)} ${FAKE_KEY} ${"z".repeat(1978)}`;
+
+// A child that prints what it is told to and closes, without a real process.
+function textSpawn({ stdout = "", stderr = "", code = 0, onSpawn = () => {} }) {
+	return (command, args, options) => {
+		const child = new EventEmitter();
+		child.stdout = new EventEmitter();
+		child.stderr = new EventEmitter();
+		setImmediate(() => {
+			onSpawn(args, options);
+			child.stdout.emit("data", stdout);
+			child.stderr.emit("data", stderr);
+			child.emit("close", code, null);
+		});
+		return child;
+	};
+}
+
+test("the test text really is cut in the middle of the key by a plain tail", () => {
+	assert.ok(leaksPiece(tail(straddling)));
+	assert.equal(tail(straddling).includes("sk-"), false);
+});
+
+test("Claude Code redacts its summary and its failure detail before it cuts them", async () => {
+	const ok = createCoder(claudeConfig, { baseUrl, parentEnv: {}, spawn: textSpawn({ stdout: JSON.stringify({ result: straddling }) }) });
+	const done = await ok.run({ issue, workdir: "." });
+	assert.equal(done.ok, true);
+	assert.equal(leaksPiece(done.summary), false);
+	assert.match(done.summary, /\[redacted\]/);
+
+	const bad = createCoder(claudeConfig, { baseUrl, parentEnv: {}, spawn: textSpawn({ stderr: straddling, code: 1 }) });
+	const failed = await bad.run({ issue, workdir: "." });
+	assert.equal(failed.ok, false);
+	assert.equal(leaksPiece(failed.detail), false);
+	assert.match(failed.detail, /\[redacted\]/);
+});
+
+test("Codex redacts its summary and its failure detail before it cuts them", async () => {
+	const writeLast = (text) => (args) => writeFileSync(args[args.indexOf("-o") + 1], text);
+	const ok = createCoder({ coder: { kind: "codex", model: "", family: "openai" } }, { parentEnv: {}, spawn: textSpawn({ onSpawn: writeLast(straddling) }) });
+	const done = await ok.run({ issue, workdir: "." });
+	assert.equal(done.ok, true);
+	assert.equal(leaksPiece(done.summary), false);
+
+	const bad = createCoder({ coder: { kind: "codex", model: "", family: "openai" } }, { parentEnv: {}, spawn: textSpawn({ stderr: straddling, code: 2 }) });
+	const failed = await bad.run({ issue, workdir: "." });
+	assert.equal(failed.ok, false);
+	assert.equal(leaksPiece(failed.detail), false);
+});
+
+test("the redactor given to a coder also removes the webhook secret, whole, before the cut", async () => {
+	const secret = "whsec-test-not-a-secret-R5Tn8Vc3Jm";
+	const redact = createRedactor({ secrets: [secret] });
+	const text = `${"b".repeat(4)} ${secret} ${"z".repeat(1990)}`;
+	const coder = createCoder(claudeConfig, { baseUrl, parentEnv: {}, redact, spawn: textSpawn({ stdout: JSON.stringify({ result: text }) }) });
+	const result = await coder.run({ issue, workdir: "." });
+	assert.equal(result.summary.includes("R5Tn8Vc3"), false);
+	assert.equal(result.summary.includes("whsec"), false);
+});
+
+test("the edit loop redacts the file names in its summary", async () => {
+	const dir = await workdir();
+	try {
+		const { coder } = editLoopSetup([
+			chatReply({ files: ["hello.txt"] }),
+			chatReply({ files: [{ path: `docs/${FAKE_KEY}.md`, content: "# New\n" }] }),
+		]);
+		const result = await coder.run({ issue, workdir: dir });
+		assert.equal(result.ok, true);
+		assert.equal(leaksPiece(result.summary), false);
+		assert.match(result.summary, /\[redacted\]/);
+	} finally {
+		await rm(dir, { recursive: true, force: true });
 	}
 });

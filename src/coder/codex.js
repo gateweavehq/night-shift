@@ -2,14 +2,16 @@
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { redactKeyShapes } from "../log.js";
 import { buildEnv, DEFAULT_WALL_CLOCK_MS, runProcess, tail } from "./index.js";
 
 /**
  * @param {object} options
  * @param {string} [options.model]
  * @param {Record<string, string>} [options.env] extra variables, for how codex reaches the gateway
+ * @param {(text: string) => string} [options.redact] runs on every text before it is cut to length
  */
-export function createCodexCoder({ model, env: extraEnv = {}, wallClockMs, command = "codex", parentEnv = process.env, spawn, platform, taskkill }) {
+export function createCodexCoder({ model, env: extraEnv = {}, wallClockMs, command = "codex", parentEnv = process.env, spawn, platform, taskkill, redact = redactKeyShapes }) {
 	return {
 		async run({ prompt, workdir }) {
 			// codex writes its last message to this file, which is easier to read than its event stream.
@@ -31,12 +33,12 @@ export function createCodexCoder({ model, env: extraEnv = {}, wallClockMs, comma
 				const failed = run.timedOut || run.error !== undefined || run.exitCode !== 0;
 				return {
 					ok: !failed,
-					summary: tail(summary),
+					summary: tail(redact(summary)),
 					timedOut: run.timedOut,
 				...(run.cleanupFailed ? { cleanupFailed: true } : {}),
 					exitCode: run.exitCode,
 					durationMs: run.durationMs,
-					...(failed ? { detail: tail(run.error ?? run.stderr) } : {}),
+					...(failed ? { detail: tail(redact(run.error ?? run.stderr)) } : {}),
 				};
 			} finally {
 				await rm(dir, { recursive: true, force: true });
