@@ -19,7 +19,31 @@ export function createServer({
 	function reply(res, status, body) {
 		const text = JSON.stringify(body);
 		res.writeHead(status, { "content-type": "application/json", "content-length": Buffer.byteLength(text) });
-		res.end(text);
+		const step = 64 * 1024;
+		if (text.length <= step) {
+			res.end(text);
+			return undefined;
+		}
+		return (async () => {
+			const unblocked = () => new Promise((resolve) => {
+				const done = () => {
+					res.off("drain", done);
+					res.off("close", done);
+					resolve();
+				};
+				res.once("drain", done);
+				res.once("close", done);
+			});
+			for (let at = 0; at < text.length; at += step) {
+				if (res.destroyed) return;
+				try {
+					if (!res.write(text.slice(at, at + step))) await unblocked();
+				} catch {
+					return;
+				}
+			}
+			if (!res.destroyed) res.end();
+		})();
 	}
 
 	const server = createHttpServer(async (req, res) => {
@@ -74,7 +98,7 @@ export function createServer({
 			}
 			readingBody = false;
 			const { status, body } = await handler.handle({ headers: req.headers, rawBody: Buffer.concat(chunks) });
-			reply(res, status, body);
+			await reply(res, status, body);
 		} catch (error) {
 			if (bodyTimedOut) return;
 			if (readingBody && (error?.message === "aborted" || error?.code === "ECONNRESET")) {
