@@ -4,8 +4,11 @@ import { redactDeep, redactKeyShapes } from "./log.js";
 import { hasBannedWords, stripBannedWords } from "./words-guard.js";
 
 export const MAX_DIFF_BYTES = 60 * 1024;
+const MAX_OMISSION_FILES = 5;
+const MAX_OMISSION_PATH = 240;
 
 const SEVERITIES = ["blocking", "should-fix", "nit"];
+/** @typedef {{ partial: { path: string | null, hunk?: string } | null, files: { path: string }[], total: number }} DiffOmission */
 
 export const FINDINGS_SCHEMA = {
 	type: "object",
@@ -63,6 +66,17 @@ function pathsFromDiffHeader(line) {
 		oldPath: unquoteDiffPath(oldToken ?? "") || "an unknown file",
 		path: unquoteDiffPath(nextToken ?? "") || "an unknown file",
 	};
+}
+
+// Binary patches name the same file twice in the diff header. Try every b/ split and prefer the one where both sides agree.
+function binaryPathsFromDiffHeader(line) {
+	const text = line.trim().slice("diff --git ".length);
+	for (let at = text.indexOf(" b/"); at !== -1; at = text.indexOf(" b/", at + 1)) {
+		const oldPath = unquoteDiffPath(text.slice(0, at));
+		const path = unquoteDiffPath(text.slice(at + 1));
+		if (oldPath === path) return { oldPath, path };
+	}
+	return pathsFromDiffHeader(line);
 }
 
 // Rename paths carry no a/ or b/ prefix, so only quoting is removed there.
@@ -123,16 +137,21 @@ function diffOmission(diff, maxBytes) {
 		hunk = null;
 		if (line.startsWith("diff --git ")) {
 			const paths = pathsFromDiffHeader(line);
-			current = { ...paths, headerOldPath: paths.oldPath, headerPath: paths.path, start, end: 0 };
+			current = { ...paths, headerLine: line, headerOldPath: paths.oldPath, headerPath: paths.path, start, end: 0 };
 			files.push(current);
 		} else if (current && line.startsWith("rename from ")) {
 			current.oldPath = unquoteOnly(line.slice(12).trimEnd());
+			current.renamed = true;
 		} else if (current && line.startsWith("rename to ")) {
 			current.path = unquoteOnly(line.slice(10).trimEnd());
+			current.renamed = true;
 		} else if (current && line.startsWith("Binary files ")) {
 			// The paths in this line are split on " and ", which a file name can contain. The diff header is the safe source.
-			current.oldPath = current.headerOldPath;
-			current.path = current.headerPath;
+			if (!current.renamed) {
+				const paths = binaryPathsFromDiffHeader(current.headerLine);
+				current.oldPath = paths.oldPath;
+				current.path = paths.path;
+			}
 		} else if (current && line.startsWith("--- ")) {
 			current.oldPath = unquoteDiffPath(line.slice(4).trimEnd());
 		} else if (current && line.startsWith("+++ ")) {
@@ -152,18 +171,29 @@ function diffOmission(diff, maxBytes) {
 	const partial = [...files].reverse().find((file) => file.start < maxBytes && maxBytes < file.end);
 	const partialHunk = partial ? [...hunks].reverse().find((item) => item.file === partial && item.start <= maxBytes) : undefined;
 	const hidden = files.filter((file) => file.start >= maxBytes).map((file) => file.path);
+	// The issue ledger stores this data. Keep a short sample and the full count.
+	const listedPath = (path) => path.length <= MAX_OMISSION_PATH ? stripBannedWords(path) : null;
+	const sample = hidden.map(listedPath).filter((path) => path !== null).slice(0, MAX_OMISSION_FILES);
+	const shownPartial = partial ? { path: listedPath(partial.path), hunk: partialHunk?.header?.slice(0, 80) } : null;
 	const parts = [];
-	if (partial) parts.push(`the remainder of ${inlineCode(partial.path)}${partialHunk ? ` after ${partialHunk.header}` : ""}`);
+	if (shownPartial) parts.push(`the remainder of ${shownPartial.path ? inlineCode(shownPartial.path) : "one file"}${shownPartial.hunk ? ` after ${shownPartial.hunk}` : ""}`);
 	if (hidden.length > 0) {
-		const shown = hidden.slice(0, 5).map(inlineCode).join(", ");
-		parts.push(`all of ${shown}${hidden.length > 5 ? `, and ${hidden.length - 5} more files` : ""}`);
+		const shown = sample.map(inlineCode).join(", ");
+		parts.push(shown
+			? `all of ${shown}${hidden.length > sample.length ? `, and ${hidden.length - sample.length} more files` : ""}`
+			: `all of ${hidden.length} ${hidden.length === 1 ? "file" : "files"}`);
 	}
-	return parts.length > 0 ? `not shown: ${parts.join("; ")}` : `not shown: the diff after byte ${maxBytes}`;
+	return {
+		text: parts.length > 0 ? `not shown: ${parts.join("; ")}` : `not shown: the diff after byte ${maxBytes}`,
+		partial: shownPartial,
+		files: sample.map((path) => ({ path })),
+		total: hidden.length,
+	};
 }
 
 /**
  * Cuts a diff to `maxBytes` of UTF-8 and appends a line that says what is not shown.
- * @returns {{ text: string, truncated: boolean, omitted?: string }}
+ * @returns {{ text: string, truncated: boolean, omitted?: string, omission?: DiffOmission }}
  */
 export function cutDiff(diff, maxBytes = MAX_DIFF_BYTES) {
 	const bytes = Buffer.from(diff, "utf8");
@@ -172,11 +202,12 @@ export function cutDiff(diff, maxBytes = MAX_DIFF_BYTES) {
 	let end = maxBytes;
 	while (end > 0 && bytes[end - 1] !== 10) end--;
 	const head = bytes.subarray(0, end).toString("utf8");
-	const omitted = diffOmission(diff, end);
+	const { text: omitted, ...omission } = diffOmission(diff, end);
 	return {
 		text: `${head}[the diff was cut here: only the first ${end} of ${bytes.length} bytes are shown; ${omitted}]\n`,
 		truncated: true,
 		omitted,
+		omission,
 	};
 }
 
@@ -222,11 +253,11 @@ export function createReader({ models, model, redact = redactKeyShapes }) {
 
 	/**
 	 * @param {{ issue: { title: string, body: string }, diff: string }} input
-	 * @returns {Promise<{ findings: object[], notChecked: string }>}
+	 * @returns {Promise<{ findings: object[], notChecked: string, omission?: DiffOmission & { modelNote: string } }>}
 	 */
 	async function review({ issue, diff }) {
 		// Redacted whole before the cut: a cut inside a token would leave its start for the model.
-		const { text: shownDiff, omitted } = cutDiff(redact(String(diff ?? "")));
+		const { text: shownDiff, omitted, omission } = cutDiff(redact(String(diff ?? "")));
 		// Exactly these three fields leave the Sprite for the reader.
 		const messages = [
 			{ role: "system", content: SYSTEM_PROMPT },
@@ -246,6 +277,7 @@ export function createReader({ models, model, redact = redactKeyShapes }) {
 		// A second hit is stripped, so nothing that sounds like an approval leaves this function. The cut-off
 		// note is added here too, so a large diff is never reviewed as if it were whole even when the model omits it.
 		const result = normalize(stripBannedWords(raw));
+		if (omission) result.omission = { ...omission, modelNote: result.notChecked };
 		if (omitted) result.notChecked = [stripBannedWords(omitted), result.notChecked].filter(Boolean).join("\n");
 		return result;
 	}

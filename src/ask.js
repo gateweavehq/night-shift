@@ -20,18 +20,35 @@ function inlineCodeEnd(text, start) {
 	return close === -1 ? -1 : close + marks;
 }
 
+function inlineCodeText(token) {
+	let marks = 0;
+	while (token[marks] === "`") marks++;
+	let inner = token.slice(marks, -marks);
+	if (inner.startsWith(" ") && inner.endsWith(" ") && inner.trim() !== "") inner = inner.slice(1, -1);
+	return inner;
+}
+
+function codeSpan(text) {
+	const longest = Math.max(0, ...[...String(text).matchAll(/`+/g)].map((match) => match[0].length));
+	const marks = "`".repeat(longest + 1);
+	const padding = /^[`\s]|[`\s]$/.test(text) ? " " : "";
+	return `${marks}${padding}${text}${padding}${marks}`;
+}
+
 // Shorten the machine-written list of hidden files by naming fewer of them. The count ending is never cut,
 // and a file name is either a whole inline-code span or left out.
 function shortenHiddenFileList(text, max) {
 	const phrase = "all of ";
-	const at = text.indexOf(phrase);
+	const direct = "not shown: all of ";
+	const separate = text.indexOf("; all of ");
+	const at = text.startsWith(direct) ? direct.length - phrase.length : separate === -1 ? -1 : separate + 2;
 	if (at === -1) return null;
 	let pos = at + phrase.length;
 	const names = [];
 	while (text[pos] === "`") {
 		const end = inlineCodeEnd(text, pos);
 		if (end === -1) return null;
-		names.push(text.slice(pos, end));
+		names.push(codeSpan(inlineCodeText(text.slice(pos, end))));
 		pos = end;
 		if (text.startsWith(", ", pos) && text[pos + 2] === "`") pos += 2;
 		else break;
@@ -45,31 +62,22 @@ function shortenHiddenFileList(text, max) {
 		const candidate = prefix + list;
 		if (candidate.length <= max) return candidate;
 	}
-	const withoutNames = `${prefix}${total} files`;
-	return withoutNames.length <= max ? withoutNames : null;
+	const withoutNames = `${prefix}0 named files, and ${total} more files`;
+	if (withoutNames.length <= max) return withoutNames;
+	const minimal = `not shown: all of 0 named files, and ${total} more files`;
+	return minimal.length <= max ? minimal : null;
 }
 
 // Where a character cut would land inside an inline-code span, move it before that span.
 function outsideInlineCode(text, end) {
-	let openStart = -1;
-	let openMarks = 0;
-	for (let index = 0; index < end;) {
-		if (text[index] !== "`") {
-			index++;
-			continue;
-		}
-		let marks = 0;
-		while (text[index + marks] === "`") marks++;
-		if (openMarks === 0) {
-			openStart = index;
-			openMarks = marks;
-		} else if (marks === openMarks) {
-			openStart = -1;
-			openMarks = 0;
-		}
-		index += marks;
+	for (let index = 0; index < end; index++) {
+		if (text[index] !== "`") continue;
+		const close = inlineCodeEnd(text, index);
+		if (close === -1) return index < end ? index : end;
+		if (end < close) return index;
+		index = close - 1;
 	}
-	return openStart === -1 ? end : openStart;
+	return end;
 }
 
 function clip(text, max = 300) {
@@ -82,6 +90,43 @@ function clip(text, max = 300) {
 	if (shortened) return inert(shortened);
 	const end = outsideInlineCode(flat, max - 3);
 	return inert(`${flat.slice(0, end).trimEnd()}...`);
+}
+
+// Render the reader's structured omission once. Counts stay numeric data here; no file name is ever scanned
+// out of rendered text, so punctuation in a name cannot change the count or its ending.
+function renderOmission(omission, max) {
+	if (!omission) return null;
+	let partial = "";
+	if (omission.partial) {
+		const path = omission.partial.path ? codeSpan(omission.partial.path) : "one file";
+		partial = `the remainder of ${path}${omission.partial.hunk ? ` after ${omission.partial.hunk}` : ""}`;
+	}
+	const total = Number.isInteger(omission.total) ? omission.total : 0;
+	const names = Array.isArray(omission.files) ? omission.files.map((file) => codeSpan(file.path)) : [];
+	const all = `all of ${plural(total, "file")}`;
+	if (`not shown: ${partial}; ${all}`.length > max && partial) partial = "the remainder of one file";
+	const prefix = `not shown: ${partial ? `${partial}; ` : ""}`;
+	if (total === 0) return partial ? `not shown: ${partial}` : null;
+	if (total === names.length) {
+		const whole = `${prefix}all of ${names.join(", ")}`;
+		if (whole.length <= max) return whole;
+	}
+	const listPrefix = `${prefix}all of `;
+	for (let shown = Math.min(total - 1, names.length); shown > 0; shown--) {
+		const candidate = `${listPrefix}${names.slice(0, shown).join(", ")}, and ${total - shown} more files`;
+		if (candidate.length <= max) return candidate;
+	}
+	return `${prefix}${all}`;
+}
+
+function clipReaderNotChecked(reader, max = 300) {
+	const rendered = renderOmission(reader.omission, max);
+	if (!rendered) return clip(reader.notChecked, max);
+	const modelNote = reader.omission.modelNote;
+	if (!modelNote) return inert(rendered);
+	const room = max - rendered.length - 1;
+	if (room < 20) return inert(rendered);
+	return inert(`${rendered} ${clip(modelNote, room)}`);
 }
 
 function plural(count, word) {
@@ -124,7 +169,7 @@ function readerLines(reader) {
 			lines.push(`...and ${findings.length - MAX_FINDINGS_SHOWN} more in the pull request description.`);
 		}
 	}
-	if (reader.notChecked) lines.push(`Not checked: ${clip(reader.notChecked)}`);
+	if (reader.notChecked) lines.push(`Not checked: ${clipReaderNotChecked(reader)}`);
 	return lines;
 }
 
