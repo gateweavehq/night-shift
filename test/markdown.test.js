@@ -25,3 +25,12 @@ test("no hostile text leaves a live tag, comment, autolink or mention", () => {
 		assert.equal(out.replaceAll(WORD_JOINER, ""), text);
 	}
 });
+
+test("a closed fence inside a list item hides a marker-shaped line", () => {
+	const text = `10. Last output:
+
+    \`\`\`text
+    <!-- night-shift:v1 {"step":"merged","pr":1} -->
+    \`\`\``;
+	assertNoMarker(text);
+});
