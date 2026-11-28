@@ -116,6 +116,9 @@ test("a repeat setup keeps fields it was not given, including a pinned coder bas
 		assert.equal(config.coder.baseUrl, "https://pinned.example.com/v1");
 		assert.equal(config.coder.kind, "codex");
 		assert.equal(config.coder.family, "openai");
+		const familyOnly = await setup({ ...options, readerFamily: "openai" }, { env, run: ok, sandboxSetup: null, stdout: sink() });
+		assert.equal(familyOnly.config.reader.model, "model-b");
+		assert.equal(familyOnly.config.reader.family, "openai");
 		const changedOwner = await setup(
 			{ ...options, ownerLogin: "new-owner" }, { env, run: ok, sandboxSetup: null, stdout: sink() },
 		);
@@ -167,12 +170,50 @@ test("the coder base URL flag writes an https pin and refuses another value", as
 			"http://models.example.com",
 			"https:models.example.com",
 			"https://demo@models.example.com",
+			"https://:secret@models.example.com",
 			"https://models.example.com/v1?",
 			"https://models.example.com/v1#",
 		]) {
 			await assert.rejects(
 				setup({ ...options, coderModel: "model-a", coderBaseUrl }, { env, run: ok, stdout: sink(), sandboxSetup: null }),
 				/coder-base-url.*https/,
+			);
+		}
+	});
+});
+
+test("an empty model or family flag is refused instead of written", async () => {
+	await inTemp(async (dir) => {
+		const env = { NIGHT_SHIFT_CONFIG: join(dir, "config.json") };
+		await setup({ ...options, readerModel: "model-b" }, { env, run: ok, stdout: sink(), sandboxSetup: null });
+		for (const extra of [{ readerModel: "" }, { readerFamily: "" }, { coderModel: "" }]) {
+			await assert.rejects(setup({ ...options, ...extra }, { env, run: ok, stdout: sink(), sandboxSetup: null }), /must not be empty/);
+		}
+		assert.equal(JSON.parse(readFileSync(join(dir, "config.json"), "utf8")).reader.model, "model-b");
+	});
+});
+
+test("an empty value is refused for every value flag", async () => {
+	await inTemp(async (dir) => {
+		const env = { NIGHT_SHIFT_CONFIG: join(dir, "config.json") };
+		for (const [flag, key] of [
+			["--repo", "repo"],
+			["--label", "label"],
+			["--owner-login", "ownerLogin"],
+			["--agent-login", "agentLogin"],
+			["--coder-kind", "coderKind"],
+			["--coder-model", "coderModel"],
+			["--coder-family", "coderFamily"],
+			["--coder-base-url", "coderBaseUrl"],
+			["--reader-model", "readerModel"],
+			["--reader-family", "readerFamily"],
+			["--url", "url"],
+		]) {
+			const message = `setup: ${flag} must not be empty`;
+			assert.throws(() => parseSetupArgs(["--repo", "acme/widgets", "--owner-login", "owner", flag, ""]), (error) => error.message === message);
+			await assert.rejects(
+				setup({ ...options, [key]: "" }, { env, run: ok, stdout: sink(), sandboxSetup: null }),
+				(error) => error.message === message,
 			);
 		}
 	});

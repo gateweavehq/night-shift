@@ -31,6 +31,15 @@ const OPTIONS = {
 	"--url": "url",
 };
 
+const FLAG_OF = Object.fromEntries(Object.entries(OPTIONS).map(([flag, key]) => [key, flag]));
+
+function refuseEmptyValues(options) {
+	for (const [key, value] of Object.entries(options ?? {})) {
+		const flag = FLAG_OF[key];
+		if (flag && value !== undefined && String(value).trim() === "") throw new Error(`setup: ${flag} must not be empty`);
+	}
+}
+
 /** Reads `--name value` pairs. Anything else is an error. */
 export function parseSetupArgs(argv) {
 	const out = {};
@@ -39,6 +48,7 @@ export function parseSetupArgs(argv) {
 		if (!key || typeof argv[i + 1] !== "string" || argv[i + 1].startsWith("--")) throw new Error(`setup: unexpected argument "${argv[i]}"`);
 		out[key] = argv[i + 1];
 	}
+	refuseEmptyValues(out);
 	return out;
 }
 
@@ -69,6 +79,9 @@ function parseCoderBaseUrl(value) {
 
 // Apply defaults before saved values. Only options actually passed on this run replace saved ones.
 function applyModelOptions(config, key, defaults, options) {
+	for (const [name, value] of Object.entries(options)) {
+		if (value !== undefined && String(value).trim() === "") throw new Error(`setup: --${key}-${name.replace(/[A-Z]/g, (letter) => `-${letter.toLowerCase()}`)} must not be empty`);
+	}
 	const provided = Object.entries(options).filter(([, value]) => value !== undefined);
 	if (provided.length === 0) return;
 	const saved = config[key];
@@ -158,6 +171,7 @@ export async function setup(
 		sandboxSetup = platform === "linux" ? setupSandbox : null,
 	} = {},
 ) {
+	refuseEmptyValues(options);
 	// Absolute, resolved here: setup runs on the Sprite, and the command it prints runs there too, from
 	// another working directory.
 	const paths = configPaths({ env, homedir });

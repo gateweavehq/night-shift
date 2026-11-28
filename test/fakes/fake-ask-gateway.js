@@ -42,6 +42,10 @@ export function createFakeAskGateway({ repo = "acme/widgets", agentLogin = "nigh
 				const open = state.issues.filter((issue) => issue.state === "open" && issue.labels.some((l) => l.name === url.searchParams.get("labels")));
 				return { status: 200, data: Number(url.searchParams.get("page") ?? 1) === 1 ? open : [] };
 			}
+			if (method === "GET" && /^\/issues\/\d+$/.test(rest)) {
+				const issue = state.issues.find((entry) => entry.number === Number(rest.split("/").at(-1)));
+				return issue ? { status: 200, data: structuredClone(issue) } : { status: 404, data: { message: "not found" } };
+			}
 			let match = /^\/issues\/(\d+)\/comments$/.exec(rest);
 			if (match) {
 				const number = Number(match[1]);

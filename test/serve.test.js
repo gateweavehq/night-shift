@@ -12,6 +12,7 @@ import { readLedger } from "../src/ledger.js";
 import { sign } from "../src/webhook.js";
 import { createFakeGithub } from "./fakes/fake-github.js";
 import { createFakeWorkspaceFactory } from "./fakes/fake-workspace.js";
+import { manualTimers } from "./fakes/periodic-timers.js";
 
 const OWNER = "owner";
 const REPO = "acme/widgets";
@@ -218,6 +219,23 @@ test("a signed issues.labeled webhook ends in an open pull request and one ask, 
 		await until(() => t.steps(1).includes("merged"), "the merge");
 		assert.deepEqual(t.github.state.merges, [{ number: 101, sha: pull.head.sha }]);
 		assert.equal(pull.merged, true);
+	});
+});
+
+test("a /merge whose webhook never arrives is merged exactly once by the next periodic scan", async () => {
+	const timers = manualTimers();
+	await withService({ deps: { scanIntervalMs: 1, scanTimer: timers } }, async (t) => {
+		t.issue(1);
+		await t.label(1);
+		await until(() => t.steps(1).includes("asked"), "the ask");
+		await t.startup;
+		assert.equal(timers.count(), 1);
+		const pull = t.github.state.pulls[0];
+		// The command exists on GitHub, but no issue_comment delivery ever reaches the service.
+		t.github.addComment(101, "/merge", OWNER);
+		await timers.fireOldest();
+		assert.equal(t.steps(1).at(-1), "merged");
+		assert.deepEqual(t.github.state.merges, [{ number: 101, sha: pull.head.sha }]);
 	});
 });
 
