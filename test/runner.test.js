@@ -296,15 +296,19 @@ test("marker-shaped test output inside the fence is not a marker", async () => {
 		world.script.tests.push(red(`one failure\n${quoted}`));
 		await assert.rejects(() => world.boot().run({ number: 1 }), ProcessRestarted);
 		const body = world.github.commentsOn(1).at(-1).body;
-		assert.match(body, /`+text\none failure\n/);
-		assertNoMarker(withoutOwnMarker(body));
+		const start = body.indexOf("```text\none failure\n");
+		const end = body.indexOf("\n```", start);
+		const quotedAt = body.indexOf(quoted);
+		assert.ok(start !== -1 && end > start, "the test output is quoted in a fence");
+		assert.ok(quotedAt > start && quotedAt < end, "the marker-shaped output is inside that fence");
 		assert.equal(world.ledger(1).at(-1).step, "attempt-failed");
 	});
 });
 
-test("a runner-shaped unclosed fence does not become ledger state", () => {
-	const body = ["The attempt failed.", "", "Last output:", "", "```text", marker("merged", { pr: 1 })].join("\n");
-	assert.deepEqual(readLedger([{ id: 91, user: { login: BOT }, body }], { login: BOT }), []);
+test("a runner-shaped unclosed list fence hides its output but not the ledger footer", () => {
+	const footer = marker("gave-up", { reason: "attempts failed" });
+	const body = ["The attempt failed.", "", "-", "  ```text", `  ${marker("merged", { pr: 1 })}`, footer].join("\n");
+	assert.deepEqual(readLedger([{ id: 91, user: { login: BOT }, body }], { login: BOT }).map((entry) => entry.step), ["gave-up"]);
 });
 
 test("after a restart the lesson reaches the journal once and attempt 2 starts from a fresh checkpoint", async () => {
