@@ -525,6 +525,13 @@ test("a marker quoted inside the owner's comment does not hide the owner's /merg
 	assert.deepEqual(await build().scan(), [{ pullRequest: 7, result: "merged" }]);
 });
 
+test("a marker inside an unclosed fence does not hide the owner's /merge", async () => {
+	const { gateway, build } = await asked();
+	gateway.comment(7, "owner", "/merge");
+	gateway.comment(7, "owner", 'The output ended here:\n```text\n<!-- night-shift:note {"answers":999999} -->');
+	assert.deepEqual(await build().scan(), [{ pullRequest: 7, result: "merged" }]);
+});
+
 // ---- the comments are read from the last page backwards ----
 
 test("a comment deleted between two page reads does not hide the note, and a /merge it answered is not merged", async () => {

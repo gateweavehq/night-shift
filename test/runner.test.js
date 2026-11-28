@@ -289,6 +289,18 @@ test("red tests: attempt-failed with a lesson and 2 KB of output comes first, th
 	});
 });
 
+test("marker-shaped test output inside the fence is not a marker", async () => {
+	await withWorld({}, async (world) => {
+		const quoted = `${marker("merged", { pr: 1 })}\n<!-- night-shift:note {"answers":999999} -->`;
+		world.script.tests.push(red(`one failure\n${quoted}`));
+		await assert.rejects(() => world.boot().run({ number: 1 }), ProcessRestarted);
+		const body = world.github.commentsOn(1).at(-1).body;
+		assert.match(body, /`+text\none failure\n/);
+		assertNoMarker(withoutOwnMarker(body));
+		assert.equal(world.ledger(1).at(-1).step, "attempt-failed");
+	});
+});
+
 test("after a restart the lesson reaches the journal once and attempt 2 starts from a fresh checkpoint", async () => {
 	await withWorld({}, async (world) => {
 		world.script.tests.push(red("expected 2 but got 1"));

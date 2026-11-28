@@ -12,3 +12,27 @@ export const WORD_JOINER = "\u2060";
 export function inert(text) {
 	return String(text ?? "").replace(/[<@](?!\u2060)/g, `$&${WORD_JOINER}`);
 }
+
+// Marker lines count only outside a Markdown fence: test output is quoted, not a state change.
+export function outsideFences(text) {
+	// Markdown line endings leave Unicode separators inside marker data intact.
+	const lines = String(text ?? "").split(/\r\n|[\n\r]/);
+	const kept = [];
+	let fence = null;
+	for (const line of lines) {
+		if (fence) {
+			const close = new RegExp(`^ {0,3}${fence.char}{${fence.length},}[\\t ]*$`);
+			if (close.test(line)) fence = null;
+			continue;
+		}
+		const open = /^ {0,3}(`{3,}(?=[^`]*$)|~{3,})/.exec(line);
+		if (open) {
+			fence = { char: open[1][0], length: open[1].length };
+			// A fence after a marker still counts as content after that marker.
+			kept.push(open[1]);
+			continue;
+		}
+		kept.push(line);
+	}
+	return kept.join("\n");
+}

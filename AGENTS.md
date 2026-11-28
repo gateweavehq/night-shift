@@ -80,6 +80,7 @@ Every state change is posted to the issue first, as a comment whose last line is
 
 - `marker(step, data)` returns that line. `readLedger(comments, { login })` returns the parsed
   entries `{ commentId, step, ...data }` in order, trusting only comments by the agent's own login.
+  A marker-shaped line inside a fenced block is quoted output, never a marker.
 - Steps: `claimed`, `checkpoint`, `attempt-failed`, `green`, `review`, `fix-started`, `publishing`,
   `pull-request`, `asked`, and the final ones `merged`, `declined`, `gave-up`.
 - `postStep({ github, log, login, number, step, data, text, retry })` is the one code path that posts a ledger comment (the runner,
