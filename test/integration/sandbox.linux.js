@@ -113,6 +113,15 @@ test("the real self-test passes: no network, no secret, no config, no management
 	assert.equal(result.ok, true);
 });
 
+test("a sandboxed command keeps exit 143 numeric and passes a signal through", { skip: skip ?? false }, async () => {
+	const exited = await inSandbox(ctx.sandbox, "/bin/sh", ["-c", "exit 143"]);
+	assert.equal(exited.exitCode, 143);
+	assert.equal(exited.signal, null);
+	const killed = await inSandbox(ctx.sandbox, "/bin/sh", ["-c", "kill -TERM $$"]);
+	assert.equal(killed.exitCode, null);
+	assert.equal(killed.signal, "SIGTERM");
+});
+
 test("a sandboxed process cannot reach the network, cannot read a planted mode-600 file, and can reach the proxy", { skip: skip ?? false }, async () => {
 	const node = process.execPath;
 	const net = await inSandbox(ctx.sandbox, node, ["-e", 'require("node:net").connect(443, "1.1.1.1").on("connect", () => process.exit(0)).on("error", (e) => { console.log(e.code); process.exit(3); })']);
@@ -258,8 +267,8 @@ test("break check: dropped to another unprivileged uid, and only that, the self-
 	assert.ok(Number.isInteger(other) && other > 0, `no unprivileged uid to use: ${nobody.stdout}${nobody.stderr}`);
 	assert.notEqual(other, ctx.sandbox.ids.uid);
 	assert.notEqual(other, process.getuid());
-	const edited = script((text) => text.replace('--reuid="$uid"', `--reuid=${other}`));
-	assert.ok(edited.includes(`--reuid=${other} --regid="$gid" --clear-groups --no-new-privs`), "only the uid changed");
+	const edited = script((text) => text.replace('`--reuid=${uid}`', `"--reuid=${other}"`));
+	assert.ok(edited.includes(`"--reuid=${other}", \`--regid=\${gid}\`, "--clear-groups", "--no-new-privs"`), "only the uid changed");
 	const result = await brokenSelfTest({ script: edited });
 	assert.deepEqual(result.failed, [`runs as ${CODER_USER}`]);
 	assert.equal(result.detail(`runs as ${CODER_USER}`), `uid ${other}`);
@@ -272,7 +281,7 @@ test("break check: keeping root's groups, and only that, the self-test refuses",
 });
 
 test("break check: without no-new-privs, and only that, the self-test refuses", { skip: skip ?? false }, async () => {
-	const result = await brokenSelfTest({ script: script((text) => text.replace(" --no-new-privs", "")) });
+	const result = await brokenSelfTest({ script: script((text) => text.replace('"--no-new-privs", ', "")) });
 	assert.deepEqual(result.failed, ["no new privileges"]);
 });
 
@@ -303,11 +312,14 @@ test("break check: with mounts shared with the host, the self-test refuses", { s
 		return;
 	}
 	const covered = [ctx.coveredDir];
+	const runDir = path.join(ctx.root, "run-shared-mount-check");
+	mkdirSync(runDir, { mode: 0o755 });
 	try {
 		const result = await brokenSelfTest({
-			// util-linux makes a new mount namespace private by itself; "unchanged" takes that away as well.
+			// util-linux makes a new mount namespace private by itself; "unchanged" takes that away as well. The
+			// launcher's signal file has its own stand-in here, so nothing creates it in the host's /run.
 			unshareFlags: [...UNSHARE_FLAGS, "--propagation", "unchanged"],
-			script: script(without(/--make-rprivate/), covered),
+			script: without(/--make-rprivate/)(launchScript({ spriteSocket: ctx.spriteSocket, tmpfs: covered, runDir })),
 			tmpfs: covered,
 		});
 		assert.deepEqual(result.failed, ["every mount is private to the sandbox"]);
