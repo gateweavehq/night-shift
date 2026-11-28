@@ -182,14 +182,18 @@ other line is a paragraph of its own, and its 1000-character cap counts the text
 ### The command (bin/night-shift.js)
 
 - `night-shift serve` runs the service. Without `hooks` it wires `createAskAndMerge` from src/ask.js into the runner:
-  `afterPullRequest` asks the owner once, and `issue_comment` webhooks reach `onIssueComment`. Mail is not part of v1.
+  `afterPullRequest` asks the owner once, and `issue_comment` webhooks reach `onIssueComment`. While it is up, a scan
+  of every still-open ask runs every 10 minutes in case an answer's webhook was lost. The scan is chained, not
+  interval-driven: one timer is outstanding and the next wait starts after the scan, so a Sprite frozen in hibernation
+  wakes to one late scan rather than a burst, and scans never overlap. Mail is not part of v1.
 - `night-shift doctor` checks that no key or signed-in coding agent is on the Sprite, and prints the sandbox self-test (see
   the threat model).
 - `night-shift setup` is `node src/setup.js` (`setup` and `parseSetupArgs` from src/setup.js): both make the webhook secret,
   write the config and create the service. On Linux they also do the sandbox's one-time work with sudo.
   `node src/setup.js` keeps working.
 - `main(argv, { env, stdout, stderr, hooks, deps })`: `deps` is for tests (`gateway`, `spriteEnv`, `coder`, `reader`,
-  `runnerOptions`, `retry`, `logWrite`, `onListening`, `platform`, `sandbox`, `createProxy`, and `doctor` for doctor's own).
+  `runnerOptions`, `retry`, `logWrite`, `onListening`, `platform`, `sandbox`, `createProxy`, `scanIntervalMs`,
+  `scanTimer`, and `doctor` for doctor's own).
 
 ### Threat model
 
