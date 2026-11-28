@@ -61,37 +61,101 @@ function pathFromDiffHeader(line) {
 	return unquoteDiffPath(token ?? "") || "an unknown file";
 }
 
+// A file name in a note that becomes Markdown. Use a longer run of backticks when the name itself has one.
+function inlineCode(path) {
+	const longest = Math.max(0, ...[...String(path).matchAll(/`+/g)].map((match) => match[0].length));
+	const marks = "`".repeat(longest + 1);
+	const padding = /^[`\s]|[`\s]$/.test(path) ? " " : "";
+	return `${marks}${padding}${path}${padding}${marks}`;
+}
+
+function stripBinaryPath(path) {
+	return unquoteDiffPath(path.trim());
+}
+
+function hunkCounts(line) {
+	const match = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/.exec(line);
+	if (!match) return null;
+	return { header: line.trim().match(/^@@.*?@@/)?.[0], oldLines: Number(match[2] ?? 1), newLines: Number(match[4] ?? 1) };
+}
+
+// True when the line is hunk content, and counts it down. Header-shaped text inside a hunk is content.
+function consumeHunkLine(line, hunk) {
+	if (!hunk || (hunk.oldLines === 0 && hunk.newLines === 0)) return false;
+	if (line.startsWith("\\")) return true;
+	const first = line[0];
+	if (first === " ") {
+		hunk.oldLines--;
+		hunk.newLines--;
+		return true;
+	}
+	if (first === "-") {
+		hunk.oldLines--;
+		return true;
+	}
+	if (first === "+") {
+		hunk.newLines--;
+		return true;
+	}
+	return false;
+}
+
 // Where the cut falls in the unified diff, as the file and hunk it leaves incomplete and the files it hides whole.
+// File headers count only outside hunks: hunk line counts say when content that merely looks like a header ends.
 function diffOmission(diff, maxBytes) {
 	const files = [];
 	const hunks = [];
 	let current = null;
+	let hunk = null;
 	let offset = 0;
 	for (const line of diff.split(/(?<=\n)/)) {
 		if (line === "") continue;
 		const start = offset;
+		if (consumeHunkLine(line, hunk)) {
+			offset += Buffer.byteLength(line, "utf8");
+			continue;
+		}
+		hunk = null;
 		if (line.startsWith("diff --git ")) {
 			current = { path: pathFromDiffHeader(line), start, end: 0 };
 			files.push(current);
+		} else if (current && line.startsWith("rename from ")) {
+			current.oldPath = unquoteDiffPath(line.slice(12).trimEnd());
+		} else if (current && line.startsWith("rename to ")) {
+			current.path = unquoteDiffPath(line.slice(10).trimEnd());
+		} else if (current && line.startsWith("Binary files ")) {
+			const binary = /^Binary files (.+) and (.+) differ/.exec(line.trimEnd());
+			if (binary) {
+				const next = stripBinaryPath(binary[2]);
+				const old = stripBinaryPath(binary[1]);
+				current.oldPath = old;
+				current.path = next === "/dev/null" ? old : next;
+			}
 		} else if (current && line.startsWith("--- ")) {
 			current.oldPath = unquoteDiffPath(line.slice(4).trimEnd());
 		} else if (current && line.startsWith("+++ ")) {
 			const next = line.slice(4).trimEnd();
 			current.path = next === "/dev/null" ? current.oldPath || current.path : unquoteDiffPath(next);
 		} else if (current && line.startsWith("@@ ")) {
-			const header = line.trim().match(/^@@.*?@@/)?.[0];
-			if (header) hunks.push({ file: current, header, start });
+			const counts = hunkCounts(line);
+			if (counts) {
+				hunks.push({ file: current, header: counts.header, start });
+				hunk = counts;
+			}
 		}
 		offset += Buffer.byteLength(line, "utf8");
 	}
 	for (const [index, file] of files.entries()) file.end = files[index + 1]?.start ?? offset;
 
 	const partial = [...files].reverse().find((file) => file.start < maxBytes && maxBytes < file.end);
-	const hunk = partial ? [...hunks].reverse().find((item) => item.file === partial && item.start < maxBytes) : undefined;
+	const partialHunk = partial ? [...hunks].reverse().find((item) => item.file === partial && item.start < maxBytes) : undefined;
 	const hidden = files.filter((file) => file.start >= maxBytes).map((file) => file.path);
 	const parts = [];
-	if (partial) parts.push(`the remainder of ${partial.path}${hunk ? ` after ${hunk.header}` : ""}`);
-	if (hidden.length > 0) parts.push(`all of ${hidden.join(", ")}`);
+	if (partial) parts.push(`the remainder of ${inlineCode(partial.path)}${partialHunk ? ` after ${partialHunk.header}` : ""}`);
+	if (hidden.length > 0) {
+		const shown = hidden.slice(0, 5).map(inlineCode).join(", ");
+		parts.push(`all of ${shown}${hidden.length > 5 ? `, and ${hidden.length - 5} more files` : ""}`);
+	}
 	return parts.length > 0 ? `not shown: ${parts.join("; ")}` : `not shown: the diff after byte ${maxBytes}`;
 }
 
@@ -102,11 +166,13 @@ function diffOmission(diff, maxBytes) {
 export function cutDiff(diff, maxBytes = MAX_DIFF_BYTES) {
 	const bytes = Buffer.from(diff, "utf8");
 	if (bytes.length <= maxBytes) return { text: diff, truncated: false };
-	// A cut inside a multi-byte character leaves a replacement character at the end: drop it.
-	const head = bytes.subarray(0, maxBytes).toString("utf8").replace(/�+$/, "");
-	const omitted = diffOmission(diff, maxBytes);
+	// End before the line the limit falls in. The reader either sees a hunk line whole or has the note say it is partial.
+	let end = maxBytes;
+	while (end > 0 && bytes[end - 1] !== 10) end--;
+	const head = bytes.subarray(0, end).toString("utf8");
+	const omitted = diffOmission(diff, end);
 	return {
-		text: `${head}\n[the diff was cut here: only the first ${maxBytes} of ${bytes.length} bytes are shown; ${omitted}]\n`,
+		text: `${head}[the diff was cut here: only the first ${end} of ${bytes.length} bytes are shown; ${omitted}]\n`,
 		truncated: true,
 		omitted,
 	};
@@ -178,7 +244,7 @@ export function createReader({ models, model, redact = redactKeyShapes }) {
 		// A second hit is stripped, so nothing that sounds like an approval leaves this function. The cut-off
 		// note is added here too, so a large diff is never reviewed as if it were whole even when the model omits it.
 		const result = normalize(stripBannedWords(raw));
-		if (omitted) result.notChecked = [stripBannedWords(omitted), result.notChecked].filter(Boolean).join(" ");
+		if (omitted) result.notChecked = [stripBannedWords(omitted), result.notChecked].filter(Boolean).join("\n");
 		return result;
 	}
 

@@ -49,6 +49,19 @@ function headBytes(text, limit) {
 	return `${bytes.subarray(0, Math.max(0, limit - 3)).toString("utf8").replace(/�+$/, "")}...`;
 }
 
+// The machine-written omission note is never cut: it is already redacted, and clipping it would hide exactly what the
+// reader did not see. Any model text after it uses the room that remains.
+function clipNotChecked(text, limit) {
+	const value = String(text);
+	if (!value.startsWith("not shown:")) return headBytes(value, limit);
+	const newline = value.indexOf("\n");
+	const omission = newline === -1 ? value : value.slice(0, newline);
+	const rest = newline === -1 ? "" : value.slice(newline + 1);
+	const room = limit - Buffer.byteLength(omission, "utf8") - 1;
+	if (room <= 0 || rest === "") return omission;
+	return `${omission}\n${headBytes(rest, room)}`;
+}
+
 const oneLine = (text) => String(text ?? "").replace(/\s+/g, " ").trim();
 
 // A code fence that the text inside cannot close.
@@ -714,7 +727,7 @@ export function createRunner({
 					round: 2,
 					outcome: "fixed",
 					findings,
-					notChecked: headBytes(safe(found?.notChecked ?? ""), 600),
+					notChecked: clipNotChecked(safe(found?.notChecked ?? ""), 600),
 					blocking: blockingTotal,
 					...(listed.length > findings.length ? { omitted: listed.length - findings.length } : {}),
 				};
@@ -901,7 +914,7 @@ export function createRunner({
 		const listed = Array.isArray(found?.findings) ? found.findings : [];
 		const blockingTotal = listed.filter((f) => f.severity === "blocking").length;
 		const findings = compactFindings(listed, safe);
-		const notChecked = headBytes(safe(found?.notChecked ?? ""), 600);
+		const notChecked = clipNotChecked(safe(found?.notChecked ?? ""), 600);
 		await post(
 			number,
 			"review",

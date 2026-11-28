@@ -925,6 +925,18 @@ test("a key-shaped value from the reader or the coder reaches neither the ledger
 	});
 });
 
+test("a long review omission note keeps its whole file list before model text is clipped", async () => {
+	await withWorld({}, async (world) => {
+		const files = Array.from({ length: 16 }, (_, index) => `\`src/hidden-file-${index}-${"x".repeat(40)}.js\``).join(", ");
+		const omission = `not shown: all of ${files}`;
+		world.script.reviews.push({ findings: [], notChecked: `${omission}\n${"m".repeat(700)}` });
+		await world.boot().run({ number: 1 });
+		const review = world.ledger(1).find((entry) => entry.step === "review");
+		assert.equal(review.notChecked.split("\n")[0], omission);
+		assert.ok(Buffer.byteLength(review.notChecked, "utf8") > 600);
+	});
+});
+
 test("a test command with a key-shaped value stays off the ledger and out of the pull request, and still runs", async () => {
 	const key = "sk-test-not-a-key-9876543210";
 	const repos = { default: { "src/app.js": "export const value = 1;\n", ".night-shift.json": JSON.stringify({ test: `make check TOKEN=${key}` }) } };

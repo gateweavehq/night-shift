@@ -170,6 +170,16 @@ test("the ask takes what ran and the review from the ledger when the caller give
 	assert.match(text, /listed no findings\. This is not an approval/);
 });
 
+test("file names in a posted not-checked note stay inline code", async () => {
+	const { gateway, build } = world();
+	const note = "not shown: the remainder of `src/*star*.js` after @@ -1 +1 @@; all of ``src/a`b.js``, `src/[link](x).js`";
+	await build().afterPullRequest({ issue: 5, pullRequest: 7, headSha: SHA, run, reader: { findings: [], notChecked: note } });
+	const body = gateway.commentsOn(7)[0].body;
+	assert.ok(body.includes("`src/*star*.js`"), body);
+	assert.ok(body.includes("``src/a`b.js``"), body);
+	assert.ok(body.includes("`src/[link](x).js`"), body);
+});
+
 test("renderAsk always says it is not an approval and how to answer", () => {
 	const { body } = renderAsk({ issue: 1, pullRequest: 2, url: "https://example.test/pull/2" });
 	assert.match(body, /This is not an approval/);

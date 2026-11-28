@@ -55,7 +55,7 @@ ${filler}
 	const result = await reader.review({ issue, diff });
 
 	const sent = JSON.parse(gateway.calls[0].body.messages[1].content).diff;
-	const note = "not shown: the remainder of src/a.js after @@ -1 +1 @@; all of src/b.js";
+	const note = "not shown: the remainder of `src/a.js` after @@ -1 +1 @@; all of `src/b.js`";
 	assert.ok(sent.includes("the diff was cut here"), sent.slice(-500));
 	assert.ok(sent.includes(note), sent.slice(-500));
 	assert.ok(result.notChecked.includes(note));
@@ -72,14 +72,45 @@ test("the cut note reads paths with spaces and a deleted file", () => {
 		`+${"x".repeat(200)}`,
 	].join("\n");
 	const deleted = ["diff --git a/deleted.js b/deleted.js", "--- a/deleted.js", "+++ /dev/null", "@@ -1 +0,0 @@", "-x"].join("\n");
-	assert.equal(cutDiff(`${first}\n${deleted}\n`, 150).omitted, "not shown: the remainder of src/a file.js after @@ -1 +1 @@; all of deleted.js");
+	assert.equal(cutDiff(`${first}\n${deleted}\n`, 150).omitted, "not shown: the remainder of `src/a file.js` after @@ -1 +1 @@; all of `deleted.js`");
 });
 
-test("a diff at the limit is sent whole, and a cut never splits a character", () => {
+test("a diff at the limit is sent whole, and a cut falls only at a line boundary", () => {
 	assert.equal(cutDiff("x".repeat(MAX_DIFF_BYTES)).truncated, false);
-	const cut = cutDiff("eé".repeat(10), 4);
+	// Byte 4 is inside the multi-byte character and inside its line, so even that line is left out.
+	const cut = cutDiff("a\néx\n", 4);
 	assert.equal(cut.truncated, true);
-	assert.doesNotMatch(cut.text, /�/);
+	assert.ok(cut.text.startsWith("a\n[the diff was cut here: only the first 2 of 6 bytes are shown;"));
+	assert.doesNotMatch(cut.text, /�|é/);
+});
+
+test("hunk content that looks like a file header does not rename its file", () => {
+	const diff = [
+		"diff --git a/src/real.js b/src/real.js",
+		"--- a/src/real.js",
+		"+++ b/src/real.js",
+		"@@ -2 +2 @@",
+		"-old",
+		"+++ not-a-header.js",
+		"-later",
+		`+${"x".repeat(120)}`,
+		"diff --git a/src/hidden.js b/src/hidden.js",
+		"--- a/src/hidden.js",
+		"+++ b/src/hidden.js",
+		"@@ -1 +1 @@",
+		"-x",
+		"+y",
+	].join("\n");
+	const text = `${diff}\n`;
+	const cutAt = text.indexOf(`+${"x".repeat(120)}`) + 20;
+	assert.equal(cutDiff(text, cutAt).omitted, "not shown: the remainder of `src/real.js` after @@ -2 +2 @@; all of `src/hidden.js`");
+});
+
+test("rename-only and binary file headers keep their paths", () => {
+	const rename = ["diff --git a/old name.js b/new name.js", "similarity index 100%", "rename from old name.js", "rename to new name.js"].join("\n");
+	const binary = ["diff --git a/bin.dat b/bin.dat", "index 000..111 100644", "Binary files a/bin.dat and b/bin.dat differ"].join("\n");
+	assert.equal(cutDiff(`${rename}\n${binary}\n`, rename.length + 2).omitted, "not shown: all of `bin.dat`");
+	assert.equal(cutDiff(`${rename}\n`, 10).omitted, "not shown: all of `new name.js`");
 });
 
 test("findings come back sorted by rank in the shared shape, with no verdict", async () => {
