@@ -131,6 +131,7 @@ async function startService({ coderKind = "edit-loop", configExtra = {}, deps: e
 		held,
 		app: live.app,
 		runner: live.runner,
+		startup: live.startup,
 		deliveriesFile: path.join(dir, "deliveries.jsonl"),
 		ledger: (number) => readLedger(github.commentsOn(number), { login: OWNER }),
 		steps: (number) => readLedger(github.commentsOn(number), { login: OWNER }).map((e) => e.step),
@@ -539,6 +540,7 @@ test("the start-up keep-awake hold is taken before any GitHub read and covers th
 test("a /merge that was turned away with a 503 while the service restarted merges once it is back", async () => {
 	const github = createFakeGithub({ agentLogin: OWNER, hexShas: true });
 	const first = await startService({ github });
+	await first.startup;
 	first.issue(1);
 	first.issue(2);
 	await first.label(1);
@@ -566,6 +568,7 @@ test("a /merge that was turned away with a 503 while the service restarted merge
 
 test("an owner /merge whose pull request read is still pending when a restore happens sends no merge, no close and no comment", async () => {
 	await withService({}, async (t) => {
+		await t.startup;
 		t.issue(1);
 		t.issue(2);
 		await t.label(1);

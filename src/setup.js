@@ -3,7 +3,7 @@
 // Run it as `night-shift setup --repo OWNER/NAME --owner-login LOGIN ...` or `node src/setup.js ...`.
 
 import { randomBytes as nodeRandomBytes } from "node:crypto";
-import { chmod as nodeChmod, mkdir as nodeMkdir, writeFile as nodeWriteFile } from "node:fs/promises";
+import { chmod as nodeChmod, mkdir as nodeMkdir, readFile as nodeReadFile, writeFile as nodeWriteFile } from "node:fs/promises";
 import { homedir as nodeHomedir } from "node:os";
 import { realpathSync } from "node:fs";
 import { dirname, resolve } from "node:path";
@@ -25,6 +25,7 @@ const OPTIONS = {
 	"--coder-kind": "coderKind",
 	"--coder-model": "coderModel",
 	"--coder-family": "coderFamily",
+	"--coder-base-url": "coderBaseUrl",
 	"--reader-model": "readerModel",
 	"--reader-family": "readerFamily",
 	"--url": "url",
@@ -41,20 +42,73 @@ export function parseSetupArgs(argv) {
 	return out;
 }
 
-function buildConfig(options) {
+const plainObject = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
+
+async function readConfig(configPath, readFile) {
+	let saved;
+	try {
+		saved = JSON.parse(await readFile(configPath, "utf8"));
+	} catch (error) {
+		if (error?.code === "ENOENT") return {};
+		throw new Error("setup: could not read existing config at " + configPath, { cause: error });
+	}
+	if (!plainObject(saved)) throw new Error("setup: existing config must be a JSON object at " + configPath);
+	return saved;
+}
+
+function parseCoderBaseUrl(value) {
+	if (value === undefined) return undefined;
+	const message = "setup: --coder-base-url must be an https:// URL without credentials, a query or a fragment";
+	if (typeof value !== "string") throw new Error(message);
+	const input = value.trim();
+	if (!/^https:\/\/[^/\s\\]/i.test(input) || /[\s\\?#]/.test(input) || !URL.canParse(input)) throw new Error(message);
+	const url = new URL(input);
+	if (url.username || url.password) throw new Error(message);
+	return url.href;
+}
+
+// Apply defaults before saved values. Only options actually passed on this run replace saved ones.
+function applyModelOptions(config, key, defaults, options) {
+	const provided = Object.entries(options).filter(([, value]) => value !== undefined);
+	if (provided.length === 0) return;
+	const saved = config[key];
+	if (saved !== undefined && !plainObject(saved)) throw new Error(`setup: existing config "${key}" must be a JSON object`);
+	config[key] = { ...defaults, ...saved, ...Object.fromEntries(provided) };
+}
+
+function buildConfig(options, saved) {
 	if (!/^[\w.-]+\/[\w.-]+$/.test(String(options.repo ?? ""))) throw new Error('setup: --repo must look like "owner/name"');
 	if (!options.ownerLogin) throw new Error("setup: --owner-login is required");
+	// When the old login matched the old owner, the default follows a change of owner.
+	const savedAgentWasOwner =
+		typeof saved.agentLogin === "string" && saved.agentLogin.toLowerCase() === String(saved.ownerLogin ?? "").toLowerCase();
+	const savedAgentLogin = savedAgentWasOwner ? undefined : saved.agentLogin;
 	const config = {
+		...saved,
 		repo: options.repo,
-		label: options.label ?? "night-shift",
+		label: options.label ?? saved.label ?? "night-shift",
 		// The GitHub connector acts as its owner, so the agent's login is the owner's by default.
-		agentLogin: options.agentLogin ?? options.ownerLogin,
+		agentLogin: options.agentLogin ?? savedAgentLogin ?? options.ownerLogin,
 		ownerLogin: options.ownerLogin,
 	};
-	if (options.coderModel) {
-		config.coder = { kind: options.coderKind ?? "claude-code", model: options.coderModel, family: options.coderFamily ?? "anthropic" };
+	applyModelOptions(config, "coder", { kind: "claude-code", family: "anthropic" }, {
+		kind: options.coderKind,
+		model: options.coderModel,
+		family: options.coderFamily,
+		baseUrl: parseCoderBaseUrl(options.coderBaseUrl),
+	});
+	if (
+		options.coderKind !== undefined &&
+		options.coderKind !== (saved.coder?.kind ?? "claude-code") &&
+		options.coderBaseUrl === undefined
+	) {
+		// A saved endpoint belongs to the previous adapter. A change of kind starts with its defaults.
+		delete config.coder.baseUrl;
 	}
-	if (options.readerModel) config.reader = { model: options.readerModel, family: options.readerFamily ?? "openai" };
+	applyModelOptions(config, "reader", { family: "openai" }, {
+		model: options.readerModel,
+		family: options.readerFamily,
+	});
 	return config;
 }
 
@@ -84,7 +138,7 @@ export function secretPipe(secretPath, sprite = "<sprite>") {
  * @param {object} [deps]
  * @param {(file: string, args: string[]) => Promise<{code: number, stdout: string, stderr: string}>} [deps.run] runs sprite-env
  * @param {(size: number) => Buffer} [deps.randomBytes]
- * @param {{mkdir: Function, writeFile: Function, chmod: Function}} [deps.fs]
+ * @param {{mkdir: Function, writeFile: Function, chmod: Function, readFile?: Function}} [deps.fs]
  * @param {{write: (text: string) => void}} [deps.stdout]
  * @param {string} [deps.bin] the command the service runs
  * @param {Function|null} [deps.sandboxSetup] the sandbox's one-time work with sudo (`setupSandbox` from src/sandbox.js); it
@@ -97,20 +151,20 @@ export async function setup(
 		homedir = nodeHomedir,
 		run = defaultRun,
 		randomBytes = nodeRandomBytes,
-		fs = { mkdir: nodeMkdir, writeFile: nodeWriteFile, chmod: nodeChmod },
+		fs = { mkdir: nodeMkdir, writeFile: nodeWriteFile, chmod: nodeChmod, readFile: nodeReadFile },
 		stdout = process.stdout,
 		bin = BIN,
 		platform = process.platform,
 		sandboxSetup = platform === "linux" ? setupSandbox : null,
 	} = {},
 ) {
-	const config = buildConfig(options);
 	// Absolute, resolved here: setup runs on the Sprite, and the command it prints runs there too, from
 	// another working directory.
 	const paths = configPaths({ env, homedir });
 	const configPath = resolve(paths.configPath);
 	const secretPath = resolve(paths.secretPath);
 	const dir = dirname(configPath);
+	const config = buildConfig(options, await readConfig(configPath, fs.readFile ?? nodeReadFile));
 	await fs.mkdir(dir, { recursive: true, mode: 0o700 });
 
 	// "wx" never overwrites: a second setup keeps the secret GitHub already has.
@@ -182,6 +236,7 @@ const USAGE = `usage: night-shift setup --repo OWNER/NAME --owner-login LOGIN [o
   --label NAME           the issue label that wakes Night Shift (default night-shift)
   --agent-login LOGIN    the login the agent posts as (default: the owner's)
   --coder-kind KIND --coder-model MODEL --coder-family FAMILY
+  --coder-base-url URL   pin the HTTPS model endpoint (without credentials, a query or a fragment)
   --reader-model MODEL --reader-family FAMILY
   --url URL              the Sprite's public URL, for the webhook address
 `;
