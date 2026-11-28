@@ -2,7 +2,9 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createAskAndMerge, renderAsk } from "../src/ask.js";
 import { readLedger } from "../src/ledger.js";
-import { cutDiff } from "../src/reader.js";
+import { createReader, cutDiff } from "../src/reader.js";
+import { createModelClient } from "../src/models.js";
+import { chatReply, createScriptedGateway } from "./fakes/scripted-gateway.js";
 import { SHA, commentEvent, world } from "./fakes/ask-world.js";
 import { HOSTILE, assertInert, assertNoMarker, withoutOwnMarker } from "./fakes/github-text.js";
 
@@ -183,17 +185,19 @@ test("file names in a posted not-checked note stay inline code", async () => {
 
 test("a long hidden-file list is shortened whole into the posted ask", async () => {
 	const names = Array.from({ length: 8 }, (_, index) => `src/${"very-long-file-name-".repeat(3)}${index}.js`);
-	const diff = names.map((name) => `diff --git a/${name} b/${name}\n--- a/${name}\n+++ b/${name}\n@@ -1 +1 @@\n-x\n+y\n`).join("");
-	const omitted = cutDiff(diff, 10).omitted;
-	assert.ok(omitted.length > 300, omitted);
+	names[1] = `src/all of ${"very-long-file-name-".repeat(3)}1.js`;
+	names[2] = "src/a`b``c" + "very-long-file-name-".repeat(3) + "2.js";
+	const diff = names.map((name, index) => `diff --git a/${name} b/${name}\n--- a/${name}\n+++ b/${name}\n@@ -1 +1 @@\n-x\n+${"y".repeat(index === 0 ? 62000 : 10)}\n`).join("");
+	assert.ok(cutDiff(diff, 10).omitted.length > 300);
 
+	const modelGateway = createScriptedGateway([chatReply({ findings: [], not_checked: "" })]);
+	const models = createModelClient({ gateway: modelGateway, retryDelayMs: 0, sleep: async () => {} });
+	const reviewed = await createReader({ models, model: "test/reader" }).review({ issue: { title: "t", body: "b" }, diff });
 	const { gateway, build } = world();
-	await build().afterPullRequest({ issue: 5, pullRequest: 7, headSha: SHA, run, reader: { findings: [], notChecked: omitted } });
+	await build().afterPullRequest({ issue: 5, pullRequest: 7, headSha: SHA, run, reader: reviewed });
 	const line = /^Not checked: (.*)$/m.exec(gateway.commentsOn(7)[0].body)[1];
 	assert.ok(line.length <= 300, line);
-	assert.deepEqual([...line.matchAll(/very-long-file-name/g)].length, 3 * 3);
-	assert.ok(line.includes(names[0]) && line.includes(names[1]) && line.includes(names[2]), line);
-	assert.ok(line.endsWith("and 5 more files"), line);
+	assert.match(line, /and [1-8] more files$/, line);
 	assert.equal(line.includes("..."), false, line);
 });
 

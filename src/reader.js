@@ -138,13 +138,17 @@ function diffOmission(diff, maxBytes) {
 			files.push(current);
 		} else if (current && line.startsWith("rename from ")) {
 			current.oldPath = unquoteOnly(line.slice(12).trimEnd());
+			current.renamed = true;
 		} else if (current && line.startsWith("rename to ")) {
 			current.path = unquoteOnly(line.slice(10).trimEnd());
+			current.renamed = true;
 		} else if (current && line.startsWith("Binary files ")) {
 			// The paths in this line are split on " and ", which a file name can contain. The diff header is the safe source.
-			const paths = binaryPathsFromDiffHeader(line.startsWith("Binary files ") ? current.headerLine : line);
-			current.oldPath = paths.oldPath;
-			current.path = paths.path;
+			if (!current.renamed) {
+				const paths = binaryPathsFromDiffHeader(current.headerLine);
+				current.oldPath = paths.oldPath;
+				current.path = paths.path;
+			}
 		} else if (current && line.startsWith("--- ")) {
 			current.oldPath = unquoteDiffPath(line.slice(4).trimEnd());
 		} else if (current && line.startsWith("+++ ")) {

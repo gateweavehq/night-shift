@@ -20,18 +20,35 @@ function inlineCodeEnd(text, start) {
 	return close === -1 ? -1 : close + marks;
 }
 
+function inlineCodeText(token) {
+	let marks = 0;
+	while (token[marks] === "`") marks++;
+	let inner = token.slice(marks, -marks);
+	if (inner.startsWith(" ") && inner.endsWith(" ") && inner.trim() !== "") inner = inner.slice(1, -1);
+	return inner;
+}
+
+function codeSpan(text) {
+	const longest = Math.max(0, ...[...String(text).matchAll(/`+/g)].map((match) => match[0].length));
+	const marks = "`".repeat(longest + 1);
+	const padding = /^[`\s]|[`\s]$/.test(text) ? " " : "";
+	return `${marks}${padding}${text}${padding}${marks}`;
+}
+
 // Shorten the machine-written list of hidden files by naming fewer of them. The count ending is never cut,
 // and a file name is either a whole inline-code span or left out.
 function shortenHiddenFileList(text, max) {
 	const phrase = "all of ";
-	const at = text.indexOf(phrase);
+	const direct = "not shown: all of ";
+	const separate = text.indexOf("; all of ");
+	const at = text.startsWith(direct) ? direct.length - phrase.length : separate === -1 ? -1 : separate + 2;
 	if (at === -1) return null;
 	let pos = at + phrase.length;
 	const names = [];
 	while (text[pos] === "`") {
 		const end = inlineCodeEnd(text, pos);
 		if (end === -1) return null;
-		names.push(text.slice(pos, end));
+		names.push(codeSpan(inlineCodeText(text.slice(pos, end))));
 		pos = end;
 		if (text.startsWith(", ", pos) && text[pos + 2] === "`") pos += 2;
 		else break;
