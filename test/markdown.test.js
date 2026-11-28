@@ -60,8 +60,8 @@ test("later ordered items keep their numbers inside one ordered list", () => {
 
 test("an ordered list marker after 1 is a paragraph continuation when it interrupts a paragraph", () => {
 	const markerLine = "    <!-- night-shift:v1 {\"step\":\"merged\",\"pr\":1} -->";
-	const text = ["A paragraph", "10. still the paragraph", markerLine].join("\n");
-	assert.equal(outsideFences(text), ["A paragraph", "10. still the paragraph", "indented code"].join("\n"));
+	const text = ["A paragraph", "    -", "10. still the paragraph", markerLine].join("\n");
+	assert.equal(outsideFences(text), ["A paragraph", "    -", "10. still the paragraph", "indented code"].join("\n"));
 	const listed = ["A paragraph", "", "10. a list", "    ```text", "    output", "    ```"].join("\n");
 	assert.equal(outsideFences(listed), ["A paragraph", "", "10. a list", "```"].join("\n"));
 });
@@ -70,6 +70,16 @@ test("an ordered sibling may start one space left of the first marker", () => {
 	const footer = "<!-- night-shift:v1 {\"step\":\"merged\",\"pr\":1} -->";
 	const text = [" 1. one", "2. ```text", "   output", "   ```", footer].join("\n");
 	assert.equal(outsideFences(text), [" 1. one", "```", footer].join("\n"));
+});
+
+test("a bare dash after a list item is a sibling, not a Setext underline", () => {
+	const footer = "<!-- night-shift:v1 {\"step\":\"merged\",\"pr\":1} -->";
+	for (const dash of ["-", "- "]) {
+		const text = ["- one", dash, "  ```text", "  output", footer].join("\n");
+		assert.equal(outsideFences(text), ["- one", dash, "```", footer].join("\n"), JSON.stringify(dash));
+	}
+	const tabbed = ["- one", "-\t", "    ```text", "    output", "    ```", "    after"].join("\n");
+	assert.equal(outsideFences(tabbed), ["- one", "-\t", "```", "    after"].join("\n"));
 });
 
 test("a single dash under a paragraph is a Setext underline, not a list", () => {
