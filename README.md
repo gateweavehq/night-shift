@@ -23,7 +23,7 @@ Built for Fly.io's Hacksgiving 2026. Plain JavaScript for Node 22 or later, no n
 
 ## Demo
 
-https://github.com/user-attachments/assets/057fd175-623d-4587-8f6b-feefad5e3cdf
+https://github.com/user-attachments/assets/c17b745d-cdf6-4b5e-b2a1-c46bc882ae18
 
 A real run on 27 November 2026 against [xgame92/night-shift-demo](https://github.com/xgame92/night-shift-demo), with
 nothing staged:
