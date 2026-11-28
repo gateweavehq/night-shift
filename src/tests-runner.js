@@ -197,7 +197,7 @@ export function defaultKillTree(child, { platform = process.platform, spawn = no
  * Runs the repository's tests. Resolves with the exit code, the duration and the last 2 KB of
  * output. After a timeout `exitCode` is null and `timedOut` is true, and `cleanup` says whether the
  * process tree was confirmed stopped: `{ confirmed: true }`, or `{ confirmed: false, detail }`, in
- * which case the output also says so. Without a timeout `cleanup` is null. `started` is true once the
+ * which case the output also says so. Without a timeout `cleanup` is null. `signal` is the signal the child closed with, or null. `started` is true once the
  * child process was created (its "spawn" event), whatever came after: a signal, a timeout or a bad exit.
  * A command that never started has `started: false`.
  *
@@ -244,6 +244,7 @@ export async function runTests({
 		let closed = false;
 		let cleanup = null;
 		let started = false;
+		let closeSignal = null;
 		let timer;
 		let onClosed = () => {};
 
@@ -268,6 +269,7 @@ export async function runTests({
 				exitCode,
 				timedOut,
 				started,
+				signal: closeSignal,
 				cleanup,
 				durationMs: Math.max(0, now() - startedAt),
 				output: Buffer.from(output, "utf8").subarray(-OUTPUT_TAIL_BYTES).toString("utf8").replace(/^�+/, ""),
@@ -299,6 +301,7 @@ export async function runTests({
 		});
 		child.on("close", (code, signal) => {
 			closed = true;
+			closeSignal = signal ?? null;
 			onClosed();
 			// After a timeout the result waits for the kill to be confirmed.
 			if (!timedOut) finish(code ?? (signal ? null : 1));

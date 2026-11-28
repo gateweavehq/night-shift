@@ -342,6 +342,7 @@ test("a child that was created and then died on a signal has started, though it 
 	const result = await runTests({ dir: ".", command: "x", spawn: () => startedChild((child) => child.emit("close", null, "SIGKILL")) });
 	assert.equal(result.started, true);
 	assert.equal(result.exitCode, null);
+	assert.equal(result.signal, "SIGKILL");
 	assert.equal(result.timedOut, false);
 });
 

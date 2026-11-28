@@ -53,7 +53,7 @@ function readerLines(reader) {
 		// read as part of its last item.
 		const items = findings.slice(0, MAX_FINDINGS_SHOWN).map((finding, index) => {
 			const where = finding.file ? ` ${clip(finding.line ? `${finding.file}:${finding.line}` : finding.file, 120)}` : "";
-			return `${Number.isInteger(finding.rank) ? finding.rank : index + 1}. ${clip(finding.severity, 20) || "unknown"}${where}: ${clip(finding.claim)}`;
+			return `${index + 1}. ${clip(finding.severity, 20) || "unknown"}${where}: ${clip(finding.claim)}`;
 		});
 		lines.push(items.join("\n"));
 		if (findings.length > MAX_FINDINGS_SHOWN) {

@@ -868,9 +868,11 @@ test("a command that started is recorded whatever ended it, and one that never s
 	});
 	await withWorld({}, async (world) => {
 		// The child was created and then died on a signal: no exit code and no timeout, but the command ran.
-		world.script.tests.push({ exitCode: null, timedOut: false, started: true, output: "" });
+		world.script.tests.push({ exitCode: null, timedOut: false, started: true, signal: "SIGTERM", output: "" });
 		await assert.rejects(() => world.boot().run({ number: 1 }), ProcessRestarted);
 		assert.equal(world.ledger(1).at(-1).testCommand, "npm test");
+		assert.match(world.ledger(1).at(-1).lesson, /was killed by SIGTERM/);
+		assert.doesNotMatch(world.ledger(1).at(-1).lesson, /could not run/);
 		await world.boot().recover();
 		assert.equal(await world.journal().testCommand(), "npm test");
 	});
