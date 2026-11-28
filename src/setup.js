@@ -42,48 +42,66 @@ export function parseSetupArgs(argv) {
 	return out;
 }
 
-function buildConfig(options) {
-	if (!/^[\w.-]+\/[\w.-]+$/.test(String(options.repo ?? ""))) throw new Error('setup: --repo must look like "owner/name"');
-	if (!options.ownerLogin) throw new Error("setup: --owner-login is required");
-	const config = {
-		repo: options.repo,
-		label: options.label ?? "night-shift",
-		// The GitHub connector acts as its owner, so the agent's login is the owner's by default.
-		agentLogin: options.agentLogin ?? options.ownerLogin,
-		ownerLogin: options.ownerLogin,
-	};
-	let coderBaseUrl;
-	if (options.coderBaseUrl !== undefined) {
-		try {
-			coderBaseUrl = new URL(options.coderBaseUrl);
-		} catch {
-			throw new Error("setup: --coder-base-url must be an https:// URL");
-		}
-		if (coderBaseUrl.protocol !== "https:") throw new Error("setup: --coder-base-url must be an https:// URL");
-		coderBaseUrl = options.coderBaseUrl.trim();
-	}
-	if (options.coderModel || coderBaseUrl) {
-		config.coder = {
-			kind: options.coderKind ?? "claude-code",
-			...(options.coderModel ? { model: options.coderModel } : {}),
-			family: options.coderFamily ?? "anthropic",
-			...(coderBaseUrl ? { baseUrl: coderBaseUrl } : {}),
-		};
-	}
-	if (options.readerModel) config.reader = { model: options.readerModel, family: options.readerFamily ?? "openai" };
-	return config;
-}
-
 const plainObject = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
 
-// Fields setup has no argument for stay as they are. For object fields such as coder and reader,
-// one level is merged so a new model does not remove a pinned base URL.
-function mergeConfig(existing, fresh) {
-	const merged = { ...existing, ...fresh };
-	for (const key of new Set([...Object.keys(existing), ...Object.keys(fresh)])) {
-		if (plainObject(existing[key]) && plainObject(fresh[key])) merged[key] = { ...existing[key], ...fresh[key] };
+async function readConfig(configPath, readFile) {
+	let saved;
+	try {
+		saved = JSON.parse(await readFile(configPath, "utf8"));
+	} catch (error) {
+		if (error?.code === "ENOENT") return {};
+		throw new Error("setup: could not read existing config at " + configPath, { cause: error });
 	}
-	return merged;
+	if (!plainObject(saved)) throw new Error("setup: existing config must be a JSON object at " + configPath);
+	return saved;
+}
+
+function parseCoderBaseUrl(value) {
+	if (value === undefined) return undefined;
+	const message = "setup: --coder-base-url must be an https:// URL without credentials, a query or a fragment";
+	if (typeof value !== "string") throw new Error(message);
+	const input = value.trim();
+	if (!/^https:\/\/[^/\s\\]/i.test(input) || /[\s\\?#]/.test(input) || !URL.canParse(input)) throw new Error(message);
+	const url = new URL(input);
+	if (url.username || url.password) throw new Error(message);
+	return input;
+}
+
+// Apply defaults before saved values. Only options actually passed on this run replace saved ones.
+function applyModelOptions(config, key, defaults, options) {
+	const provided = Object.entries(options).filter(([, value]) => value !== undefined);
+	if (provided.length === 0) return;
+	const saved = config[key];
+	if (saved !== undefined && !plainObject(saved)) throw new Error(`setup: existing config "${key}" must be a JSON object`);
+	config[key] = { ...defaults, ...saved, ...Object.fromEntries(provided) };
+}
+
+function buildConfig(options, saved) {
+	if (!/^[\w.-]+\/[\w.-]+$/.test(String(options.repo ?? ""))) throw new Error('setup: --repo must look like "owner/name"');
+	if (!options.ownerLogin) throw new Error("setup: --owner-login is required");
+	// When the old login matched the old owner, the default follows a change of owner.
+	const savedAgentWasOwner =
+		typeof saved.agentLogin === "string" && saved.agentLogin.toLowerCase() === String(saved.ownerLogin ?? "").toLowerCase();
+	const savedAgentLogin = savedAgentWasOwner ? undefined : saved.agentLogin;
+	const config = {
+		...saved,
+		repo: options.repo,
+		label: options.label ?? saved.label ?? "night-shift",
+		// The GitHub connector acts as its owner, so the agent's login is the owner's by default.
+		agentLogin: options.agentLogin ?? savedAgentLogin ?? options.ownerLogin,
+		ownerLogin: options.ownerLogin,
+	};
+	applyModelOptions(config, "coder", { kind: "claude-code", family: "anthropic" }, {
+		kind: options.coderKind,
+		model: options.coderModel,
+		family: options.coderFamily,
+		baseUrl: parseCoderBaseUrl(options.coderBaseUrl),
+	});
+	applyModelOptions(config, "reader", { family: "openai" }, {
+		model: options.readerModel,
+		family: options.readerFamily,
+	});
+	return config;
 }
 
 const BIN = fileURLToPath(new URL("../bin/night-shift.js", import.meta.url));
@@ -112,7 +130,7 @@ export function secretPipe(secretPath, sprite = "<sprite>") {
  * @param {object} [deps]
  * @param {(file: string, args: string[]) => Promise<{code: number, stdout: string, stderr: string}>} [deps.run] runs sprite-env
  * @param {(size: number) => Buffer} [deps.randomBytes]
- * @param {{mkdir: Function, writeFile: Function, chmod: Function, readFile: Function}} [deps.fs]
+ * @param {{mkdir: Function, writeFile: Function, chmod: Function, readFile?: Function}} [deps.fs]
  * @param {{write: (text: string) => void}} [deps.stdout]
  * @param {string} [deps.bin] the command the service runs
  * @param {Function|null} [deps.sandboxSetup] the sandbox's one-time work with sudo (`setupSandbox` from src/sandbox.js); it
@@ -132,13 +150,13 @@ export async function setup(
 		sandboxSetup = platform === "linux" ? setupSandbox : null,
 	} = {},
 ) {
-	const freshConfig = buildConfig(options);
 	// Absolute, resolved here: setup runs on the Sprite, and the command it prints runs there too, from
 	// another working directory.
 	const paths = configPaths({ env, homedir });
 	const configPath = resolve(paths.configPath);
 	const secretPath = resolve(paths.secretPath);
 	const dir = dirname(configPath);
+	const config = buildConfig(options, await readConfig(configPath, fs.readFile ?? nodeReadFile));
 	await fs.mkdir(dir, { recursive: true, mode: 0o700 });
 
 	// "wx" never overwrites: a second setup keeps the secret GitHub already has.
@@ -151,14 +169,6 @@ export async function setup(
 		newSecret = false;
 	}
 	await fs.chmod(secretPath, 0o600);
-	let existing = {};
-	try {
-		const parsed = JSON.parse(await fs.readFile(configPath, "utf8"));
-		if (plainObject(parsed)) existing = parsed;
-	} catch {
-		// No readable or valid earlier config: setup writes a fresh one, as before.
-	}
-	const config = mergeConfig(existing, freshConfig);
 	await fs.writeFile(configPath, `${JSON.stringify(config, null, "\t")}\n`, { mode: 0o600 });
 
 	const created = await run("sprite-env", [
@@ -218,7 +228,7 @@ const USAGE = `usage: night-shift setup --repo OWNER/NAME --owner-login LOGIN [o
   --label NAME           the issue label that wakes Night Shift (default night-shift)
   --agent-login LOGIN    the login the agent posts as (default: the owner's)
   --coder-kind KIND --coder-model MODEL --coder-family FAMILY
-  --coder-base-url URL     pin the coder model endpoint (must be https)
+  --coder-base-url URL   pin the HTTPS model endpoint (without credentials, a query or a fragment)
   --reader-model MODEL --reader-family FAMILY
   --url URL              the Sprite's public URL, for the webhook address
 `;
