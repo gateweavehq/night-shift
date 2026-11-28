@@ -43,15 +43,36 @@ test("the response schema has no verdict or approval field", async () => {
 	assert.doesNotMatch(JSON.stringify(schema), /verdict|approv/i);
 });
 
-test("a diff over 60 KB is cut and the reader is told", async () => {
-	const { gateway, reader } = setup([chatReply({ findings: [], not_checked: "" })]);
-	await reader.review({ issue, diff: "x".repeat(MAX_DIFF_BYTES + 5000) });
+test("a diff over 60 KB is cut and the review says which files and hunks were not seen", async () => {
+	const file = (name, filler) => `diff --git a/${name} b/${name}
+--- a/${name}
++++ b/${name}
+@@ -1 +1 @@
+${filler}
+`;
+	const diff = file("src/a.js", `+${"x".repeat(MAX_DIFF_BYTES)}`) + file("src/b.js", "+small");
+	const { gateway, reader } = setup([chatReply({ findings: [], not_checked: "model note" })]);
+	const result = await reader.review({ issue, diff });
 
 	const sent = JSON.parse(gateway.calls[0].body.messages[1].content).diff;
-	assert.match(sent, /the diff was cut here: only the first 61440 of 66440 bytes are shown/);
-	assert.ok(sent.startsWith("x".repeat(MAX_DIFF_BYTES)));
-	assert.ok(sent.length < MAX_DIFF_BYTES + 200);
+	const note = "not shown: the remainder of src/a.js after @@ -1 +1 @@; all of src/b.js";
+	assert.ok(sent.includes("the diff was cut here"), sent.slice(-500));
+	assert.ok(sent.includes(note), sent.slice(-500));
+	assert.ok(result.notChecked.includes(note));
+	assert.ok(result.notChecked.includes("model note"));
 	assert.match(gateway.calls[0].body.messages[0].content, /cut/);
+});
+
+test("the cut note reads paths with spaces and a deleted file", () => {
+	const first = [
+		"diff --git a/src/a file.js b/src/a file.js",
+		"--- a/src/a file.js",
+		"+++ b/src/a file.js",
+		"@@ -1 +1 @@",
+		`+${"x".repeat(200)}`,
+	].join("\n");
+	const deleted = ["diff --git a/deleted.js b/deleted.js", "--- a/deleted.js", "+++ /dev/null", "@@ -1 +0,0 @@", "-x"].join("\n");
+	assert.equal(cutDiff(`${first}\n${deleted}\n`, 150).omitted, "not shown: the remainder of src/a file.js after @@ -1 +1 @@; all of deleted.js");
 });
 
 test("a diff at the limit is sent whole, and a cut never splits a character", () => {

@@ -48,18 +48,67 @@ const REASK =
 	"Your last answer used a word that sounds like an approval. You do not approve. " +
 	"Answer again, in the same format, without the words approve, LGTM, looks good or ready to merge.";
 
+function unquoteDiffPath(token) {
+	const path = token.startsWith('"') && token.endsWith('"') ? token.slice(1, -1) : token;
+	return path.startsWith("b/") || path.startsWith("a/") ? path.slice(2) : path;
+}
+
+function pathFromDiffHeader(line) {
+	const tokens = line.trim().match(/"(?:\\.|[^"\\])*"|\S+/g) ?? [];
+	// Paths with spaces are not quoted in this header, so use the last b/ token and join the rest back.
+	const bIndex = tokens.findLastIndex((token) => token.startsWith("b/") || token.startsWith('"b/'));
+	const token = bIndex === -1 ? tokens[3] : tokens.slice(bIndex).join(" ");
+	return unquoteDiffPath(token ?? "") || "an unknown file";
+}
+
+// Where the cut falls in the unified diff, as the file and hunk it leaves incomplete and the files it hides whole.
+function diffOmission(diff, maxBytes) {
+	const files = [];
+	const hunks = [];
+	let current = null;
+	let offset = 0;
+	for (const line of diff.split(/(?<=\n)/)) {
+		if (line === "") continue;
+		const start = offset;
+		if (line.startsWith("diff --git ")) {
+			current = { path: pathFromDiffHeader(line), start, end: 0 };
+			files.push(current);
+		} else if (current && line.startsWith("--- ")) {
+			current.oldPath = unquoteDiffPath(line.slice(4).trimEnd());
+		} else if (current && line.startsWith("+++ ")) {
+			const next = line.slice(4).trimEnd();
+			current.path = next === "/dev/null" ? current.oldPath || current.path : unquoteDiffPath(next);
+		} else if (current && line.startsWith("@@ ")) {
+			const header = line.trim().match(/^@@.*?@@/)?.[0];
+			if (header) hunks.push({ file: current, header, start });
+		}
+		offset += Buffer.byteLength(line, "utf8");
+	}
+	for (const [index, file] of files.entries()) file.end = files[index + 1]?.start ?? offset;
+
+	const partial = [...files].reverse().find((file) => file.start < maxBytes && maxBytes < file.end);
+	const hunk = partial ? [...hunks].reverse().find((item) => item.file === partial && item.start < maxBytes) : undefined;
+	const hidden = files.filter((file) => file.start >= maxBytes).map((file) => file.path);
+	const parts = [];
+	if (partial) parts.push(`the remainder of ${partial.path}${hunk ? ` after ${hunk.header}` : ""}`);
+	if (hidden.length > 0) parts.push(`all of ${hidden.join(", ")}`);
+	return parts.length > 0 ? `not shown: ${parts.join("; ")}` : `not shown: the diff after byte ${maxBytes}`;
+}
+
 /**
- * Cuts a diff to `maxBytes` of UTF-8 and appends a line that says so.
- * @returns {{ text: string, truncated: boolean }}
+ * Cuts a diff to `maxBytes` of UTF-8 and appends a line that says what is not shown.
+ * @returns {{ text: string, truncated: boolean, omitted?: string }}
  */
 export function cutDiff(diff, maxBytes = MAX_DIFF_BYTES) {
 	const bytes = Buffer.from(diff, "utf8");
 	if (bytes.length <= maxBytes) return { text: diff, truncated: false };
 	// A cut inside a multi-byte character leaves a replacement character at the end: drop it.
 	const head = bytes.subarray(0, maxBytes).toString("utf8").replace(/�+$/, "");
+	const omitted = diffOmission(diff, maxBytes);
 	return {
-		text: `${head}\n[the diff was cut here: only the first ${maxBytes} of ${bytes.length} bytes are shown]\n`,
+		text: `${head}\n[the diff was cut here: only the first ${maxBytes} of ${bytes.length} bytes are shown; ${omitted}]\n`,
 		truncated: true,
+		omitted,
 	};
 }
 
@@ -109,7 +158,7 @@ export function createReader({ models, model, redact = redactKeyShapes }) {
 	 */
 	async function review({ issue, diff }) {
 		// Redacted whole before the cut: a cut inside a token would leave its start for the model.
-		const { text: shownDiff } = cutDiff(redact(String(diff ?? "")));
+		const { text: shownDiff, omitted } = cutDiff(redact(String(diff ?? "")));
 		// Exactly these three fields leave the Sprite for the reader.
 		const messages = [
 			{ role: "system", content: SYSTEM_PROMPT },
@@ -126,8 +175,11 @@ export function createReader({ models, model, redact = redactKeyShapes }) {
 		if (hasBannedWords(raw)) {
 			raw = await answer([...messages, { role: "user", content: REASK }]);
 		}
-		// A second hit is stripped, so nothing that sounds like an approval leaves this function.
-		return normalize(stripBannedWords(raw));
+		// A second hit is stripped, so nothing that sounds like an approval leaves this function. The cut-off
+		// note is added here too, so a large diff is never reviewed as if it were whole even when the model omits it.
+		const result = normalize(stripBannedWords(raw));
+		if (omitted) result.notChecked = [stripBannedWords(omitted), result.notChecked].filter(Boolean).join(" ");
+		return result;
 	}
 
 	return { review };
