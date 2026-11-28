@@ -166,6 +166,23 @@ test("renderAsk always says it is not an approval and how to answer", () => {
 	assert.match(body, /\/close/);
 });
 
+test("finding ranks cannot break the numbered list", () => {
+	const { body } = renderAsk({
+		issue: 5,
+		pullRequest: 7,
+		url: "u",
+		reader: {
+			findings: [
+				{ rank: -2, severity: "blocking", claim: "first" },
+				{ rank: 9_999_999_999, severity: "nit", claim: "second" },
+			],
+		},
+	});
+	assert.match(body, /1\. blocking: first\n2\. nit: second/);
+	assert.equal(body.includes("-2."), false);
+	assert.equal(body.includes("9999999999."), false);
+});
+
 test("the four-dependency call works and has no mail hook", async () => {
 	const { gateway, config } = world();
 	const ask = createAskAndMerge({ gateway, config, log: { info() {}, warn() {}, error() {} } });
