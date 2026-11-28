@@ -19,7 +19,7 @@ import { blockingCount, createRunner, giveUpReason, planFromLedger } from "../sr
 import { spawnCloseNullChild } from "./fakes/close-null-child.js";
 import { createFakeGithub } from "./fakes/fake-github.js";
 import { HOSTILE, assertInert, assertNoMarker, withoutOwnMarker } from "./fakes/github-text.js";
-import { createFakeSpriteEnv, createFakeSpriteStore, ProcessRestarted } from "./fakes/fake-sprite-env.js";
+import { createFakeSpriteEnv, createFakeSpriteStore, ProcessRestarted, restoreThatReturns } from "./fakes/fake-sprite-env.js";
 import { chatReply, createScriptedGateway } from "./fakes/scripted-gateway.js";
 import { createFakeWorkspaceFactory } from "./fakes/fake-workspace.js";
 import { createWorkspace as createRealWorkspace, openWorkspace as openRealWorkspace } from "../src/workspace.js";
@@ -1870,13 +1870,8 @@ test("a job waiting for recovery sees the halt and does not restore a second tim
 
 		world.events.length = 0;
 		const inner = createFakeSpriteEnv({ root: world.disk, store: world.store });
-		const spriteEnv = {
-			...inner,
-			restore: async (id) => {
-				world.events.push(`restore ${id}`);
-				// A restore that returns before the restart, with the marker still on disk.
-			},
-		};
+		// A restore that returns before the restart, with the marker still on disk.
+		const spriteEnv = restoreThatReturns(inner, (id) => world.events.push(`restore ${id}`));
 		const calls = [];
 		const watching = {
 			call: async (provider, method, apiPath, body, options) => {

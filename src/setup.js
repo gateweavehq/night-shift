@@ -69,6 +69,9 @@ function parseCoderBaseUrl(value) {
 
 // Apply defaults before saved values. Only options actually passed on this run replace saved ones.
 function applyModelOptions(config, key, defaults, options) {
+	for (const [name, value] of Object.entries(options)) {
+		if (value !== undefined && String(value).trim() === "") throw new Error(`setup: --${key}-${name.replace(/[A-Z]/g, (letter) => `-${letter.toLowerCase()}`)} must not be empty`);
+	}
 	const provided = Object.entries(options).filter(([, value]) => value !== undefined);
 	if (provided.length === 0) return;
 	const saved = config[key];
