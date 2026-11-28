@@ -17,11 +17,11 @@ export function createServer({
 	bodyTimeoutMs = BODY_TIMEOUT_MS,
 }) {
 	function reply(res, status, body) {
-		const text = JSON.stringify(body);
-		res.writeHead(status, { "content-type": "application/json", "content-length": Buffer.byteLength(text) });
+		const bytes = Buffer.from(JSON.stringify(body), "utf8");
+		res.writeHead(status, { "content-type": "application/json", "content-length": bytes.length });
 		const step = 64 * 1024;
-		if (text.length <= step) {
-			res.end(text);
+		if (bytes.length <= step) {
+			res.end(bytes);
 			return undefined;
 		}
 		return (async () => {
@@ -34,10 +34,10 @@ export function createServer({
 				res.once("drain", done);
 				res.once("close", done);
 			});
-			for (let at = 0; at < text.length; at += step) {
+			for (let at = 0; at < bytes.length; at += step) {
 				if (res.destroyed) return;
 				try {
-					if (!res.write(text.slice(at, at + step))) await unblocked();
+					if (!res.write(bytes.subarray(at, at + step))) await unblocked();
 				} catch {
 					return;
 				}
@@ -68,20 +68,34 @@ export function createServer({
 			if (!serverClosing && !res.writableFinished) logAbort();
 		});
 		try {
-			if (path !== "/webhook") return reply(res, 404, { error: "not found" });
-			if (req.method !== "POST") return reply(res, 405, { error: "use POST" });
-
-			const chunks = [];
-			let size = 0;
-			readingBody = true;
+			const stopBodyTimer = () => clearTimeout(bodyTimer);
 			const bodyTimer = bodyTimeoutMs > 0
 				? setTimeout(() => {
 						bodyTimedOut = true;
 						log.info("request body timed out", request);
-						reply(res, 408, { error: "request body timed out" });
-						req.destroy(new Error("request body timed out"));
+						const destroy = () => req.destroy(new Error("request body timed out"));
+						if (res.writableFinished) destroy();
+						else res.once("finish", destroy);
+						if (!res.headersSent) reply(res, 408, { error: "request body timed out" });
 					}, bodyTimeoutMs)
 				: null;
+			req.once("end", stopBodyTimer);
+			req.once("close", stopBodyTimer);
+
+			if (path !== "/webhook") {
+				req.resume();
+				await reply(res, 404, { error: "not found" });
+				return;
+			}
+			if (req.method !== "POST") {
+				req.resume();
+				await reply(res, 405, { error: "use POST" });
+				return;
+			}
+
+			const chunks = [];
+			let size = 0;
+			readingBody = true;
 			try {
 				for await (const chunk of req) {
 					size += chunk.length;
@@ -93,8 +107,9 @@ export function createServer({
 					}
 					chunks.push(chunk);
 				}
-			} finally {
-				clearTimeout(bodyTimer);
+			} catch (error) {
+				stopBodyTimer();
+				throw error;
 			}
 			readingBody = false;
 			const { status, body } = await handler.handle({ headers: req.headers, rawBody: Buffer.concat(chunks) });
@@ -109,8 +124,7 @@ export function createServer({
 			if (!res.headersSent) reply(res, 500, { error: "internal error" });
 		}
 	});
-	// Node's own whole-request timer is replaced by the body timer above, which can tell a timeout
-	// from an abort.
+	// The timer above keeps Node's request deadline even for an upload answered before its body is read.
 	server.requestTimeout = 0;
 	return server;
 }

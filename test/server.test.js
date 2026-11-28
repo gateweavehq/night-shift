@@ -55,7 +55,9 @@ test("a client that aborts mid-body is info, with method, path and delivery", as
 			socket.on("close", resolve);
 		});
 		await until(() => t.entries.some((entry) => entry.message === "request aborted by the client"), "the abort log");
-		const entry = t.entries.find((item) => item.message === "request aborted by the client");
+		const aborts = t.entries.filter((item) => item.message === "request aborted by the client");
+		assert.equal(aborts.length, 1);
+		const entry = aborts[0];
 		assert.equal(entry.level, "info");
 		assert.equal(entry.method, "POST");
 		assert.equal(entry.path, "/webhook");
@@ -101,11 +103,11 @@ test("a body timeout answers 408 and is logged as a timeout", async () => {
 						"\r\n" +
 						'{"partial-body"',
 				);
+				setTimeout(() => socket.destroy(), 200);
 			});
 			socket.on("data", (chunk) => {
 				data += chunk;
 			});
-			setTimeout(() => socket.destroy(), 200);
 			socket.on("close", () => resolve(data));
 		});
 		assert.match(received, /^HTTP\/1\.1 408\b/);
@@ -130,9 +132,15 @@ test("a disconnect after response headers but before the body finishes is an abo
 	const proxy = net.createServer((downstream) => {
 		const upstream = net.connect(t.port, "127.0.0.1");
 		downstream.pipe(upstream);
-		upstream.once("readable", () => {
-			const first = upstream.read(1024) ?? upstream.read();
-			downstream.write(first, () => {
+		let received = Buffer.alloc(0);
+		let closed = false;
+		upstream.on("data", (chunk) => {
+			if (closed) return;
+			received = Buffer.concat([received, chunk]);
+			const end = received.indexOf("\r\n\r\n");
+			if (end === -1) return;
+			closed = true;
+			downstream.write(received.subarray(0, end + 4), () => {
 				downstream.destroy();
 				upstream.destroy();
 			});
@@ -149,10 +157,72 @@ test("a disconnect after response headers but before the body finishes is an abo
 			socket.on("close", resolve);
 		});
 		await until(() => t.entries.some((entry) => entry.message === "request aborted by the client"), "the abort log");
+		assert.equal(t.entries.filter((item) => item.message === "request aborted by the client").length, 1);
 		assert.equal(t.entries.some((item) => item.level === "error"), false);
 	} finally {
 		await new Promise((resolve) => proxy.close(resolve));
 		await t.close();
+	}
+});
+
+test("a normal completion logs no abort", async () => {
+	const t = await setup(okHandler());
+	try {
+		const response = await fetch(`http://127.0.0.1:${t.port}/webhook`, { method: "POST", body: "{}" });
+		assert.equal(response.status, 200);
+		await response.text();
+		await new Promise((resolve) => setTimeout(resolve, 20));
+		assert.equal(t.entries.filter((item) => item.message === "request aborted by the client").length, 0);
+	} finally {
+		await t.close();
+	}
+});
+
+test("a large response is written as bytes and never splits a surrogate pair", async () => {
+	const big = `${"x".repeat(65527)}😀y`;
+	const expected = JSON.stringify({ big });
+	const t = await setup(okHandler({ big }));
+	try {
+		const response = await fetch(`http://127.0.0.1:${t.port}/webhook`, { method: "POST", body: "{}" });
+		assert.equal(response.status, 200);
+		assert.equal(response.headers.get("content-length"), String(Buffer.byteLength(expected)));
+		assert.equal(await response.text(), expected);
+	} finally {
+		await t.close();
+	}
+});
+
+test("an upload rejected as 404 or 405 still reaches its request deadline", async () => {
+	for (const request of [
+		["POST", "/elsewhere", "404"],
+		["GET", "/webhook", "405"],
+	]) {
+		const [method, path, status] = request;
+		const t = await setup(okHandler(), { bodyTimeoutMs: 30 });
+		try {
+			const outcome = await new Promise((resolve) => {
+				let data = "";
+				const socket = net.connect(t.port, "127.0.0.1", () => {
+					socket.write(`${method} ${path} HTTP/1.1\r\nhost: 127.0.0.1\r\ncontent-length: 1000\r\nconnection: close\r\n\r\npartial`);
+				});
+				socket.on("data", (chunk) => {
+					data += chunk;
+				});
+				const stuck = setTimeout(() => {
+					socket.destroy();
+					resolve({ data, stuck: true });
+				}, 250);
+				socket.on("close", () => {
+					clearTimeout(stuck);
+					resolve({ data, stuck: false });
+				});
+			});
+			assert.equal(outcome.stuck, false, `${method} ${path}`);
+			assert.match(outcome.data, new RegExp(`^HTTP/1\\.1 ${status}\\b`));
+			await until(() => t.entries.some((entry) => entry.message === "request body timed out"), "the timeout log");
+		} finally {
+			await t.close();
+		}
 	}
 });
 
