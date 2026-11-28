@@ -92,6 +92,25 @@ export function createFakeGithub({ repo = "acme/widgets", agentLogin = "night-sh
 			const hash = createHash("sha1").update(JSON.stringify([body.base_tree, body.tree])).digest("hex").slice(0, 12);
 			return json(201, { sha: `tree-${hash}` });
 		}
+		match = /^\/compare\/([^/]+)\.\.\.([^/]+)$/.exec(rest);
+		if (match && method === "GET") {
+			const [, base, head] = match;
+			const parents = new Map(state.commits.map((commit) => [commit.sha, commit.parents ?? []]));
+			const contains = (start, target) => {
+				const seen = new Set();
+				const stack = [start];
+				while (stack.length > 0) {
+					const sha = stack.pop();
+					if (sha === target) return true;
+					if (sha === undefined || seen.has(sha)) continue;
+					seen.add(sha);
+					stack.push(...(parents.get(sha) ?? []));
+				}
+				return false;
+			};
+			const status = base === head ? "identical" : contains(head, base) ? "ahead" : contains(base, head) ? "behind" : "diverged";
+			return json(200, { status });
+		}
 		if (method === "POST" && rest === "/git/commits") {
 			// The ask only takes real-looking commit ids, so a test that goes through it asks for them.
 			const sha = hexShas ? createHash("sha1").update(`commit-${state.commits.length + 1}`).digest("hex") : `commit-${state.commits.length + 1}`;
