@@ -536,7 +536,7 @@ export function createRunner({
 			// findings shown are the first read's and say so.
 			const final = current.fixed ? current.final : undefined;
 			const finalRead = final !== undefined && final.readFailed !== true && Array.isArray(final.findings);
-			const shown = finalRead ? { findings: final.findings, notChecked: final.notChecked ?? "" } : review;
+			const shown = finalRead ? { findings: final.findings, notChecked: final.notChecked ?? "", omission: final.omission } : review;
 			const status = (finding) => {
 				if (current.fixFailed) return "open";
 				if (finalRead) return undefined;
@@ -558,7 +558,7 @@ export function createRunner({
 					attempts: current.attempt,
 					checkpoints: [current.checkpoint, current.green.checkpoint],
 				},
-				reader: { findings, notChecked: shown.notChecked },
+				reader: { findings, notChecked: shown.notChecked, omission: shown.omission },
 				fixInterrupted: current.fixInterrupted === true,
 				redact,
 				...(final !== undefined ? { fixRound: { blocking: blockingCount(review), finalRead } } : {}),
@@ -729,6 +729,7 @@ export function createRunner({
 					outcome: "fixed",
 					findings,
 					notChecked: clipNotChecked(safe(found?.notChecked ?? ""), 600),
+					omission: found?.omission,
 					blocking: blockingTotal,
 					...(listed.length > findings.length ? { omitted: listed.length - findings.length } : {}),
 				};
@@ -916,17 +917,18 @@ export function createRunner({
 		const blockingTotal = listed.filter((f) => f.severity === "blocking").length;
 		const findings = compactFindings(listed, safe);
 		const notChecked = clipNotChecked(safe(found?.notChecked ?? ""), 600);
+		const omission = found?.omission;
 		await post(
 			number,
 			"review",
-			{ attempt, round: 1, findings, notChecked, blocking: blockingTotal, ...(listed.length > findings.length ? { omitted: listed.length - findings.length } : {}) },
+			{ attempt, round: 1, findings, notChecked, omission, blocking: blockingTotal, ...(listed.length > findings.length ? { omitted: listed.length - findings.length } : {}) },
 			`The second reader listed ${listed.length} problem${listed.length === 1 ? "" : "s"}, ${blockingTotal} of them blocking. It does not approve anything.`,
 		);
 		const current = {
 			attempt,
 			checkpoint: startId,
 			green: { ...greenEntry, step: "green" },
-			review: { findings, notChecked, blocking: blockingTotal },
+			review: { findings, notChecked, omission, blocking: blockingTotal },
 			fixStarted: false,
 			fixFailed: false,
 			fixed: false,

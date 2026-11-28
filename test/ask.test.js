@@ -185,7 +185,7 @@ test("file names in a posted not-checked note stay inline code", async () => {
 
 test("a long hidden-file list is shortened whole into the posted ask", async () => {
 	const names = Array.from({ length: 8 }, (_, index) => `src/${"very-long-file-name-".repeat(3)}${index}.js`);
-	names[1] = `src/all of ${"very-long-file-name-".repeat(3)}1.js`;
+	names[1] = `src/; all of ${"very-long-file-name-".repeat(3)}1.js`;
 	names[2] = "src/a`b``c" + "very-long-file-name-".repeat(3) + "2.js";
 	const diff = names.map((name, index) => `diff --git a/${name} b/${name}\n--- a/${name}\n+++ b/${name}\n@@ -1 +1 @@\n-x\n+${"y".repeat(index === 0 ? 62000 : 10)}\n`).join("");
 	assert.ok(cutDiff(diff, 10).omitted.length > 300);

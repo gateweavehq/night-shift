@@ -174,7 +174,12 @@ function diffOmission(diff, maxBytes) {
 		const shown = hidden.slice(0, 5).map(inlineCode).join(", ");
 		parts.push(`all of ${shown}${hidden.length > 5 ? `, and ${hidden.length - 5} more files` : ""}`);
 	}
-	return parts.length > 0 ? `not shown: ${parts.join("; ")}` : `not shown: the diff after byte ${maxBytes}`;
+	return {
+		text: parts.length > 0 ? `not shown: ${parts.join("; ")}` : `not shown: the diff after byte ${maxBytes}`,
+		partial: partial ? { path: partial.path, hunk: partialHunk?.header } : null,
+		files: hidden.map((path) => ({ path })),
+		total: hidden.length,
+	};
 }
 
 /**
@@ -188,11 +193,12 @@ export function cutDiff(diff, maxBytes = MAX_DIFF_BYTES) {
 	let end = maxBytes;
 	while (end > 0 && bytes[end - 1] !== 10) end--;
 	const head = bytes.subarray(0, end).toString("utf8");
-	const omitted = diffOmission(diff, end);
+	const omission = diffOmission(diff, end);
 	return {
-		text: `${head}[the diff was cut here: only the first ${end} of ${bytes.length} bytes are shown; ${omitted}]\n`,
+		text: `${head}[the diff was cut here: only the first ${end} of ${bytes.length} bytes are shown; ${omission.text}]\n`,
 		truncated: true,
-		omitted,
+		omitted: omission.text,
+		omission,
 	};
 }
 
@@ -242,7 +248,7 @@ export function createReader({ models, model, redact = redactKeyShapes }) {
 	 */
 	async function review({ issue, diff }) {
 		// Redacted whole before the cut: a cut inside a token would leave its start for the model.
-		const { text: shownDiff, omitted } = cutDiff(redact(String(diff ?? "")));
+		const { text: shownDiff, omitted, omission } = cutDiff(redact(String(diff ?? "")));
 		// Exactly these three fields leave the Sprite for the reader.
 		const messages = [
 			{ role: "system", content: SYSTEM_PROMPT },
@@ -263,6 +269,7 @@ export function createReader({ models, model, redact = redactKeyShapes }) {
 		// note is added here too, so a large diff is never reviewed as if it were whole even when the model omits it.
 		const result = normalize(stripBannedWords(raw));
 		if (omitted) result.notChecked = [stripBannedWords(omitted), result.notChecked].filter(Boolean).join("\n");
+		if (omission) result.omission = omission;
 		return result;
 	}
 

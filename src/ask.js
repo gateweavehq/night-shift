@@ -92,6 +92,38 @@ function clip(text, max = 300) {
 	return inert(`${flat.slice(0, end).trimEnd()}...`);
 }
 
+// Render the reader's structured omission once. Counts stay numeric data here; no file name is ever scanned
+// out of rendered text, so punctuation in a name cannot change the count or its ending.
+function renderOmission(omission, max) {
+	if (!omission) return null;
+	const parts = [];
+	if (omission.partial) parts.push(`the remainder of ${codeSpan(omission.partial.path)}${omission.partial.hunk ? ` after ${omission.partial.hunk}` : ""}`);
+	const total = Number.isInteger(omission.total) ? omission.total : 0;
+	const names = Array.isArray(omission.files) ? omission.files.map((file) => codeSpan(file.path)) : [];
+	const prefix = `not shown: ${parts.length > 0 ? `${parts.join("; ")}; ` : ""}`;
+	if (total === 0) return parts.length > 0 ? `not shown: ${parts.join("; ")}` : null;
+	if (total <= 5) {
+		const whole = `${prefix}all of ${names.join(", ")}`;
+		if (whole.length <= max) return whole;
+	}
+	const listPrefix = `${prefix}all of `;
+	for (let shown = Math.min(5, names.length); shown > 0; shown--) {
+		const candidate = `${listPrefix}${names.slice(0, shown).join(", ")}, and ${total - shown} more files`;
+		if (candidate.length <= max) return candidate;
+	}
+	return `${listPrefix}0 named files, and ${total} more files`;
+}
+
+function clipReaderNotChecked(reader, max = 300) {
+	const rendered = renderOmission(reader.omission, max);
+	if (!rendered) return clip(reader.notChecked, max);
+	const modelNote = reader.notChecked?.startsWith(reader.omission?.text) ? reader.notChecked.slice(reader.omission.text.length).trim() : reader.notChecked;
+	if (!modelNote) return inert(rendered);
+	const room = max - rendered.length - 1;
+	if (room < 20) return inert(rendered);
+	return inert(`${rendered} ${clip(modelNote, room)}`);
+}
+
 function plural(count, word) {
 	return `${count} ${word}${count === 1 ? "" : "s"}`;
 }
@@ -132,7 +164,7 @@ function readerLines(reader) {
 			lines.push(`...and ${findings.length - MAX_FINDINGS_SHOWN} more in the pull request description.`);
 		}
 	}
-	if (reader.notChecked) lines.push(`Not checked: ${clip(reader.notChecked)}`);
+	if (reader.notChecked) lines.push(`Not checked: ${clipReaderNotChecked(reader)}`);
 	return lines;
 }
 

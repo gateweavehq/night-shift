@@ -116,13 +116,13 @@ test("rename-only and binary file headers keep their paths", () => {
 	assert.equal(cutDiff(`${rename}\n${binary}\n`, rename.length + 2).omitted, "not shown: all of `x b/y and z.dat`");
 	assert.equal(cutDiff(`${rename}\n`, 10).omitted, "not shown: all of `renamed b/new name.js`");
 	const renamedBinary = [
-		"diff --git a/x b/y and z.dat b/explicitly-renamed.dat",
+		"diff --git a/x b/y and z.dat b/renamed b/out.dat",
 		"similarity index 90%",
 		"rename from x b/y and z.dat",
-		"rename to explicitly-renamed.dat",
-		"Binary files a/x b/y and z.dat and b/explicitly-renamed.dat differ",
+		"rename to renamed b/out.dat",
+		"Binary files a/x b/y and z.dat and b/renamed b/out.dat differ",
 	].join("\n");
-	assert.equal(cutDiff(`${renamedBinary}\n`, 10).omitted, "not shown: all of `explicitly-renamed.dat`");
+	assert.equal(cutDiff(`${renamedBinary}\n`, 10).omitted, "not shown: all of `renamed b/out.dat`");
 });
 
 test("a cut inside the first hunk header still names that hunk in the note, prompt and review", async () => {
