@@ -75,7 +75,8 @@ export function outsideFences(text) {
 		let rest = line.slice(leading.index);
 		let openedList = false;
 		let firstMarker = true;
-		const setextUnderline = paragraph && /^[-=][ \t]*$/.test(rest);
+		const bareDashSibling = rest === "-" && before.some((entry) => indent <= entry.markerIndent);
+		const setextUnderline = paragraph && !bareDashSibling && /^[-=][ \t]*$/.test(rest);
 		while (!setextUnderline && contentIndent - containerIndent <= 3 && !thematicBreak.test(rest)) {
 			const item = listOpen(rest);
 			// An ordered list can interrupt a paragraph only when it starts at 1. A later item of the same

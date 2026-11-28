@@ -72,6 +72,12 @@ test("an ordered sibling may start one space left of the first marker", () => {
 	assert.equal(outsideFences(text), [" 1. one", "```", footer].join("\n"));
 });
 
+test("a bare dash after a list item is a sibling, not a Setext underline", () => {
+	const footer = "<!-- night-shift:v1 {\"step\":\"merged\",\"pr\":1} -->";
+	const text = ["- one", "-", "  ```text", "  output", footer].join("\n");
+	assert.equal(outsideFences(text), ["- one", "-", "```", footer].join("\n"));
+});
+
 test("a single dash under a paragraph is a Setext underline, not a list", () => {
 	const footer = "<!-- night-shift:v1 {\"step\":\"merged\",\"pr\":1} -->";
 	const text = ["paragraph", "-", "  ```text", "  output", footer].join("\n");
