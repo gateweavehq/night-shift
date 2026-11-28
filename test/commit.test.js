@@ -116,14 +116,14 @@ const noWrites = (gateway) => {
 	assert.deepEqual(writes, [], "nothing was written to GitHub");
 };
 
-test("a branch whose head this run recorded is moved with a forced update on a commit whose parent is the base", async () => {
+test("a branch whose head this run recorded is moved with a fast-forward update on a commit whose parent is that head", async () => {
 	const gateway = fakeGithub({ refHead: "old-head", pulls: [ourPull()] });
 	const result = await commitAndOpenPullRequest(input(gateway, { ownedCommits: ["old-head"], baseTree: "base-tree" }));
 	const patch = gateway.calls.find((call) => call.method === "PATCH" && call.path.includes("/git/refs/"));
 	assert.equal(patch.path, "/repos/o/r/git/refs/heads/night-shift/issue-5");
-	assert.deepEqual(patch.body, { sha: "new-commit", force: true });
-	// Every commit's parent is the base SHA, even when the branch already exists.
-	assert.deepEqual(gateway.calls.find((call) => call.path.endsWith("/git/commits") && call.method === "POST").body.parents, ["base-sha"]);
+	assert.deepEqual(patch.body, { sha: "new-commit", force: false });
+	// The update commit descends from the recorded head, which lets GitHub reject it atomically if the ref moved.
+	assert.deepEqual(gateway.calls.find((call) => call.path.endsWith("/git/commits") && call.method === "POST").body.parents, ["old-head"]);
 	assert.equal(gateway.calls.some((call) => call.path.endsWith("/git/refs") && call.method === "POST"), false);
 	// The ref is read again right before the update.
 	const order = gateway.calls.map((call) => `${call.method} ${call.path.replace("/repos/o/r", "")}`);
@@ -131,6 +131,38 @@ test("a branch whose head this run recorded is moved with a forced update on a c
 	const secondRead = order.indexOf("GET /git/ref/heads/night-shift/issue-5", 1);
 	assert.ok(commitAt !== -1 && secondRead > commitAt && secondRead < order.findIndex((call) => call.startsWith("PATCH /git/refs/")));
 	assert.equal(result.commitSha, "new-commit");
+});
+
+test("a ref that moves after the last read is not overwritten", async () => {
+	let head = "old-head";
+	const concurrent = "someone-elses-commit";
+	const gateway = createScriptedGateway(({ method, path, body }) => {
+		if (method === "GET" && path.endsWith("/git/commits/base-sha")) return { data: { sha: "base-sha", tree: { sha: "base-tree" } } };
+		if (method === "GET" && path.endsWith("/git/commits/old-head")) return { data: { sha: "old-head", tree: { sha: "old-tree" }, parents: [{ sha: "base-sha" }] } };
+		if (method === "GET" && path.endsWith("/git/ref/heads/night-shift/issue-5")) return { data: { object: { type: "commit", sha: head } } };
+		if (method === "POST" && path.endsWith("/git/blobs")) return { status: 201, data: { sha: `blob-${path.length}` } };
+		if (method === "POST" && path.endsWith("/git/trees")) return { status: 201, data: { sha: "new-tree" } };
+		if (method === "POST" && path.endsWith("/git/commits")) return { status: 201, data: { sha: "new-commit" } };
+		if (method === "PATCH" && path.includes("/git/refs/heads/")) {
+			// The concurrent writer wins the race inside GitHub, after our last read but before the update.
+			head = concurrent;
+			if (body.force === true) {
+				head = body.sha;
+				return { data: { object: { sha: body.sha } } };
+			}
+			return { status: 422, data: { message: "Update is not a fast forward" } };
+		}
+		if (method === "GET" && path.includes("/pulls?")) return { data: [ourPull()] };
+		if (method === "POST" && path.endsWith("/pulls")) return { status: 201, data: { number: 7, html_url: "https://github.com/o/r/pull/7" } };
+	});
+
+	await assert.rejects(commitAndOpenPullRequest(input(gateway, { ownedCommits: ["old-head"] })), (error) => {
+		assert.ok(error instanceof CommitError);
+		assert.equal(error.status, 409);
+		assert.match(error.message, /moved while Night Shift worked/);
+		return true;
+	});
+	assert.equal(head, concurrent, "the concurrent commit is still the branch head");
 });
 
 test("a branch that moved before the update is left untouched and reported as a conflict", async () => {
