@@ -1,5 +1,5 @@
 // Turns a changed working copy into a pull request with the Git Data API. There is no git push:
-// the GitHub connector only speaks REST. One commit, whose parent is always the base SHA.
+// the GitHub connector only speaks REST. A new branch starts with one commit on the base SHA.
 
 import { boundedRedacted, redactKeyShapes } from "./log.js";
 
@@ -150,21 +150,29 @@ export async function commitAndOpenPullRequest({ gateway, repo, issueNumber, bas
 		if (ref.status !== 201 && ref.status !== 200) throw new CommitError(`GitHub POST /git/refs failed with status ${ref.status}${describe(ref, redact)}`, { status: ref.status });
 	} else {
 		const head = await github("GET", `/git/commits/${existingHead}`);
-		if (head?.tree?.sha === tree.sha) {
-			// The same work is already on the branch: nothing to move.
+		// The work may have restarted from a newer base than the branch's first try. Reuse the head
+		// only when it already contains that base; an identical tree alone does not record the move.
+		const comparison = existingHead === baseSha
+			? { status: "identical" }
+			: await github("GET", `/compare/${baseSha}...${existingHead}`);
+		let parents = [existingHead];
+		if (comparison?.status === "behind") parents = [baseSha];
+		else if (comparison?.status === "diverged") parents = [existingHead, baseSha];
+		if (head?.tree?.sha === tree.sha && (comparison?.status === "ahead" || comparison?.status === "identical")) {
+			// The same work is already on the branch, and its ancestry already contains this base.
 			commitSha = existingHead;
 		} else {
-			// The parent is the base SHA, as for a new branch, so the update is not a fast-forward and needs force.
+			// Keep both sides in the ancestry when they diverged; when one already contains the other,
+			// the containing side is enough.
+			// The first parent is the head this run recorded whenever it is not already behind the base, so the update
+			// is a fast-forward while that head is current.
 			const commit = await github("POST", "/git/commits", {
 				message: message ?? `Night Shift: ${title}\n\nFor issue #${issueNumber}.`,
 				tree: tree.sha,
-				parents: [baseSha],
+				parents,
 			});
 			commitSha = commit.sha;
 			await onCommit?.(commitSha);
-			// GitHub's REST ref update has no compare-and-swap, so the window between this read and the update
-			// is a limit of the API. We accept it because the branch name belongs to Night Shift: read the ref
-			// again right before the update and leave it alone if its head is no longer the one recorded.
 			const again = await gateway.call("github", "GET", `${root}/git/ref/heads/${branch}`);
 			if (again.status !== 200 && again.status !== 404) {
 				throw new CommitError(`GitHub GET /git/ref/heads/${branch} failed with status ${again.status}${describe(again, redact)}`, { status: again.status });
@@ -173,7 +181,16 @@ export async function commitAndOpenPullRequest({ gateway, repo, issueNumber, bas
 			if (nowHead !== existingHead) {
 				throw new CommitError(`the branch ${branch} moved while Night Shift worked (it was ${existingHead}, it is now ${nowHead ?? "gone"}), so it is left as it is`, { status: 409 });
 			}
-			await github("PATCH", `/git/refs/heads/${branch}`, { sha: commitSha, force: true });
+			// REST has no compare-and-swap. With the recorded head as the parent, `force: false` is GitHub's
+			// atomic check: a concurrent commit makes this update stop being a fast-forward, so nothing is overwritten.
+			const update = await gateway.call("github", "PATCH", `${root}/git/refs/heads/${branch}`, { sha: commitSha, force: false });
+			if (update.status !== 200) {
+				const detail = describe(update, redact);
+				if (update.status === 409 || (update.status === 422 && /fast.?forward/i.test(detail))) {
+					throw new CommitError(`the branch ${branch} moved while Night Shift worked, so it is left as it is`, { status: 409 });
+				}
+				throw new CommitError(`GitHub PATCH /git/refs/heads/${branch} failed with status ${update.status}${detail}`, { status: update.status });
+			}
 		}
 	}
 
