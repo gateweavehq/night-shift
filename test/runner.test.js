@@ -16,6 +16,7 @@ import { marker, readLedger } from "../src/ledger.js";
 import { createLog, createRedactor, overlapFor } from "../src/log.js";
 import { runTests as realRunTests, OUTPUT_TAIL_BYTES } from "../src/tests-runner.js";
 import { blockingCount, createRunner, giveUpReason, planFromLedger } from "../src/runner.js";
+import { spawnCloseNullChild } from "./fakes/close-null-child.js";
 import { createFakeGithub } from "./fakes/fake-github.js";
 import { HOSTILE, assertInert, assertNoMarker, withoutOwnMarker } from "./fakes/github-text.js";
 import { createFakeSpriteEnv, createFakeSpriteStore, ProcessRestarted } from "./fakes/fake-sprite-env.js";
@@ -886,6 +887,13 @@ test("a command that started is recorded whatever ended it, and one that never s
 		assert.equal(await world.journal().testCommand(), "npm test");
 	});
 	await withWorld({}, async (world) => {
+		const spawn = spawnCloseNullChild;
+		const runTests = async (options) => (world.testCalls.push(options), realRunTests({ ...options, spawn }));
+		await assert.rejects(() => world.boot({ runTests }).run({ number: 1 }), ProcessRestarted);
+		assert.match(world.ledger(1).at(-1).lesson, /ended without an exit code/);
+		assert.doesNotMatch(world.ledger(1).at(-1).lesson, /exit code 1/);
+	});
+	await withWorld({}, async (world) => {
 		world.script.tests.push({ exitCode: null, timedOut: false, started: false, output: "could not start the tests: spawn failed" });
 		await assert.rejects(() => world.boot().run({ number: 1 }), ProcessRestarted);
 		assert.equal(world.ledger(1).at(-1).testCommand, undefined);
@@ -1621,6 +1629,14 @@ test("giveUpReason does not count an older could-not-run lesson as red tests", (
 	assert.equal(giveUpReason([fail("Attempt 1: `npm test` could not run."), fail("Attempt 2: `npm test` could not run.")], 2), "2 attempts failed.");
 });
 
+test("an older red lesson stays red when its output or command says could not run", () => {
+	const fail = (lesson) => ({ step: "attempt-failed", lesson });
+	const output = (attempt) => `Attempt ${attempt}: \`npm test\` failed with exit code 1. It ended with: output \` could not run.`;
+	assert.equal(giveUpReason([fail(output(1)), fail(output(2))], 2), "2 attempts ended with red tests.");
+	const command = (attempt) => `Attempt ${attempt}: \`npm run could-not-run-check\` failed with exit code 1.`;
+	assert.equal(giveUpReason([fail(command(1)), fail(command(2))], 2), "2 attempts ended with red tests.");
+});
+
 test("the edit loop's explicit no-edit result gets the shared no-change lesson and the true give-up reason", async () => {
 	const gateway = createScriptedGateway([
 		chatReply({ files: [] }),
@@ -1801,6 +1817,80 @@ test("a failed fix round logs finished before ledger: attempt-failed and restore
 			{ attempt: 1, phase: "fix", ok: false, files: 1, end: "log:ledger: attempt-failed" },
 		]);
 		checkRestoreLines({ ...seen, events: world.events }, ["v1"]);
+	});
+});
+
+test("start-up recovery restores a pending rollback without waiting for an issue job", async () => {
+	await withWorld({}, async (world) => {
+		world.script.tests.push(red("first failure"));
+		world.failRestores = 1;
+		await assert.rejects(() => world.boot().run({ number: 1 }), /restore interrupted/);
+		assert.equal(existsSync(rollbackMarker(world)), true);
+
+		const coders = world.coderCalls.length;
+		world.events.length = 0;
+		const seen = watchLog(world);
+		await assert.rejects(() => world.boot({ log: seen.log }).recover(), ProcessRestarted);
+		assert.deepEqual(world.events.filter((event) => event.startsWith("restore ")), ["restore v0"], "start-up recovery itself restored once");
+		assert.equal(existsSync(rollbackMarker(world)), false, "the checkpoint rollback cleared the marker");
+		assert.equal(world.coderCalls.length, coders, "no issue job or coder ran");
+		checkRestoreLines({ ...seen, events: world.events }, ["v0"], { afterLedger: false });
+
+		await world.boot().recover();
+		assert.equal(world.events.filter((event) => event.startsWith("restore ")).length, 1, "the next start does not restore again");
+	});
+});
+
+test("start-up recovery restores before GitHub and stops journal replay after that restore", async () => {
+	await withWorld({}, async (world) => {
+		world.script.tests.push(red("first failure"));
+		world.failRestores = 1;
+		await assert.rejects(() => world.boot().run({ number: 1 }), /restore interrupted/);
+		assert.equal(existsSync(rollbackMarker(world)), true);
+
+		const calls = [];
+		const watching = {
+			call: async (provider, method, apiPath, body, options) => {
+				calls.push(`${method} ${apiPath}`);
+				return world.github.call(provider, method, apiPath, body, options);
+			},
+		};
+		await assert.rejects(() => world.boot({ gateway: watching }).recover(), ProcessRestarted);
+		assert.equal(calls.some((call) => call.includes("/issues?")), false, "the open-issue list is not read before the restore");
+		assert.equal(calls.some((call) => call.includes("/comments")), false, "journal replay does not start after the restore");
+	});
+});
+
+test("a job waiting for recovery sees the halt and does not restore a second time", async () => {
+	await withWorld({}, async (world) => {
+		world.script.tests.push(red("first failure"));
+		world.failRestores = 1;
+		await assert.rejects(() => world.boot().run({ number: 1 }), /restore interrupted/);
+		assert.equal(existsSync(rollbackMarker(world)), true);
+
+		world.events.length = 0;
+		const inner = createFakeSpriteEnv({ root: world.disk, store: world.store });
+		const spriteEnv = {
+			...inner,
+			restore: async (id) => {
+				world.events.push(`restore ${id}`);
+				// A restore that returns before the restart, with the marker still on disk.
+			},
+		};
+		const calls = [];
+		const watching = {
+			call: async (provider, method, apiPath, body, options) => {
+				calls.push(`${method} ${apiPath}`);
+				return world.github.call(provider, method, apiPath, body, options);
+			},
+		};
+		const runner = world.boot({ spriteEnv, gateway: watching });
+		const recovery = runner.recover();
+		const result = await runner.run({ number: 1 });
+		await recovery;
+		assert.deepEqual(result, { status: "halted" });
+		assert.equal(world.events.filter((event) => event.startsWith("restore ")).length, 1);
+		assert.equal(calls.some((call) => call.includes("/issues?") || call.includes("/comments")), false, "recovery stops once the restore is requested");
 	});
 });
 

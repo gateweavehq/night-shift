@@ -83,6 +83,7 @@ export function giveUpReason(entries, failedAttempts) {
 		if (typeof e.kind === "string") return e.kind;
 		const lesson = String(e.lesson ?? "");
 		if (/^Attempt \d+: the coding agent changed no file\b/.test(lesson)) return "no-change";
+		if (/^Attempt \d+: `[^`]*` could not run\./.test(lesson)) return "launch";
 		if (/^Attempt \d+: `.*` (failed with exit code|timed out)\b/.test(lesson)) return "red-tests";
 		return "other";
 	};
@@ -935,16 +936,11 @@ export function createRunner({
 		// A restore has returned: the restart is coming, so no new work starts.
 		if (restored) return { status: "halted" };
 		await recovering;
+		if (restored) return { status: "halted" };
 		// A restore that did not finish comes first: new work on a disk that still holds the old attempt would
 		// be checkpointed with it.
-		const pending = await readRollback();
-		if (pending) {
-			log.warn("an earlier restore did not finish, so it is done again first", { issue: pending.issue, checkpoint: pending.checkpoint });
-			quietly(() => log.info("restoring checkpoint", { issue: pending.issue, checkpoint: pending.checkpoint }));
-			await spriteEnv.restore(pending.checkpoint);
-			restored = true;
-			return { status: "restored", checkpoint: pending.checkpoint };
-		}
+		const pending = await restorePending();
+		if (pending) return { status: "restored", checkpoint: pending.checkpoint };
 
 		const entries = await readEntries(number);
 		await syncJournal(entries);
@@ -980,7 +976,21 @@ export function createRunner({
 		}
 	}
 
+	async function restorePending(pending) {
+		if (pending === undefined) pending = await readRollback();
+		if (!pending) return null;
+		log.warn("an earlier restore did not finish, so it is done again first", { issue: pending.issue, checkpoint: pending.checkpoint });
+		quietly(() => log.info("restoring checkpoint", { issue: pending.issue, checkpoint: pending.checkpoint }));
+		await spriteEnv.restore(pending.checkpoint);
+		restored = true;
+		return pending;
+	}
+
 	async function recoverNow() {
+		// A rollback marker predates every journal entry and does not depend on GitHub: restore it before the
+		// issue list or the journal is touched. When restore returns, recovery stops for the restart.
+		const pending = await readRollback();
+		if (await restorePending(pending)) return;
 		const issues = await read("list open issues", () => github.listOpenLabeledIssues(config.label));
 		let failed = 0;
 		for (const issue of issues) {
