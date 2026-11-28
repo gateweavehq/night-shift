@@ -610,6 +610,18 @@ test("every ask and note Night Shift writes starts with text that is not a comma
 	for (const comment of written) assert.equal(parseCommentCommand(comment.body), null, comment.body.split("\n")[0]);
 });
 
+
+test("a note marker is found across every line terminator", async () => {
+	for (const terminator of ["\r\n", "\n", "\r", "\u2028", "\u2029"]) {
+		const { gateway, build } = await asked();
+		const command = gateway.comment(7, "owner", "/merge");
+		const note = `<!-- night-shift:note ${JSON.stringify({ answers: command.id })} -->`;
+		gateway.comment(7, "owner", `Not merged: already answered${terminator}${note}${terminator}   `);
+		await build().scan();
+		assert.deepEqual(gateway.state.merges, [], JSON.stringify(terminator));
+	}
+});
+
 test("a marker line that is indented is a code example, not a note", async () => {
 	const { gateway, build } = await asked();
 	const command = gateway.comment(7, "owner", "/merge");
