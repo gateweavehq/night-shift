@@ -16,9 +16,13 @@ export function createServer({
 	maxBodyBytes = MAX_BODY_BYTES,
 	bodyTimeoutMs = BODY_TIMEOUT_MS,
 }) {
-	function reply(res, status, body) {
+	function reply(res, status, body, { close = false } = {}) {
 		const bytes = Buffer.from(JSON.stringify(body), "utf8");
-		res.writeHead(status, { "content-type": "application/json", "content-length": bytes.length });
+		res.writeHead(status, {
+			"content-type": "application/json",
+			"content-length": bytes.length,
+			...(close ? { connection: "close" } : {}),
+		});
 		const step = 64 * 1024;
 		if (bytes.length <= step) {
 			res.end(bytes);
@@ -59,6 +63,15 @@ export function createServer({
 		let bodyTimedOut = false;
 		let serverClosing = false;
 		let abortLogged = false;
+		// A rejected upload is not drained: the bytes that follow it are ambiguous, so the answer is a close.
+		// Ending the socket after `finish` lets a response queued behind an earlier one reach the wire first.
+		const closeAfterResponse = () => {
+			serverClosing = true;
+			req.pause();
+			res.once("finish", () => {
+				if (res.socket && !res.socket.destroyed) res.socket.end();
+			});
+		};
 		const logAbort = () => {
 			if (abortLogged || bodyTimedOut) return;
 			abortLogged = true;
@@ -73,23 +86,21 @@ export function createServer({
 				? setTimeout(() => {
 						bodyTimedOut = true;
 						log.info("request body timed out", request);
-						const destroy = () => req.destroy(new Error("request body timed out"));
-						if (res.writableFinished) destroy();
-						else res.once("finish", destroy);
-						if (!res.headersSent) reply(res, 408, { error: "request body timed out" });
+						closeAfterResponse();
+						if (!res.headersSent) reply(res, 408, { error: "request body timed out" }, { close: true });
 					}, bodyTimeoutMs)
 				: null;
 			req.once("end", stopBodyTimer);
 			req.once("close", stopBodyTimer);
 
 			if (path !== "/webhook") {
-				req.resume();
-				await reply(res, 404, { error: "not found" });
+				closeAfterResponse();
+				await reply(res, 404, { error: "not found" }, { close: true });
 				return;
 			}
 			if (req.method !== "POST") {
-				req.resume();
-				await reply(res, 405, { error: "use POST" });
+				closeAfterResponse();
+				await reply(res, 405, { error: "use POST" }, { close: true });
 				return;
 			}
 
@@ -112,6 +123,7 @@ export function createServer({
 				throw error;
 			}
 			readingBody = false;
+			if (bodyTimedOut) return;
 			const { status, body } = await handler.handle({ headers: req.headers, rawBody: Buffer.concat(chunks) });
 			await reply(res, status, body);
 		} catch (error) {

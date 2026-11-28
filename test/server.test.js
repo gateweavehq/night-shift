@@ -3,7 +3,7 @@ import net from "node:net";
 import { test } from "node:test";
 import { createLog } from "../src/log.js";
 import { createServer } from "../src/server.js";
-import { okHandler, throwingHandler } from "./fakes/http-handlers.js";
+import { blockingFirstHandler, okHandler, throwingHandler } from "./fakes/http-handlers.js";
 
 async function setup(handler, options = {}) {
 	const lines = [];
@@ -123,20 +123,9 @@ test("a body timeout answers 408 and is logged as a timeout", async () => {
 	}
 });
 
-test("a queued timeout answer reaches the wire before the socket is destroyed", async () => {
-	let releaseFirst;
-	const firstAnswered = new Promise((resolve) => {
-		releaseFirst = resolve;
-	});
-	let calls = 0;
-	const handler = {
-		handle: async () => {
-			calls += 1;
-			if (calls === 1) await firstAnswered;
-			return { status: 200, body: { first: true } };
-		},
-	};
-	const t = await setup(handler, { bodyTimeoutMs: 30 });
+test("a queued timeout answer reaches the wire before close, and its late body never reaches the handler", async () => {
+	const double = blockingFirstHandler();
+	const t = await setup(double.handler, { bodyTimeoutMs: 30 });
 	try {
 		const received = await new Promise((resolve) => {
 			let data = "";
@@ -145,19 +134,65 @@ test("a queued timeout answer reaches the wire before the socket is destroyed", 
 					"POST /webhook HTTP/1.1\r\nhost: 127.0.0.1\r\ncontent-length: 2\r\n\r\n{}" +
 						"POST /webhook HTTP/1.1\r\nhost: 127.0.0.1\r\ncontent-length: 1000\r\n\r\npartial",
 				);
-				setTimeout(releaseFirst, 60);
+				// The body finishes while the first answer keeps the 408 queued.
+				setTimeout(() => socket.write("x".repeat(993)), 45);
+				setTimeout(double.releaseFirst, 90);
 			});
 			socket.on("data", (chunk) => {
 				data += chunk;
 			});
-			socket.on("close", () => resolve(data));
-			setTimeout(() => socket.destroy(), 500);
+			socket.on("close", () => resolve({ data, stuck: false }));
+			setTimeout(() => {
+				socket.destroy();
+				resolve({ data, stuck: true });
+			}, 400);
 		});
-		assert.equal((received.match(/HTTP\/1\.1 200\b/g) ?? []).length, 1);
-		assert.equal((received.match(/HTTP\/1\.1 408\b/g) ?? []).length, 1);
-		assert.ok(received.indexOf("HTTP/1.1 200") < received.indexOf("HTTP/1.1 408"));
+		assert.equal(received.stuck, false);
+		assert.equal((received.data.match(/HTTP\/1\.1 200\b/g) ?? []).length, 1);
+		assert.equal((received.data.match(/HTTP\/1\.1 408\b/g) ?? []).length, 1);
+		assert.ok(received.data.indexOf("HTTP/1.1 200") < received.data.indexOf("HTTP/1.1 408"));
+		assert.match(received.data.slice(received.data.indexOf("HTTP/1.1 408")), /connection: close/i);
+		assert.equal(double.calls.length, 1);
 	} finally {
 		await t.close();
+	}
+});
+
+test("a queued 404 or 405 answer closes instead of draining its upload", async () => {
+	for (const [method, path, status] of [
+		["POST", "/elsewhere", 404],
+		["GET", "/webhook", 405],
+	]) {
+		const double = blockingFirstHandler();
+		const t = await setup(double.handler, { bodyTimeoutMs: 300 });
+		try {
+			const received = await new Promise((resolve) => {
+				let data = "";
+				const socket = net.connect(t.port, "127.0.0.1", () => {
+					socket.write(
+						"POST /webhook HTTP/1.1\r\nhost: 127.0.0.1\r\ncontent-length: 2\r\n\r\n{}" +
+							`${method} ${path} HTTP/1.1\r\nhost: 127.0.0.1\r\ncontent-length: 1000\r\n\r\npartial`,
+					);
+					setTimeout(double.releaseFirst, 60);
+				});
+				socket.on("data", (chunk) => {
+					data += chunk;
+				});
+				socket.on("close", () => resolve({ data, stuck: false }));
+				setTimeout(() => {
+					socket.destroy();
+					resolve({ data, stuck: true });
+				}, 300);
+			});
+			assert.equal(received.stuck, false, `${method} ${path}`);
+			assert.equal((received.data.match(/HTTP\/1\.1 200\b/g) ?? []).length, 1);
+			assert.equal((received.data.match(new RegExp(`HTTP/1\\.1 ${status}\\b`, "g")) ?? []).length, 1);
+			assert.ok(received.data.indexOf("HTTP/1.1 200") < received.data.indexOf(`HTTP/1.1 ${status}`));
+			assert.match(received.data.slice(received.data.indexOf(`HTTP/1.1 ${status}`)), /connection: close/i);
+			assert.equal(double.calls.length, 1);
+		} finally {
+			await t.close();
+		}
 	}
 });
 
@@ -165,8 +200,9 @@ test("a disconnect after response headers but before the body finishes is an abo
 	const big = "x".repeat(32 * 1024 * 1024);
 	const t = await setup(okHandler({ big }));
 	// A proxy that stops reading after the first response bytes keeps the rest of the large answer
-	// in flight, then propagates the client disconnect immediately. Reading directly from the client
-	// can let a fast loopback receive the whole answer before the destroy call.
+	// in flight, then propagates the client disconnect immediately. The size only makes socket buffering
+	// very likely, not guaranteed; reading directly from the client can let a fast loopback receive the
+	// whole answer before the destroy call.
 	const proxy = net.createServer((downstream) => {
 		const upstream = net.connect(t.port, "127.0.0.1");
 		downstream.pipe(upstream);
