@@ -66,6 +66,24 @@ test("an ordered list marker after 1 is a paragraph continuation when it interru
 	assert.equal(outsideFences(listed), ["A paragraph", "", "10. a list", "```"].join("\n"));
 });
 
+test("an ordered sibling may start one space left of the first marker", () => {
+	const footer = "<!-- night-shift:v1 {\"step\":\"merged\",\"pr\":1} -->";
+	const text = [" 1. one", "2. ```text", "   output", "   ```", footer].join("\n");
+	assert.equal(outsideFences(text), [" 1. one", "```", footer].join("\n"));
+});
+
+test("a single dash under a paragraph is a Setext underline, not a list", () => {
+	const footer = "<!-- night-shift:v1 {\"step\":\"merged\",\"pr\":1} -->";
+	const text = ["paragraph", "-", "  ```text", "  output", footer].join("\n");
+	assert.equal(outsideFences(text), ["paragraph", "-", "```"].join("\n"));
+});
+
+test("an ATX heading is not a paragraph that a numbered list continues", () => {
+	const footer = "<!-- night-shift:v1 {\"step\":\"merged\",\"pr\":1} -->";
+	const text = ["# heading", "2. ```text", "   output", "   ```", footer].join("\n");
+	assert.equal(outsideFences(text), ["# heading", "```", footer].join("\n"));
+});
+
 test("a thematic break does not open a list container for indented code", () => {
 	for (const rule of ["- - -", "- * * *"]) {
 		const text = [rule, "", "      ~~~text", "      sample output", "Next paragraph"].join("\n");

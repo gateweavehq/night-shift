@@ -68,14 +68,15 @@ export function outsideFences(text) {
 		}
 
 		const before = [...lists];
-		const continuing = (item) => before.some((entry) => entry.markerIndent === indent && entry.kind === (item[2] === undefined ? item[1] : item[1].at(-1)));
+		const continuing = (item) => before.some((entry) => indent <= entry.markerIndent && entry.kind === (item[2] === undefined ? item[1] : item[1].at(-1)));
 		while (lists.length > 0 && indent < lists.at(-1).indent) lists.pop();
 		let containerIndent = lists.at(-1)?.indent ?? 0;
 		let contentIndent = indent;
 		let rest = line.slice(leading.index);
 		let openedList = false;
 		let firstMarker = true;
-		while (contentIndent - containerIndent <= 3 && !thematicBreak.test(rest)) {
+		const setextUnderline = paragraph && /^[-=][ \t]*$/.test(rest);
+		while (!setextUnderline && contentIndent - containerIndent <= 3 && !thematicBreak.test(rest)) {
 			const item = listOpen(rest);
 			// An ordered list can interrupt a paragraph only when it starts at 1. A later item of the same
 			// list is not an interruption, whatever number the author gave it.
@@ -109,7 +110,8 @@ export function outsideFences(text) {
 				kept.push(line);
 			}
 		}
-		paragraph = !openedFence && !thematicBreak.test(rest) && (!openedList || rest.trim() !== "");
+		const atxHeading = relativeIndent <= 3 && /^#{1,6}(?:[ \t]+|$)/.test(rest);
+		paragraph = !openedFence && !thematicBreak.test(rest) && !setextUnderline && !atxHeading && (!openedList || rest.trim() !== "");
 	}
 	return kept.join("\n");
 }
