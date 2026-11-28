@@ -193,6 +193,32 @@ test("an empty model or family flag is refused instead of written", async () => 
 	});
 });
 
+test("an empty value is refused for every value flag", async () => {
+	await inTemp(async (dir) => {
+		const env = { NIGHT_SHIFT_CONFIG: join(dir, "config.json") };
+		for (const [flag, key] of [
+			["--repo", "repo"],
+			["--label", "label"],
+			["--owner-login", "ownerLogin"],
+			["--agent-login", "agentLogin"],
+			["--coder-kind", "coderKind"],
+			["--coder-model", "coderModel"],
+			["--coder-family", "coderFamily"],
+			["--coder-base-url", "coderBaseUrl"],
+			["--reader-model", "readerModel"],
+			["--reader-family", "readerFamily"],
+			["--url", "url"],
+		]) {
+			const message = `setup: ${flag} must not be empty`;
+			assert.throws(() => parseSetupArgs(["--repo", "acme/widgets", "--owner-login", "owner", flag, ""]), (error) => error.message === message);
+			await assert.rejects(
+				setup({ ...options, [key]: "" }, { env, run: ok, stdout: sink(), sandboxSetup: null }),
+				(error) => error.message === message,
+			);
+		}
+	});
+});
+
 test("setup stops before overwriting a malformed or unreadable config", async () => {
 	await inTemp(async (dir) => {
 		const file = join(dir, "config.json");
