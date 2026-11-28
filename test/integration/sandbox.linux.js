@@ -267,8 +267,8 @@ test("break check: dropped to another unprivileged uid, and only that, the self-
 	assert.ok(Number.isInteger(other) && other > 0, `no unprivileged uid to use: ${nobody.stdout}${nobody.stderr}`);
 	assert.notEqual(other, ctx.sandbox.ids.uid);
 	assert.notEqual(other, process.getuid());
-	const edited = script((text) => text.replace('--reuid="$uid"', `--reuid=${other}`));
-	assert.ok(edited.includes(`--reuid=${other} --regid="$gid" --clear-groups --no-new-privs`), "only the uid changed");
+	const edited = script((text) => text.replace('`--reuid=${uid}`', `"--reuid=${other}"`));
+	assert.ok(edited.includes(`"--reuid=${other}", \`--regid=\${gid}\`, "--clear-groups", "--no-new-privs"`), "only the uid changed");
 	const result = await brokenSelfTest({ script: edited });
 	assert.deepEqual(result.failed, [`runs as ${CODER_USER}`]);
 	assert.equal(result.detail(`runs as ${CODER_USER}`), `uid ${other}`);
@@ -281,7 +281,7 @@ test("break check: keeping root's groups, and only that, the self-test refuses",
 });
 
 test("break check: without no-new-privs, and only that, the self-test refuses", { skip: skip ?? false }, async () => {
-	const result = await brokenSelfTest({ script: script((text) => text.replace(" --no-new-privs", "")) });
+	const result = await brokenSelfTest({ script: script((text) => text.replace('"--no-new-privs", ', "")) });
 	assert.deepEqual(result.failed, ["no new privileges"]);
 });
 
