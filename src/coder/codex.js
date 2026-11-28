@@ -1,31 +1,56 @@
 // Codex in non-interactive mode. Stdin is closed, or codex waits for more input forever.
 import { constants } from "node:fs";
-import { lstat, mkdtemp, open, rm } from "node:fs/promises";
+import { lstat as fsLstat, mkdtemp, open as fsOpen, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { redactKeyShapes } from "../log.js";
 import { buildEnv, DEFAULT_WALL_CLOCK_MS, runProcess, tail } from "./index.js";
 
+const NOT_REGULAR = "Codex did not leave its last message in a regular file.";
+const CHECK_FAILED = "Codex's last message could not be checked.";
+
+const output = (fields) => ({ missing: false, regular: false, text: "", problem: NOT_REGULAR, ...fields });
+
 /** Reads Codex's last message through one opened handle, never following a link to it. */
-async function readCodexOutput(path) {
-	const flags = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0);
+export async function readCodexOutput(path, fs = {}) {
+	const openFile = fs.open ?? fsOpen;
+	const lstatFile = fs.lstat ?? fsLstat;
+	const noFollow = Object.hasOwn(fs, "noFollow") ? fs.noFollow : constants.O_NOFOLLOW;
+	const canRefuseLinks = typeof noFollow === "number";
+	let before = null;
+	if (!canRefuseLinks) {
+		try {
+			before = await lstatFile(path, { bigint: true });
+		} catch (error) {
+			if (error?.code !== "ENOENT") return output({ problem: CHECK_FAILED });
+		}
+		if (before !== null && !before.isFile()) return output({});
+	}
+	const flags = constants.O_RDONLY | (canRefuseLinks ? noFollow : 0) | (constants.O_NONBLOCK ?? 0);
 	let handle;
 	try {
-		handle = await open(path, flags);
+		handle = await openFile(path, flags);
 	} catch (error) {
 		if (error?.code === "ENOENT") {
+			try {
+				await lstatFile(path, { bigint: true });
+			} catch (lstatError) {
+				if (lstatError?.code === "ENOENT") return output({ missing: true, problem: null });
+				return output({ problem: CHECK_FAILED });
+			}
 			// A dangling link also answers ENOENT here, and it is still not a missing file.
-			const existing = await lstat(path).catch(() => null);
-			return { missing: existing === null, regular: false, text: "" };
+			return output({});
 		}
-		return { missing: false, regular: false, text: "" };
+		if (error?.code === "ELOOP") return output({});
+		return output({ problem: CHECK_FAILED });
 	}
 	try {
-		const stat = await handle.stat();
-		if (!stat.isFile()) return { missing: false, regular: false, text: "" };
-		return { missing: false, regular: true, text: await handle.readFile("utf8") };
+		const stat = await handle.stat({ bigint: true });
+		if (!stat.isFile()) return output({});
+		if (!canRefuseLinks && (before === null || stat.dev !== before.dev || stat.ino !== before.ino)) return output({});
+		return output({ regular: true, text: await handle.readFile("utf8"), problem: null });
 	} catch {
-		return { missing: false, regular: false, text: "" };
+		return output({ problem: CHECK_FAILED });
 	} finally {
 		await handle.close().catch(() => {});
 	}
@@ -70,7 +95,7 @@ export function createCodexCoder({ model, env: extraEnv = {}, wallClockMs, comma
 				// Open the output once without following a link, then judge and read that same handle. A
 				// missing last message is only an empty summary; anything else that is not a file is refused.
 				const output = await readCodexOutput(outFile);
-				const outputProblem = output.missing || output.regular ? null : "Codex did not leave its last message in a regular file.";
+				const outputProblem = output.missing || output.regular ? null : output.problem;
 				const failed = run.timedOut || run.error !== undefined || run.exitCode !== 0 || outputProblem !== null;
 				const stderr = tail(redact(run.error ?? run.stderr), outputProblem ? 2000 - outputProblem.length - 1 : 2000);
 				const detail = [outputProblem, stderr].filter((part) => part).join("\n");
