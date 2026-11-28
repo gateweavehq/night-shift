@@ -58,6 +58,28 @@ test("readLedger ignores a marker inside a fenced block", () => {
 	assert.deepEqual(readLedger([comment(8, "night-shift-bot", `\`\`\`text\n${quoted}`)], bot), []);
 });
 
+test("a trailing fenced block does not make an earlier line the last marker", () => {
+	const early = marker("green", { attempt: 1 });
+	const output = "```text\nSample output\n```";
+	assert.deepEqual(readLedger([comment(9, "night-shift-bot", `${early}\n\n${output}`)], bot), []);
+});
+
+test("inline code before the final marker remains ordinary text", () => {
+	const real = marker("green", { attempt: 1 });
+	const output = "```npm test``` passed";
+	assert.deepEqual(readLedger([comment(10, "night-shift-bot", `${output}\n\n${real}`)], bot), [
+		{ commentId: 10, step: "green", attempt: 1 },
+	]);
+});
+
+test("Unicode separators in a marker's data survive reading it", () => {
+	const lesson = "First\u2028second\u2029third";
+	const real = marker("attempt-failed", { attempt: 1, lesson });
+	assert.deepEqual(readLedger([comment(11, "night-shift-bot", real)], bot), [
+		{ commentId: 11, step: "attempt-failed", attempt: 1, lesson },
+	]);
+});
+
 test("isFinal sees merged, declined and gave-up only", () => {
 	assert.equal(isFinal([{ step: "claimed" }, { step: "green" }]), false);
 	for (const step of ["merged", "declined", "gave-up"]) assert.equal(isFinal([{ step: "claimed" }, { step }]), true);
