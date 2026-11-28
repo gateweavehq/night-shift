@@ -198,6 +198,17 @@ test("a shell command runs under /bin/sh in the sandbox, and an empty env passes
 	assert.deepEqual(tail, [`HOME=${SANDBOX_PATHS.home}`, `PATH=${SANDBOX_PATH_VALUE}`, "/bin/sh", "-c", "npm test"]);
 });
 
+test("spawnFor decodes the launcher's 128-plus-signal exit on close and exit", async () => {
+	const { sandbox, spawned } = await started();
+	const child = sandbox.spawnFor({ bridge: false })("npm test", { shell: true, env: {} });
+	const closed = new Promise((resolve) => child.on("close", (code, signal) => resolve([code, signal])));
+	const exited = new Promise((resolve) => child.once("exit", (code, signal) => resolve([code, signal])));
+	spawned[0].child.emit("exit", 143, null);
+	spawned[0].child.emit("close", 143, null);
+	assert.deepEqual(await exited, [null, "SIGTERM"]);
+	assert.deepEqual(await closed, [null, "SIGTERM"]);
+});
+
 test("with the bridge, the command starts behind it: node runs the bridge, which listens on 127.0.0.1 and pipes to the proxy socket", async () => {
 	const { sandbox, spawned } = await started();
 	sandbox.spawnFor({ bridge: true })("/opt/night-shift/bin/claude", ["-p", "x"], { env: {} });

@@ -7,6 +7,7 @@
 // Everything that runs a process is injected, so the module is testable without Linux, sudo or a Sprite.
 import { spawn as nodeSpawn } from "node:child_process";
 import { lookup as dnsLookup } from "node:dns/promises";
+import { constants as osConstants } from "node:os";
 import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { posix } from "node:path";
 import { runProcess } from "./coder/index.js";
@@ -43,6 +44,28 @@ export const SPRITE_BIN = "/.sprite/bin";
 /** Each gets a fresh tmpfs inside the sandbox, where it exists. */
 export const FRESH_TMPFS = Object.freeze(["/run", "/.sprite/checkpoints", "/.sprite/logs", "/.sprite/policy", "/.sprite/tmp"]);
 const SYSTEM_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+const SIGNAL_BY_NUMBER = new Map(Object.entries(osConstants.signals).map(([name, number]) => [number, name]));
+
+// sudo and the launcher shell report a signal as 128 + its number; hand the caller the signal it means.
+function launcherExit(code, signal) {
+	if (signal !== null || !Number.isInteger(code)) return [code, signal];
+	const name = SIGNAL_BY_NUMBER.get(code - 128);
+	return name === undefined ? [code, signal] : [null, name];
+}
+
+function translateExitEvents(child) {
+	for (const method of ["on", "once", "addListener", "prependListener", "prependOnceListener"]) {
+		const original = child[method]?.bind(child);
+		if (!original) continue;
+		child[method] = (event, listener) => {
+			if ((event !== "close" && event !== "exit") || typeof listener !== "function") return original(event, listener);
+			return original(event, function (code, signal) {
+				listener.call(this, ...launcherExit(code, signal));
+			});
+		};
+	}
+	return child;
+}
 
 const quote = (text) => `'${String(text).replaceAll("'", "'\\''")}'`;
 
@@ -587,7 +610,7 @@ export function createSandbox({
 					argv = ["-c", [command, ...args].join(" ")];
 				}
 				const line = sandbox.command({ command: file, args: argv, env: options.env, bridge, socketPath });
-				return spawn(line.command, line.args, { ...options, shell: false, env: { PATH: SYSTEM_PATH } });
+				return translateExitEvents(spawn(line.command, line.args, { ...options, shell: false, env: { PATH: SYSTEM_PATH } }));
 			};
 		},
 
