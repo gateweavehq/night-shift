@@ -138,9 +138,9 @@ test("the launch script brings up loopback only, makes mounts private, masks the
 			"uid=$1 gid=$2",
 			"shift 2",
 			"signal_file=/run/night-shift-signal",
-			'rm -f "$signal_file"',
-			`if ${quote(process.execPath)} --input-type=module -e ${quote(SIGNAL_FORWARD_SOURCE)} "$uid" "$gid" "$@" 3>"$signal_file"; then status=0; else status=$?; fi`,
-			'if [ -s "$signal_file" ]; then signal=$(cat "$signal_file"); kill -s "${signal#SIG}" $$; exit 128; fi',
+			'rm -f "$signal_file"; exec 3>"$signal_file" 4<"$signal_file"; rm -f "$signal_file"',
+			`if ${quote(process.execPath)} --input-type=module -e ${quote(SIGNAL_FORWARD_SOURCE)} "$uid" "$gid" "$@" 3>&3 4<&-; then status=0; else status=$?; fi`,
+			'if signal=$(cat <&4) && [ -n "$signal" ]; then kill -s "${signal#SIG}" $$; exit 128; fi',
 			'exit "$status"',
 		].join("\n"),
 	);
@@ -161,9 +161,9 @@ test("the signal forwarder keeps exit 143 numeric and reports every signal for t
 			writeFileSync(target, `#!/bin/sh\n${signal === null ? "exit 143" : `kill -${signal.slice(3)} $$`}\n`, { mode: 0o755 });
 			const script = [
 				`signal_file=${join(dir, "signal")}`,
-				'rm -f "$signal_file"',
-				`if ${process.execPath} ${join(dir, "forwarder.js")} 1000 1000 /bin/sh ${target} 3>"$signal_file"; then status=0; else status=$?; fi`,
-				'if [ -s "$signal_file" ]; then signal=$(cat "$signal_file"); kill -s "${signal#SIG}" $$; exit 128; fi',
+				'rm -f "$signal_file"; exec 3>"$signal_file" 4<"$signal_file"; rm -f "$signal_file"',
+				`if ${process.execPath} ${join(dir, "forwarder.js")} 1000 1000 /bin/sh ${target} 3>&3 4<&-; then status=0; else status=$?; fi`,
+				'if signal=$(cat <&4) && [ -n "$signal" ]; then kill -s "${signal#SIG}" $$; exit 128; fi',
 				'exit "$status"',
 			].join("\n");
 			return spawnSync("/bin/sh", ["-c", script], { env });

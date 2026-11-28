@@ -87,9 +87,9 @@ export function launchScript({ spriteSocket = SPRITE_SOCKET, tmpfs = FRESH_TMPFS
 		"uid=$1 gid=$2",
 		"shift 2",
 		"signal_file=/run/night-shift-signal",
-		'rm -f "$signal_file"',
-		`if ${quote(nodePath)} --input-type=module -e ${quote(SIGNAL_FORWARD_SOURCE)} "$uid" "$gid" "$@" 3>"$signal_file"; then status=0; else status=$?; fi`,
-		'if [ -s "$signal_file" ]; then signal=$(cat "$signal_file"); kill -s "${signal#SIG}" $$; exit 128; fi',
+		'rm -f "$signal_file"; exec 3>"$signal_file" 4<"$signal_file"; rm -f "$signal_file"',
+		`if ${quote(nodePath)} --input-type=module -e ${quote(SIGNAL_FORWARD_SOURCE)} "$uid" "$gid" "$@" 3>&3 4<&-; then status=0; else status=$?; fi`,
+		'if signal=$(cat <&4) && [ -n "$signal" ]; then kill -s "${signal#SIG}" $$; exit 128; fi',
 		'exit "$status"',
 	].join("\n");
 }
