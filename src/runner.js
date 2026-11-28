@@ -937,14 +937,8 @@ export function createRunner({
 		await recovering;
 		// A restore that did not finish comes first: new work on a disk that still holds the old attempt would
 		// be checkpointed with it.
-		const pending = await readRollback();
-		if (pending) {
-			log.warn("an earlier restore did not finish, so it is done again first", { issue: pending.issue, checkpoint: pending.checkpoint });
-			quietly(() => log.info("restoring checkpoint", { issue: pending.issue, checkpoint: pending.checkpoint }));
-			await spriteEnv.restore(pending.checkpoint);
-			restored = true;
-			return { status: "restored", checkpoint: pending.checkpoint };
-		}
+		const pending = await restorePending();
+		if (pending) return { status: "restored", checkpoint: pending.checkpoint };
 
 		const entries = await readEntries(number);
 		await syncJournal(entries);
@@ -980,8 +974,22 @@ export function createRunner({
 		}
 	}
 
+	async function restorePending(pending) {
+		if (pending === undefined) pending = await readRollback();
+		if (!pending) return null;
+		log.warn("an earlier restore did not finish, so it is done again first", { issue: pending.issue, checkpoint: pending.checkpoint });
+		quietly(() => log.info("restoring checkpoint", { issue: pending.issue, checkpoint: pending.checkpoint }));
+		await spriteEnv.restore(pending.checkpoint);
+		restored = true;
+		return pending;
+	}
+
 	async function recoverNow() {
-		const issues = await read("list open issues", () => github.listOpenLabeledIssues(config.label));
+		// A rollback marker predates every journal entry: the restore rolls the disk back, so rebuilding first
+		// would only rebuild state the restore is about to remove. Read it together with the issue list, then restore
+		// before the journal is touched.
+		const [pending, issues] = await Promise.all([readRollback(), read("list open issues", () => github.listOpenLabeledIssues(config.label))]);
+		await restorePending(pending);
 		let failed = 0;
 		for (const issue of issues) {
 			try {

@@ -1800,6 +1800,27 @@ test("a failed fix round logs finished before ledger: attempt-failed and restore
 	});
 });
 
+test("start-up recovery restores a pending rollback without waiting for an issue job", async () => {
+	await withWorld({}, async (world) => {
+		world.script.tests.push(red("first failure"));
+		world.failRestores = 1;
+		await assert.rejects(() => world.boot().run({ number: 1 }), /restore interrupted/);
+		assert.equal(existsSync(rollbackMarker(world)), true);
+
+		const coders = world.coderCalls.length;
+		world.events.length = 0;
+		const seen = watchLog(world);
+		await assert.rejects(() => world.boot({ log: seen.log }).recover(), ProcessRestarted);
+		assert.deepEqual(world.events.filter((event) => event.startsWith("restore ")), ["restore v0"], "start-up recovery itself restored once");
+		assert.equal(existsSync(rollbackMarker(world)), false, "the checkpoint rollback cleared the marker");
+		assert.equal(world.coderCalls.length, coders, "no issue job or coder ran");
+		checkRestoreLines({ ...seen, events: world.events }, ["v0"], { afterLedger: false });
+
+		await world.boot().recover();
+		assert.equal(world.events.filter((event) => event.startsWith("restore ")).length, 1, "the next start does not restore again");
+	});
+});
+
 test("a rollback marker found at start-up logs the restoring line before the restore, and starts no coder", async () => {
 	await withWorld({}, async (world) => {
 		world.script.tests.push(red("first failure"));
