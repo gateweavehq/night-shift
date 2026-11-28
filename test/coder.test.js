@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { after, before, test } from "node:test";
 import { buildEnv, buildPrompt, createCoder, killTree, killTreeDetailed, runProcess, tail, taskkill } from "../src/coder/index.js";
+import { readCodexOutput } from "../src/coder/codex.js";
 import { resolveInside } from "../src/coder/edit-loop.js";
 import { createRedactor } from "../src/log.js";
 import { createModelClient } from "../src/models.js";
@@ -275,6 +276,75 @@ test("Codex accepts a missing last-message file as an empty summary", async () =
 	assert.equal(result.detail, undefined);
 });
 
+test("Codex output without O_NOFOLLOW reads only the file it checked first", async () => {
+	const stat = (dev, ino) => ({ dev, ino, isFile: () => true });
+	const handle = (stat, text) => ({ stat: async () => stat, readFile: async () => text, close: async () => {} });
+	const same = await readCodexOutput("out", {
+		noFollow: undefined,
+		lstat: async () => stat(7, 8),
+		open: async () => handle(stat(7, 8), "original"),
+	});
+	assert.equal(same.regular, true);
+	assert.equal(same.text, "original");
+
+	const swapped = await readCodexOutput("out", {
+		noFollow: undefined,
+		lstat: async () => stat(7, 8),
+		open: async () => handle(stat(7, 9), "replacement"),
+	});
+	assert.equal(swapped.regular, false);
+	assert.match(swapped.problem, /regular file/);
+});
+
+test("Codex output treats a dangling link and a link raced into ENOENT as refusals", async () => {
+	const enoent = () => Object.assign(new Error("missing"), { code: "ENOENT" });
+	const link = { dev: 7, ino: 8, isFile: () => false };
+	const raced = await readCodexOutput("out", {
+		noFollow: 1,
+		lstat: async () => link,
+		open: async () => {
+			throw enoent();
+		},
+	});
+	assert.equal(raced.missing, false);
+	assert.equal(raced.regular, false);
+	assert.match(raced.problem, /regular file/);
+
+	const checkError = Object.assign(new Error("denied"), { code: "EPERM" });
+	const unchecked = await readCodexOutput("out", {
+		noFollow: 1,
+		lstat: async () => {
+			throw checkError;
+		},
+		open: async () => {
+			throw enoent();
+		},
+	});
+	assert.equal(unchecked.missing, false);
+	assert.match(unchecked.problem, /could not be checked/);
+});
+
+test("Codex output stays on the opened handle when the path is swapped after fstat", async () => {
+	let swapped = false;
+	const originalStat = { dev: 7, ino: 8, isFile: () => true };
+	const replacementStat = { dev: 7, ino: 9, isFile: () => true };
+	const handle = {
+		stat: async () => {
+			swapped = true;
+			return originalStat;
+		},
+		readFile: async () => "original",
+		close: async () => {},
+	};
+	const output = await readCodexOutput("out", {
+		noFollow: undefined,
+		lstat: async () => (swapped ? replacementStat : originalStat),
+		open: async () => handle,
+	});
+	assert.equal(output.regular, true);
+	assert.equal(output.text, "original");
+});
+
 test("Codex refuses a last-message path that is not a regular file", async () => {
 	const out = (args) => args[args.indexOf("-o") + 1];
 	const replace = (make) => (args) => {
@@ -283,6 +353,7 @@ test("Codex refuses a last-message path that is not a regular file", async () =>
 	};
 	const cases = process.platform === "win32" ? [] : [
 		["link", replace((path) => symlinkSync("/etc/passwd", path))],
+		["dangling link", replace((path) => symlinkSync("missing-target", path))],
 		["FIFO", replace((path) => execFileSync("mkfifo", [path]))],
 	];
 	for (const [kind, prepare] of cases) {
@@ -300,12 +371,17 @@ test("Codex keeps the output diagnostic ahead of a long stderr tail", async () =
 		try { unlinkSync(out(args)); } catch {}
 		execFileSync("mkfifo", [out(args)]);
 	};
-	const coder = createCoder({ coder: { kind: "codex", model: "", family: "openai" } }, { parentEnv: {}, spawn: textSpawn({ stderr: "e".repeat(3000), code: 1, onSpawn: makeFifo }) });
+	const key = "sk-test-not-a-key-1234567890abcd";
+	const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+	const noise = Array.from({ length: 2100 }, (_, index) => alphabet[index % alphabet.length]).join("");
+	const stderr = `${noise.slice(0, 1800)}\n${key}\n${noise.slice(1800)}`;
+	const coder = createCoder({ coder: { kind: "codex", model: "", family: "openai" } }, { parentEnv: {}, spawn: textSpawn({ stderr, code: 1, onSpawn: makeFifo }) });
 	const result = await coder.run({ issue, workdir: "." });
 	const diagnostic = "Codex did not leave its last message in a regular file.";
+	const redacted = stderr.replace(key, "[redacted]");
+	const room = 2000 - diagnostic.length - 1;
 	assert.equal(result.ok, false);
-	assert.equal(result.detail.startsWith(`${diagnostic}\n`), true);
-	assert.ok(result.detail.length <= 2000);
+	assert.equal(result.detail, `${diagnostic}\n${redacted.slice(-room)}`);
 });
 
 test("an unknown coder kind is refused", () => {
