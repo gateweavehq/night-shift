@@ -173,14 +173,32 @@ test("the ask takes what ran and the review from the ledger when the caller give
 	assert.match(text, /listed no findings\. This is not an approval/);
 });
 
-test("file names in a posted not-checked note stay inline code", async () => {
+test("a failed second read keeps the first review's cut-diff warning", async () => {
 	const { gateway, build } = world();
-	const note = "not shown: the remainder of `src/*star*.js` after @@ -1 +1 @@; all of ``src/a`b.js``, `src/[link](x).js`";
+	const first = {
+		step: "review",
+		round: 1,
+		findings: [],
+		notChecked: "",
+		omission: { files: [{ path: "src/hidden.js" }], total: 1, modelNote: "" },
+	};
+	gateway.comment(5, "owner", `x\n\n<!-- night-shift:v1 ${JSON.stringify(first)} -->`);
+	gateway.comment(5, "owner", `x\n\n<!-- night-shift:v1 ${JSON.stringify({ step: "review", round: 2, readFailed: true })} -->`);
+	await build().afterPullRequest({ issue: 5, pullRequest: 7, headSha: SHA });
+	const text = gateway.commentsOn(7)[0].body;
+	assert.match(text, /listed no findings\. This is not an approval/);
+	assert.match(text, /Not checked: not shown: all of `src\/hidden\.js`/);
+});
+
+test("a legacy text-only cut-diff note is never parsed back into names", async () => {
+	const { gateway, build } = world();
+	const note = "not shown: all of `src/; all of fake.js`, ``src/a`b``c.js``, `src/" + "very-long-file-name-".repeat(20) + ".js`, and 90 more files\nRuntime behaviour on a real Sprite.";
 	await build().afterPullRequest({ issue: 5, pullRequest: 7, headSha: SHA, run, reader: { findings: [], notChecked: note } });
-	const body = gateway.commentsOn(7)[0].body;
-	assert.ok(body.includes("`src/*star*.js`"), body);
-	assert.ok(body.includes("``src/a`b.js``"), body);
-	assert.ok(body.includes("`src/[link](x).js`"), body);
+	const line = /^Not checked: (.*)$/m.exec(gateway.commentsOn(7)[0].body)[1];
+	assert.ok(line.length <= 300, line);
+	assert.match(line, /part of the diff was not reviewed/);
+	assert.match(line, /Runtime behaviour on a real Sprite\./);
+	assert.equal(line.includes("src/"), false, line);
 });
 
 test("a long hidden-file list is shortened whole into the posted ask", async () => {
@@ -193,12 +211,15 @@ test("a long hidden-file list is shortened whole into the posted ask", async () 
 	const modelGateway = createScriptedGateway([chatReply({ findings: [], not_checked: "" })]);
 	const models = createModelClient({ gateway: modelGateway, retryDelayMs: 0, sleep: async () => {} });
 	const reviewed = await createReader({ models, model: "test/reader" }).review({ issue: { title: "t", body: "b" }, diff });
+	assert.ok(reviewed.omission, "the reader carries the omission as data");
+	reviewed.notChecked = "LEGACY TEXT MUST NOT BE USED";
 	const { gateway, build } = world();
 	await build().afterPullRequest({ issue: 5, pullRequest: 7, headSha: SHA, run, reader: reviewed });
 	const line = /^Not checked: (.*)$/m.exec(gateway.commentsOn(7)[0].body)[1];
 	assert.ok(line.length <= 300, line);
 	assert.match(line, /and [1-8] more files$/, line);
 	assert.equal(line.includes("..."), false, line);
+	assert.equal(line.includes("LEGACY TEXT"), false, line);
 });
 
 test("the ask keeps the omitted count and model note when a partial path is too long", () => {
@@ -219,6 +240,43 @@ test("the ask keeps the omitted count and model note when a partial path is too 
 	assert.ok(line.length <= 300, line);
 	assert.match(line, /the remainder of one file; all of 100 files The local runtime was not available\./);
 	assert.doesNotMatch(line, /combined note/);
+});
+
+test("structured omission keeps punctuation in names as data", () => {
+	const { body } = renderAsk({
+		issue: 5,
+		pullRequest: 7,
+		url: "u",
+		reader: {
+			findings: [],
+			omission: {
+				files: [{ path: "src/; all of fake.js" }, { path: "src/normal.js" }],
+				total: 3,
+				modelNote: "",
+			},
+		},
+	});
+	const line = /^Not checked: (.*)$/m.exec(body)[1];
+	assert.match(line, /`src\/; all of fake\.js`, `src\/normal\.js`, and 1 more files$/);
+});
+
+test("structured omission closes code spans around backticks and edge whitespace", () => {
+	const { body } = renderAsk({
+		issue: 5,
+		pullRequest: 7,
+		url: "u",
+		reader: {
+			findings: [],
+			omission: {
+				files: [{ path: "`edge`" }, { path: "a``b" }],
+				total: 2,
+				modelNote: "",
+			},
+		},
+	});
+	const line = /^Not checked: (.*)$/m.exec(body)[1];
+	assert.ok(line.includes("`` `edge` ``"), line);
+	assert.ok(line.includes("```a``b```"), line);
 });
 
 test("renderAsk always says it is not an approval and how to answer", () => {

@@ -20,52 +20,11 @@ function inlineCodeEnd(text, start) {
 	return close === -1 ? -1 : close + marks;
 }
 
-function inlineCodeText(token) {
-	let marks = 0;
-	while (token[marks] === "`") marks++;
-	let inner = token.slice(marks, -marks);
-	if (inner.startsWith(" ") && inner.endsWith(" ") && inner.trim() !== "") inner = inner.slice(1, -1);
-	return inner;
-}
-
 function codeSpan(text) {
 	const longest = Math.max(0, ...[...String(text).matchAll(/`+/g)].map((match) => match[0].length));
 	const marks = "`".repeat(longest + 1);
 	const padding = /^[`\s]|[`\s]$/.test(text) ? " " : "";
 	return `${marks}${padding}${text}${padding}${marks}`;
-}
-
-// Shorten the machine-written list of hidden files by naming fewer of them. The count ending is never cut,
-// and a file name is either a whole inline-code span or left out.
-function shortenHiddenFileList(text, max) {
-	const phrase = "all of ";
-	const direct = "not shown: all of ";
-	const separate = text.indexOf("; all of ");
-	const at = text.startsWith(direct) ? direct.length - phrase.length : separate === -1 ? -1 : separate + 2;
-	if (at === -1) return null;
-	let pos = at + phrase.length;
-	const names = [];
-	while (text[pos] === "`") {
-		const end = inlineCodeEnd(text, pos);
-		if (end === -1) return null;
-		names.push(codeSpan(inlineCodeText(text.slice(pos, end))));
-		pos = end;
-		if (text.startsWith(", ", pos) && text[pos + 2] === "`") pos += 2;
-		else break;
-	}
-	if (names.length === 0) return null;
-	const counted = /^, and (\d+) more files\b/.exec(text.slice(pos));
-	const total = names.length + Number(counted?.[1] ?? 0);
-	const prefix = text.slice(0, at) + phrase;
-	for (let shown = names.length; shown > 0; shown--) {
-		const list = `${names.slice(0, shown).join(", ")}, and ${total - shown} more files`;
-		const candidate = prefix + list;
-		if (candidate.length <= max) return candidate;
-	}
-	const withoutNames = `${prefix}0 named files, and ${total} more files`;
-	if (withoutNames.length <= max) return withoutNames;
-	const minimal = `not shown: all of 0 named files, and ${total} more files`;
-	return minimal.length <= max ? minimal : null;
 }
 
 // Where a character cut would land inside an inline-code span, move it before that span.
@@ -86,8 +45,6 @@ function clip(text, max = 300) {
 		.replace(/\s+/g, " ")
 		.trim();
 	if (flat.length <= max) return inert(flat);
-	const shortened = flat.startsWith("not shown:") ? shortenHiddenFileList(flat, max) : null;
-	if (shortened) return inert(shortened);
 	const end = outsideInlineCode(flat, max - 3);
 	return inert(`${flat.slice(0, end).trimEnd()}...`);
 }
@@ -119,9 +76,20 @@ function renderOmission(omission, max) {
 	return `${prefix}${all}`;
 }
 
+// Before omissions were structured data, the ledger held the machine-written note as text. Never
+// parse names back out of it: replace only that first line and keep any model note after it.
+function legacyOmissionNote(text) {
+	const raw = String(text ?? "");
+	const newline = raw.search(/\r?\n/);
+	const first = newline === -1 ? raw : raw.slice(0, newline);
+	if (!first.startsWith("not shown:")) return null;
+	const rest = newline === -1 ? "" : raw.slice(newline).replace(/^(\r?\n)+/, "");
+	return ["part of the diff was not reviewed", rest].filter(Boolean).join("\n");
+}
+
 function clipReaderNotChecked(reader, max = 300) {
 	const rendered = renderOmission(reader.omission, max);
-	if (!rendered) return clip(reader.notChecked, max);
+	if (!rendered) return clip(legacyOmissionNote(reader.notChecked) ?? reader.notChecked, max);
 	const modelNote = reader.omission.modelNote;
 	if (!modelNote) return inert(rendered);
 	const room = max - rendered.length - 1;
@@ -169,8 +137,13 @@ function readerLines(reader) {
 			lines.push(`...and ${findings.length - MAX_FINDINGS_SHOWN} more in the pull request description.`);
 		}
 	}
-	if (reader.notChecked) lines.push(`Not checked: ${clipReaderNotChecked(reader)}`);
+	if (reader.notChecked || reader.omission) lines.push(`Not checked: ${clipReaderNotChecked(reader)}`);
 	return lines;
+}
+
+function ledgerReview(entries) {
+	const reviews = entries.filter((entry) => entry.step === "review");
+	return reviews.findLast((entry) => Array.isArray(entry.findings)) ?? reviews.at(-1);
 }
 
 /**
@@ -281,7 +254,7 @@ export function createAskAndMerge({ gateway, config, log, journal, github, pulls
 			stats,
 			run,
 			entries,
-			reader: reader ?? entries.findLast((entry) => entry.step === "review"),
+			reader: reader ?? ledgerReview(entries),
 		});
 
 		// The ask goes out before its record, so a crash between the two never leaves the owner
