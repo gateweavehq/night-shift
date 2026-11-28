@@ -154,11 +154,20 @@ export async function commitAndOpenPullRequest({ gateway, repo, issueNumber, bas
 			// The same work is already on the branch: nothing to move.
 			commitSha = existingHead;
 		} else {
-			// The parent is the head this run recorded, so the update is a fast-forward while that head is current.
+			// The work may have restarted from a newer base than the branch's first try. Keep both sides in the
+			// ancestry when they diverged; when one already contains the other, the containing side is enough.
+			let parents = [existingHead];
+			if (existingHead !== baseSha) {
+				const comparison = await github("GET", `/compare/${baseSha}...${existingHead}`);
+				if (comparison?.status === "behind") parents = [baseSha];
+				else if (comparison?.status === "diverged") parents = [existingHead, baseSha];
+			}
+			// The first parent is the head this run recorded whenever it is not already behind the base, so the update
+			// is a fast-forward while that head is current.
 			const commit = await github("POST", "/git/commits", {
 				message: message ?? `Night Shift: ${title}\n\nFor issue #${issueNumber}.`,
 				tree: tree.sha,
-				parents: [existingHead],
+				parents,
 			});
 			commitSha = commit.sha;
 			await onCommit?.(commitSha);
