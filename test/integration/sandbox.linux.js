@@ -113,6 +113,15 @@ test("the real self-test passes: no network, no secret, no config, no management
 	assert.equal(result.ok, true);
 });
 
+test("a sandboxed command keeps exit 143 numeric and passes a signal through", { skip: skip ?? false }, async () => {
+	const exited = await inSandbox(ctx.sandbox, "/bin/sh", ["-c", "exit 143"]);
+	assert.equal(exited.exitCode, 143);
+	assert.equal(exited.signal, null);
+	const killed = await inSandbox(ctx.sandbox, "/bin/sh", ["-c", "kill -TERM $$"]);
+	assert.equal(killed.exitCode, null);
+	assert.equal(killed.signal, "SIGTERM");
+});
+
 test("a sandboxed process cannot reach the network, cannot read a planted mode-600 file, and can reach the proxy", { skip: skip ?? false }, async () => {
 	const node = process.execPath;
 	const net = await inSandbox(ctx.sandbox, node, ["-e", 'require("node:net").connect(443, "1.1.1.1").on("connect", () => process.exit(0)).on("error", (e) => { console.log(e.code); process.exit(3); })']);

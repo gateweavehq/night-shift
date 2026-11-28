@@ -7,7 +7,6 @@
 // Everything that runs a process is injected, so the module is testable without Linux, sudo or a Sprite.
 import { spawn as nodeSpawn } from "node:child_process";
 import { lookup as dnsLookup } from "node:dns/promises";
-import { constants as osConstants } from "node:os";
 import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { posix } from "node:path";
 import { runProcess } from "./coder/index.js";
@@ -44,28 +43,21 @@ export const SPRITE_BIN = "/.sprite/bin";
 /** Each gets a fresh tmpfs inside the sandbox, where it exists. */
 export const FRESH_TMPFS = Object.freeze(["/run", "/.sprite/checkpoints", "/.sprite/logs", "/.sprite/policy", "/.sprite/tmp"]);
 const SYSTEM_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
-const SIGNAL_BY_NUMBER = new Map(Object.entries(osConstants.signals).map(([name, number]) => [number, name]));
 
-// sudo and the launcher shell report a signal as 128 + its number; hand the caller the signal it means.
-function launcherExit(code, signal) {
-	if (signal !== null || !Number.isInteger(code)) return [code, signal];
-	const name = SIGNAL_BY_NUMBER.get(code - 128);
-	return name === undefined ? [code, signal] : [null, name];
-}
-
-function translateExitEvents(child) {
-	for (const method of ["on", "once", "addListener", "prependListener", "prependOnceListener"]) {
-		const original = child[method]?.bind(child);
-		if (!original) continue;
-		child[method] = (event, listener) => {
-			if ((event !== "close" && event !== "exit") || typeof listener !== "function") return original(event, listener);
-			return original(event, function (code, signal) {
-				listener.call(this, ...launcherExit(code, signal));
-			});
-		};
-	}
-	return child;
-}
+/**
+ * Runs `setpriv` and keeps its child's ending exact. A number stays the exit code it was; a signal is sent to
+ * this process too, so sudo and unshare can report a real signal instead of the shell's 128-plus-signal number.
+ */
+export const SIGNAL_FORWARD_SOURCE = `
+import { spawn } from "node:child_process";
+const [uid, gid, ...command] = process.argv.slice(1);
+const child = spawn("setpriv", [\`--reuid=\${uid}\`, \`--regid=\${gid}\`, "--clear-groups", "--no-new-privs", "--", ...command], { stdio: "inherit" });
+child.on("error", () => process.exit(1));
+child.on("exit", (code, signal) => {
+	if (signal === null) process.exit(code ?? 1);
+	else process.kill(process.pid, signal);
+});
+`;
 
 const quote = (text) => `'${String(text).replaceAll("'", "'\\''")}'`;
 
@@ -76,7 +68,7 @@ export const UNSHARE_FLAGS = Object.freeze(["--net", "--mount", "--fork"]);
  * What root runs in the new namespaces before it drops to the coder user. `$1` and `$2` are the coder's uid
  * and gid, and the rest is the command. sudo's secure_path lacks /.sprite/bin, so the command is absolute.
  */
-export function launchScript({ spriteSocket = SPRITE_SOCKET, tmpfs = FRESH_TMPFS } = {}) {
+export function launchScript({ spriteSocket = SPRITE_SOCKET, tmpfs = FRESH_TMPFS, nodePath = process.execPath } = {}) {
 	return [
 		"set -eu",
 		`PATH=${SYSTEM_PATH}`,
@@ -92,7 +84,7 @@ export function launchScript({ spriteSocket = SPRITE_SOCKET, tmpfs = FRESH_TMPFS
 		"done",
 		"uid=$1 gid=$2",
 		"shift 2",
-		'exec setpriv --reuid="$uid" --regid="$gid" --clear-groups --no-new-privs -- "$@"',
+		`exec ${quote(nodePath)} --input-type=module -e ${quote(SIGNAL_FORWARD_SOURCE)} "$uid" "$gid" "$@"`,
 	].join("\n");
 }
 
@@ -102,8 +94,8 @@ export const LAUNCH_SCRIPT = launchScript();
  * The launch script of a test run. The tests are not the coder and get no model: on top of the coder's guards, the
  * proxy's socket directory is covered by an empty tmpfs, so no path in the sandbox leads to a proxy socket.
  */
-export function testLaunchScript({ spriteSocket = SPRITE_SOCKET, tmpfs = FRESH_TMPFS, socketDir = SANDBOX_PATHS.socketDir } = {}) {
-	return launchScript({ spriteSocket, tmpfs: [...tmpfs, socketDir] });
+export function testLaunchScript({ spriteSocket = SPRITE_SOCKET, tmpfs = FRESH_TMPFS, socketDir = SANDBOX_PATHS.socketDir, nodePath = process.execPath } = {}) {
+	return launchScript({ spriteSocket, tmpfs: [...tmpfs, socketDir], nodePath });
 }
 
 /**
@@ -537,8 +529,8 @@ export function createSandbox({
 	spriteSocket = SPRITE_SOCKET,
 	tmpfs = FRESH_TMPFS,
 	unshareFlags = UNSHARE_FLAGS,
-	script = launchScript({ spriteSocket, tmpfs }),
-	testScript = testLaunchScript({ spriteSocket, tmpfs, socketDir: paths.socketDir }),
+	script,
+	testScript,
 	networkTargets = [],
 	lookup = (host) => dnsLookup(host, { all: true }),
 } = {}) {
@@ -548,6 +540,8 @@ export function createSandbox({
 		return ids;
 	};
 	const path = sandboxPath({ binDir: paths.binDir, nodePath });
+	const coderScript = script ?? launchScript({ spriteSocket, tmpfs, nodePath });
+	const runnerScript = testScript ?? testLaunchScript({ spriteSocket, tmpfs, socketDir: paths.socketDir, nodePath });
 
 	// The killing runs as root, because the sandboxed processes are not the service's to signal.
 	async function killAll() {
@@ -588,7 +582,7 @@ export function createSandbox({
 			const inner = bridge ? withBridge({ nodePath, socketPath, command, args, source: source() }) : { command, args };
 			return {
 				command: "sudo",
-				args: launcherArgs({ uid, gid, env: scrubEnv(env, { home: paths.home, path }), command: inner.command, args: inner.args, unshareFlags, script: bridge ? script : testScript }),
+				args: launcherArgs({ uid, gid, env: scrubEnv(env, { home: paths.home, path }), command: inner.command, args: inner.args, unshareFlags, script: bridge ? coderScript : runnerScript }),
 			};
 		},
 
@@ -610,7 +604,7 @@ export function createSandbox({
 					argv = ["-c", [command, ...args].join(" ")];
 				}
 				const line = sandbox.command({ command: file, args: argv, env: options.env, bridge, socketPath });
-				return translateExitEvents(spawn(line.command, line.args, { ...options, shell: false, env: { PATH: SYSTEM_PATH } }));
+				return spawn(line.command, line.args, { ...options, shell: false, env: { PATH: SYSTEM_PATH } });
 			};
 		},
 

@@ -2,8 +2,11 @@
 // working copy, the stop, the one-time setup and every refusal of the self-test. The real thing runs on Linux in
 // `npm run test:sandbox`.
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { EventEmitter } from "node:events";
-import { dirname } from "node:path";
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { createCoder } from "../src/coder/index.js";
 import {
@@ -18,6 +21,7 @@ import {
 	PROBE_SOURCE,
 	SANDBOX_PATHS,
 	SELF_TEST_CHECKS,
+	SIGNAL_FORWARD_SOURCE,
 	SPRITE_SOCKET,
 	binaryStatus,
 	compareVersions,
@@ -25,6 +29,7 @@ import {
 	evaluateSelfTest,
 	findExecutable,
 	launcherArgs,
+	launchScript,
 	resolveSandboxSetting,
 	sandboxPath,
 	scrubEnv,
@@ -117,34 +122,61 @@ test("the launcher runs a command as the coder user in new network and mount nam
 });
 
 test("the launch script brings up loopback only, makes mounts private, masks the socket, covers the Sprite mounts and drops privileges", () => {
-	assert.deepEqual(LAUNCH_SCRIPT.split("\n"), [
-		"set -eu",
-		"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-		"export PATH",
-		"ip link set lo up",
-		"mount -n --make-rprivate /",
-		"if [ -e '/.sprite/api.sock' ]; then mount -n --bind /dev/null '/.sprite/api.sock'; fi",
-		"for dir in '/run' '/.sprite/checkpoints' '/.sprite/logs' '/.sprite/policy' '/.sprite/tmp'; do",
-		'\tif [ -d "$dir" ]; then mount -n -t tmpfs -o nosuid,nodev,mode=0755 tmpfs "$dir"; fi',
-		"done",
-		"uid=$1 gid=$2",
-		"shift 2",
-		'exec setpriv --reuid="$uid" --regid="$gid" --clear-groups --no-new-privs -- "$@"',
-	]);
+	const quote = (text) => `'${String(text).replaceAll("'", "'\\''")}'`;
+	assert.equal(
+		LAUNCH_SCRIPT,
+		[
+			"set -eu",
+			"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+			"export PATH",
+			"ip link set lo up",
+			"mount -n --make-rprivate /",
+			"if [ -e '/.sprite/api.sock' ]; then mount -n --bind /dev/null '/.sprite/api.sock'; fi",
+			"for dir in '/run' '/.sprite/checkpoints' '/.sprite/logs' '/.sprite/policy' '/.sprite/tmp'; do",
+			'\tif [ -d "$dir" ]; then mount -n -t tmpfs -o nosuid,nodev,mode=0755 tmpfs "$dir"; fi',
+			"done",
+			"uid=$1 gid=$2",
+			"shift 2",
+			`exec ${quote(process.execPath)} --input-type=module -e ${quote(SIGNAL_FORWARD_SOURCE)} "$uid" "$gid" "$@"`,
+		].join("\n"),
+	);
+	assert.ok(!LAUNCH_SCRIPT.includes("128 +"));
 	assert.equal(SPRITE_SOCKET, "/.sprite/api.sock");
 	assert.deepEqual([...FRESH_TMPFS], ["/run", "/.sprite/checkpoints", "/.sprite/logs", "/.sprite/policy", "/.sprite/tmp"]);
 });
 
+test("the signal forwarder keeps exit 143 numeric and passes a signal through", () => {
+	if (process.platform === "win32") return;
+	const dir = mkdtempSync(join(tmpdir(), "ns-forwarder-"));
+	try {
+		const fakeSetpriv = join(dir, "setpriv");
+		writeFileSync(fakeSetpriv, '#!/bin/sh\nwhile [ "$1" != "--" ]; do shift; done\nshift\nexec "$@"\n', { mode: 0o755 });
+		chmodSync(fakeSetpriv, 0o755);
+		const env = { ...process.env, PATH: `${dir}:${process.env.PATH}` };
+		const run = (script) =>
+			spawnSync(process.execPath, ["--input-type=module", "-e", SIGNAL_FORWARD_SOURCE, "1000", "1000", "/bin/sh", "-c", script], { env });
+		const exited = run("exit 143");
+		assert.equal(exited.status, 143);
+		assert.equal(exited.signal, null);
+		const killed = run("kill -TERM $$");
+		assert.equal(killed.status, null);
+		assert.equal(killed.signal, "SIGTERM");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
 test("a test run gets an empty tmpfs over the proxy's socket directory; a coder run keeps the socket and its bridge", async () => {
-	const tests = testLaunchScript();
-	assert.equal(tests, LAUNCH_SCRIPT.replace("'/.sprite/tmp'; do", `'/.sprite/tmp' '${SANDBOX_PATHS.socketDir}'; do`));
+	const expected = launchScript({ nodePath: NODE });
+	const tests = testLaunchScript({ nodePath: NODE });
+	assert.equal(tests, expected.replace("'/.sprite/tmp'; do", `'/.sprite/tmp' '${SANDBOX_PATHS.socketDir}'; do`));
 	assert.equal(SANDBOX_PATHS.proxySocket, `${SANDBOX_PATHS.socketDir}/model.sock`);
 	const { sandbox, spawned } = await started();
 	sandbox.spawnFor({ bridge: false })("/bin/sh", ["-c", "npm test"], { env: {} });
 	sandbox.spawnFor({ bridge: true })("/opt/node/bin/claude", [], { env: {} });
 	const script = (call) => call.args[call.args.indexOf("-c") + 1];
 	assert.equal(script(spawned[0]), tests);
-	assert.equal(script(spawned[1]), LAUNCH_SCRIPT);
+	assert.equal(script(spawned[1]), expected);
 	assert.ok(spawned[1].args.includes(SANDBOX_PATHS.proxySocket), "the coder's bridge pipes to the proxy socket");
 	assert.equal(spawned[0].args.includes(SANDBOX_PATHS.proxySocket), false, "a test run is not told where the socket is");
 });
@@ -198,15 +230,19 @@ test("a shell command runs under /bin/sh in the sandbox, and an empty env passes
 	assert.deepEqual(tail, [`HOME=${SANDBOX_PATHS.home}`, `PATH=${SANDBOX_PATH_VALUE}`, "/bin/sh", "-c", "npm test"]);
 });
 
-test("spawnFor decodes the launcher's 128-plus-signal exit on close and exit", async () => {
+test("spawnFor leaves a normal exit 143 numeric and listeners can be removed", async () => {
 	const { sandbox, spawned } = await started();
 	const child = sandbox.spawnFor({ bridge: false })("npm test", { shell: true, env: {} });
 	const closed = new Promise((resolve) => child.on("close", (code, signal) => resolve([code, signal])));
-	const exited = new Promise((resolve) => child.once("exit", (code, signal) => resolve([code, signal])));
-	spawned[0].child.emit("exit", 143, null);
 	spawned[0].child.emit("close", 143, null);
-	assert.deepEqual(await exited, [null, "SIGTERM"]);
-	assert.deepEqual(await closed, [null, "SIGTERM"]);
+	assert.deepEqual(await closed, [143, null]);
+
+	let called = 0;
+	const listener = () => called++;
+	child.on("exit", listener);
+	child.off("exit", listener);
+	spawned[0].child.emit("exit", 143, null);
+	assert.equal(called, 0);
 });
 
 test("with the bridge, the command starts behind it: node runs the bridge, which listens on 127.0.0.1 and pipes to the proxy socket", async () => {
@@ -413,7 +449,7 @@ test("selfTest runs the probe in the sandbox behind the bridge, with the paths t
 	});
 	assert.equal(spawned[0].options.cwd, "/");
 	// The coder's launch script: the bridge needs the proxy socket.
-	assert.equal(args[args.indexOf("-c") + 1], LAUNCH_SCRIPT);
+	assert.equal(args[args.indexOf("-c") + 1], launchScript({ nodePath: NODE }));
 });
 
 test("a failed lookup outside leaves the name to try, and the probe's answer then counts only with its interface check", async () => {
