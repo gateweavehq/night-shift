@@ -122,7 +122,7 @@ test("a body timeout answers 408 and is logged as a timeout", async () => {
 });
 
 test("a disconnect after response headers but before the body finishes is an abort", async () => {
-	const big = "x".repeat(8 * 1024 * 1024);
+	const big = "x".repeat(32 * 1024 * 1024);
 	const t = await setup(okHandler({ big }));
 	try {
 		await new Promise((resolve) => {
