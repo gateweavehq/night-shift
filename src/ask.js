@@ -96,28 +96,33 @@ function clip(text, max = 300) {
 // out of rendered text, so punctuation in a name cannot change the count or its ending.
 function renderOmission(omission, max) {
 	if (!omission) return null;
-	const parts = [];
-	if (omission.partial) parts.push(`the remainder of ${codeSpan(omission.partial.path)}${omission.partial.hunk ? ` after ${omission.partial.hunk}` : ""}`);
+	let partial = "";
+	if (omission.partial) {
+		const path = omission.partial.path ? codeSpan(omission.partial.path) : "one file";
+		partial = `the remainder of ${path}${omission.partial.hunk ? ` after ${omission.partial.hunk}` : ""}`;
+	}
 	const total = Number.isInteger(omission.total) ? omission.total : 0;
 	const names = Array.isArray(omission.files) ? omission.files.map((file) => codeSpan(file.path)) : [];
-	const prefix = `not shown: ${parts.length > 0 ? `${parts.join("; ")}; ` : ""}`;
-	if (total === 0) return parts.length > 0 ? `not shown: ${parts.join("; ")}` : null;
-	if (total <= 5) {
+	const all = `all of ${plural(total, "file")}`;
+	if (`not shown: ${partial}; ${all}`.length > max && partial) partial = "the remainder of one file";
+	const prefix = `not shown: ${partial ? `${partial}; ` : ""}`;
+	if (total === 0) return partial ? `not shown: ${partial}` : null;
+	if (total === names.length) {
 		const whole = `${prefix}all of ${names.join(", ")}`;
 		if (whole.length <= max) return whole;
 	}
 	const listPrefix = `${prefix}all of `;
-	for (let shown = Math.min(5, names.length); shown > 0; shown--) {
+	for (let shown = Math.min(total - 1, names.length); shown > 0; shown--) {
 		const candidate = `${listPrefix}${names.slice(0, shown).join(", ")}, and ${total - shown} more files`;
 		if (candidate.length <= max) return candidate;
 	}
-	return `${listPrefix}0 named files, and ${total} more files`;
+	return `${prefix}${all}`;
 }
 
 function clipReaderNotChecked(reader, max = 300) {
 	const rendered = renderOmission(reader.omission, max);
 	if (!rendered) return clip(reader.notChecked, max);
-	const modelNote = reader.notChecked?.startsWith(reader.omission?.text) ? reader.notChecked.slice(reader.omission.text.length).trim() : reader.notChecked;
+	const modelNote = reader.omission.modelNote;
 	if (!modelNote) return inert(rendered);
 	const room = max - rendered.length - 1;
 	if (room < 20) return inert(rendered);

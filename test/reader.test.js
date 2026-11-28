@@ -60,7 +60,19 @@ ${filler}
 	assert.ok(sent.includes(note), sent.slice(-500));
 	assert.ok(result.notChecked.includes(note));
 	assert.ok(result.notChecked.includes("model note"));
+	assert.equal(result.omission.modelNote, "model note");
 	assert.match(gateway.calls[0].body.messages[0].content, /cut/);
+});
+
+test("a large cut diff reports the full file count and stores only names that can fit", () => {
+	const long = `src/${"long-".repeat(60)}.js`;
+	const names = [long, ...Array.from({ length: 99 }, (_, n) => `src/file-${n}.js`)];
+	const diff = names.map((name) => `diff --git a/${name} b/${name}\n`).join("");
+	const { omission, omitted } = cutDiff(diff, 1);
+	assert.equal(omission.total, 100);
+	assert.deepEqual(omission.files.map(({ path }) => path), names.slice(1, 6));
+	assert.match(omitted, /95 more files/);
+	assert.ok(!omitted.includes(long));
 });
 
 test("the cut note reads paths with spaces and a deleted file", () => {

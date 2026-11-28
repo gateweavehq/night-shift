@@ -201,6 +201,26 @@ test("a long hidden-file list is shortened whole into the posted ask", async () 
 	assert.equal(line.includes("..."), false, line);
 });
 
+test("the ask keeps the omitted count and model note when a partial path is too long", () => {
+	const { body } = renderAsk({
+		issue: 5, pullRequest: 7, url: "u", run,
+		reader: {
+			findings: [],
+			notChecked: "a long combined note during replay",
+			omission: {
+				partial: { path: "x".repeat(380) },
+				files: [],
+				total: 100,
+				modelNote: "The local runtime was not available.",
+			},
+		},
+	});
+	const line = /^Not checked: (.*)$/m.exec(body)[1];
+	assert.ok(line.length <= 300, line);
+	assert.match(line, /the remainder of one file; all of 100 files The local runtime was not available\./);
+	assert.doesNotMatch(line, /combined note/);
+});
+
 test("renderAsk always says it is not an approval and how to answer", () => {
 	const { body } = renderAsk({ issue: 1, pullRequest: 2, url: "https://example.test/pull/2" });
 	assert.match(body, /This is not an approval/);

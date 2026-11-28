@@ -4,8 +4,11 @@ import { redactDeep, redactKeyShapes } from "./log.js";
 import { hasBannedWords, stripBannedWords } from "./words-guard.js";
 
 export const MAX_DIFF_BYTES = 60 * 1024;
+const MAX_OMISSION_FILES = 5;
+const MAX_OMISSION_PATH = 240;
 
 const SEVERITIES = ["blocking", "should-fix", "nit"];
+/** @typedef {{ partial: { path: string | null, hunk?: string } | null, files: { path: string }[], total: number }} DiffOmission */
 
 export const FINDINGS_SCHEMA = {
 	type: "object",
@@ -168,23 +171,29 @@ function diffOmission(diff, maxBytes) {
 	const partial = [...files].reverse().find((file) => file.start < maxBytes && maxBytes < file.end);
 	const partialHunk = partial ? [...hunks].reverse().find((item) => item.file === partial && item.start <= maxBytes) : undefined;
 	const hidden = files.filter((file) => file.start >= maxBytes).map((file) => file.path);
+	// The issue ledger stores this data. Keep a short sample and the full count.
+	const listedPath = (path) => path.length <= MAX_OMISSION_PATH ? stripBannedWords(path) : null;
+	const sample = hidden.map(listedPath).filter((path) => path !== null).slice(0, MAX_OMISSION_FILES);
+	const shownPartial = partial ? { path: listedPath(partial.path), hunk: partialHunk?.header?.slice(0, 80) } : null;
 	const parts = [];
-	if (partial) parts.push(`the remainder of ${inlineCode(partial.path)}${partialHunk ? ` after ${partialHunk.header}` : ""}`);
+	if (shownPartial) parts.push(`the remainder of ${shownPartial.path ? inlineCode(shownPartial.path) : "one file"}${shownPartial.hunk ? ` after ${shownPartial.hunk}` : ""}`);
 	if (hidden.length > 0) {
-		const shown = hidden.slice(0, 5).map(inlineCode).join(", ");
-		parts.push(`all of ${shown}${hidden.length > 5 ? `, and ${hidden.length - 5} more files` : ""}`);
+		const shown = sample.map(inlineCode).join(", ");
+		parts.push(shown
+			? `all of ${shown}${hidden.length > sample.length ? `, and ${hidden.length - sample.length} more files` : ""}`
+			: `all of ${hidden.length} ${hidden.length === 1 ? "file" : "files"}`);
 	}
 	return {
 		text: parts.length > 0 ? `not shown: ${parts.join("; ")}` : `not shown: the diff after byte ${maxBytes}`,
-		partial: partial ? { path: partial.path, hunk: partialHunk?.header } : null,
-		files: hidden.map((path) => ({ path })),
+		partial: shownPartial,
+		files: sample.map((path) => ({ path })),
 		total: hidden.length,
 	};
 }
 
 /**
  * Cuts a diff to `maxBytes` of UTF-8 and appends a line that says what is not shown.
- * @returns {{ text: string, truncated: boolean, omitted?: string }}
+ * @returns {{ text: string, truncated: boolean, omitted?: string, omission?: DiffOmission }}
  */
 export function cutDiff(diff, maxBytes = MAX_DIFF_BYTES) {
 	const bytes = Buffer.from(diff, "utf8");
@@ -193,11 +202,11 @@ export function cutDiff(diff, maxBytes = MAX_DIFF_BYTES) {
 	let end = maxBytes;
 	while (end > 0 && bytes[end - 1] !== 10) end--;
 	const head = bytes.subarray(0, end).toString("utf8");
-	const omission = diffOmission(diff, end);
+	const { text: omitted, ...omission } = diffOmission(diff, end);
 	return {
-		text: `${head}[the diff was cut here: only the first ${end} of ${bytes.length} bytes are shown; ${omission.text}]\n`,
+		text: `${head}[the diff was cut here: only the first ${end} of ${bytes.length} bytes are shown; ${omitted}]\n`,
 		truncated: true,
-		omitted: omission.text,
+		omitted,
 		omission,
 	};
 }
@@ -244,7 +253,7 @@ export function createReader({ models, model, redact = redactKeyShapes }) {
 
 	/**
 	 * @param {{ issue: { title: string, body: string }, diff: string }} input
-	 * @returns {Promise<{ findings: object[], notChecked: string }>}
+	 * @returns {Promise<{ findings: object[], notChecked: string, omission?: DiffOmission & { modelNote: string } }>}
 	 */
 	async function review({ issue, diff }) {
 		// Redacted whole before the cut: a cut inside a token would leave its start for the model.
@@ -268,8 +277,8 @@ export function createReader({ models, model, redact = redactKeyShapes }) {
 		// A second hit is stripped, so nothing that sounds like an approval leaves this function. The cut-off
 		// note is added here too, so a large diff is never reviewed as if it were whole even when the model omits it.
 		const result = normalize(stripBannedWords(raw));
+		if (omission) result.omission = { ...omission, modelNote: result.notChecked };
 		if (omitted) result.notChecked = [stripBannedWords(omitted), result.notChecked].filter(Boolean).join("\n");
-		if (omission) result.omission = omission;
 		return result;
 	}
 

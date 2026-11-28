@@ -18,7 +18,7 @@ import path from "node:path";
 import { commitAndOpenPullRequest as defaultCommit } from "./commit.js";
 import { createGithub, withRetry } from "./github.js";
 import { isFinal, postStep, readLedger } from "./ledger.js";
-import { redactKeyShapes } from "./log.js";
+import { redactDeep, redactKeyShapes } from "./log.js";
 import { inert } from "./markdown.js";
 import { formatDuration, renderPullRequestBody } from "./pr-body.js";
 import { assertFamilies } from "./reader.js";
@@ -60,6 +60,13 @@ function clipNotChecked(text, limit) {
 	const room = limit - Buffer.byteLength(omission, "utf8") - 1;
 	if (room <= 0 || rest === "") return omission;
 	return `${omission}\n${headBytes(rest, room)}`;
+}
+
+function reviewNotes(found, safe) {
+	const notChecked = clipNotChecked(safe(found?.notChecked ?? ""), 600);
+	if (!found?.omission) return { notChecked };
+	const omission = redactDeep(found.omission, safe);
+	return { notChecked, omission: { ...omission, modelNote: headBytes(omission.modelNote ?? "", 600) } };
 }
 
 const oneLine = (text) => String(text ?? "").replace(/\s+/g, " ").trim();
@@ -728,8 +735,7 @@ export function createRunner({
 					round: 2,
 					outcome: "fixed",
 					findings,
-					notChecked: clipNotChecked(safe(found?.notChecked ?? ""), 600),
-					omission: found?.omission,
+					...reviewNotes(found, safe),
 					blocking: blockingTotal,
 					...(listed.length > findings.length ? { omitted: listed.length - findings.length } : {}),
 				};
@@ -916,19 +922,18 @@ export function createRunner({
 		const listed = Array.isArray(found?.findings) ? found.findings : [];
 		const blockingTotal = listed.filter((f) => f.severity === "blocking").length;
 		const findings = compactFindings(listed, safe);
-		const notChecked = clipNotChecked(safe(found?.notChecked ?? ""), 600);
-		const omission = found?.omission;
+		const notes = reviewNotes(found, safe);
 		await post(
 			number,
 			"review",
-			{ attempt, round: 1, findings, notChecked, omission, blocking: blockingTotal, ...(listed.length > findings.length ? { omitted: listed.length - findings.length } : {}) },
+			{ attempt, round: 1, findings, ...notes, blocking: blockingTotal, ...(listed.length > findings.length ? { omitted: listed.length - findings.length } : {}) },
 			`The second reader listed ${listed.length} problem${listed.length === 1 ? "" : "s"}, ${blockingTotal} of them blocking. It does not approve anything.`,
 		);
 		const current = {
 			attempt,
 			checkpoint: startId,
 			green: { ...greenEntry, step: "green" },
-			review: { findings, notChecked, omission, blocking: blockingTotal },
+			review: { findings, ...notes, blocking: blockingTotal },
 			fixStarted: false,
 			fixFailed: false,
 			fixed: false,
