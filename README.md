@@ -23,7 +23,7 @@ Built for Fly.io's Hacksgiving 2026. Plain JavaScript for Node 22 or later, no n
 
 ## Demo
 
-https://github.com/user-attachments/assets/057fd175-623d-4587-8f6b-feefad5e3cdf
+https://github.com/user-attachments/assets/c17b745d-cdf6-4b5e-b2a1-c46bc882ae18
 
 A real run on 27 November 2026 against [xgame92/night-shift-demo](https://github.com/xgame92/night-shift-demo), with
 nothing staged:
@@ -191,9 +191,12 @@ node bin/night-shift.js setup --repo OWNER/REPO --owner-login YOUR_LOGIN --url h
   Make the Sprite's URL public: GitHub cannot send a Sprites token, so the signature check is the
   gate. The command subscribes the webhook to the `issues` and `issue_comment` events.
 
-`--coder-model` and `--reader-model` are required: without them the config has no model families, and
-`serve` refuses to start. The two must be of different families. The families default to `anthropic` for
-the coder and `openai` for the reader; set `--coder-family` and `--reader-family` for other models.
+On the first setup, pass `--coder-model` and `--reader-model`. The models must be of different families.
+The defaults are `anthropic` for the coder and `openai` for the reader. Repeat setup keeps saved
+settings. When you change a model's provider, also set its family. Set `--coder-kind` if you switch
+coder binaries.
+Use `--coder-base-url https://…` to pin the coder's model endpoint. Supply it again when you change
+coder kind. To clear the pin by hand, remove `coder.baseUrl` from `config.json`.
 
 ### 4. `doctor`
 

@@ -77,6 +77,128 @@ test("a second setup keeps the secret and tolerates an existing service", async 
 	});
 });
 
+test("a repeat setup keeps fields it was not given, including a pinned coder base and limits", async () => {
+	await inTemp(async (dir) => {
+		const env = { NIGHT_SHIFT_CONFIG: join(dir, "config.json") };
+		const first = {
+			...options,
+			label: "after-hours",
+			agentLogin: "release-bot",
+			coderModel: "model-a",
+			coderKind: "codex",
+			coderFamily: "openai",
+			readerModel: "model-b",
+			readerFamily: "anthropic",
+		};
+		await setup(first, { env, run: ok, sandboxSetup: null, stdout: sink() });
+		const file = join(dir, "config.json");
+		const existing = JSON.parse(readFileSync(file, "utf8"));
+		existing.coder.baseUrl = "https://models.example.com/v1";
+		existing.reader.extra = "kept";
+		existing.limits = { maxAttempts: 4, coderMinutes: 20 };
+		existing.unflagged = { nested: true };
+		writeFileSync(file, JSON.stringify(existing));
+
+		await setup({ ...options, coderModel: "model-c" }, { env, run: ok, sandboxSetup: null, stdout: sink() });
+		let config = JSON.parse(readFileSync(file, "utf8"));
+		assert.equal(config.coder.baseUrl, "https://models.example.com/v1");
+		assert.equal(config.coder.model, "model-c");
+		assert.equal(config.coder.kind, "codex");
+		assert.equal(config.coder.family, "openai");
+		assert.equal(config.label, "after-hours");
+		assert.equal(config.agentLogin, "release-bot");
+		assert.equal(config.reader.extra, "kept");
+		assert.deepEqual(config.limits, { maxAttempts: 4, coderMinutes: 20 });
+		assert.deepEqual(config.unflagged, { nested: true });
+
+		await setup({ ...options, coderBaseUrl: "https://pinned.example.com/v1" }, { env, run: ok, sandboxSetup: null, stdout: sink() });
+		config = JSON.parse(readFileSync(file, "utf8"));
+		assert.equal(config.coder.baseUrl, "https://pinned.example.com/v1");
+		assert.equal(config.coder.kind, "codex");
+		assert.equal(config.coder.family, "openai");
+		const changedOwner = await setup(
+			{ ...options, ownerLogin: "new-owner" }, { env, run: ok, sandboxSetup: null, stdout: sink() },
+		);
+		assert.equal(changedOwner.config.ownerLogin, "new-owner");
+		assert.equal(changedOwner.config.agentLogin, "release-bot");
+	});
+});
+
+test("the default agent login follows a change of owner", async () => {
+	await inTemp(async (dir) => {
+		const file = join(dir, "config.json");
+		const deps = { env: { NIGHT_SHIFT_CONFIG: file }, run: ok, sandboxSetup: null, stdout: sink() };
+		writeFileSync(file, JSON.stringify({ ...options, agentLogin: "OWNER" }));
+		const result = await setup({ ...options, ownerLogin: "new-owner" }, deps);
+		assert.equal(result.config.agentLogin, "new-owner");
+	});
+});
+
+test("changing coder kind clears the old endpoint unless a new pin is supplied", async () => {
+	await inTemp(async (dir) => {
+		const env = { NIGHT_SHIFT_CONFIG: join(dir, "config.json") };
+		const deps = { env, run: ok, sandboxSetup: null, stdout: sink() };
+		const first = await setup({ ...options, coderModel: "model-a", coderBaseUrl: "https://MODELS.example.com:443" }, deps);
+		assert.equal(first.config.coder.baseUrl, "https://models.example.com/");
+		const same = await setup({ ...options, coderKind: "claude-code" }, deps);
+		assert.equal(same.config.coder.baseUrl, first.config.coder.baseUrl);
+		const changed = await setup({ ...options, coderKind: "codex" }, deps);
+		assert.equal(changed.config.coder.kind, "codex");
+		assert.equal(changed.config.coder.baseUrl, undefined);
+		const pinned = await setup({ ...options, coderKind: "claude-code", coderBaseUrl: "https://api.example.com/model" }, deps);
+		assert.equal(pinned.config.coder.baseUrl, "https://api.example.com/model");
+	});
+});
+
+test("the coder base URL flag writes an https pin and refuses another value", async () => {
+	await inTemp(async (dir) => {
+		const args = parseSetupArgs([
+			"--repo", "acme/widgets",
+			"--owner-login", "owner",
+			"--coder-model", "model-a",
+			"--coder-base-url", "https://models.example.com/v1",
+		]);
+		await setup(args, { env: { NIGHT_SHIFT_CONFIG: join(dir, "config.json") }, run: ok, sandboxSetup: null, stdout: sink() });
+		assert.equal(JSON.parse(readFileSync(join(dir, "config.json"), "utf8")).coder.baseUrl, "https://models.example.com/v1");
+	});
+	await inTemp(async (dir) => {
+		const env = { NIGHT_SHIFT_CONFIG: join(dir, "config.json") };
+		for (const coderBaseUrl of [
+			"http://models.example.com",
+			"https:models.example.com",
+			"https://demo@models.example.com",
+			"https://models.example.com/v1?",
+			"https://models.example.com/v1#",
+		]) {
+			await assert.rejects(
+				setup({ ...options, coderModel: "model-a", coderBaseUrl }, { env, run: ok, stdout: sink(), sandboxSetup: null }),
+				/coder-base-url.*https/,
+			);
+		}
+	});
+});
+
+test("setup stops before overwriting a malformed or unreadable config", async () => {
+	await inTemp(async (dir) => {
+		const file = join(dir, "config.json");
+		const env = { NIGHT_SHIFT_CONFIG: file };
+		writeFileSync(file, "{ unfinished");
+		const run = async () => assert.fail("setup started the service");
+		await assert.rejects(
+			setup(options, { env, run, stdout: sink(), sandboxSetup: null }),
+			/could not read existing config/,
+		);
+		assert.equal(readFileSync(file, "utf8"), "{ unfinished");
+
+		const fs = {
+			readFile: async () => { throw Object.assign(new Error("no access"), { code: "EACCES" }); },
+			writeFile: async () => assert.fail("setup wrote over an unreadable config"),
+			mkdir: async () => assert.fail("setup started writing to disk"),
+		};
+		await assert.rejects(setup(options, { env, fs, run, stdout: sink(), sandboxSetup: null }), /could not read existing config/);
+	});
+});
+
 test("another service failure is an error", async () => {
 	await inTemp(async (dir) => {
 		const boom = async () => ({ code: 2, stdout: "", stderr: "boom" });

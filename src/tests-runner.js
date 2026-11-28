@@ -297,14 +297,14 @@ export async function runTests({
 			started = true;
 		});
 		child.on("error", (error) => {
-			if (!timedOut) finish(null, `could not start the tests: ${error.message}`);
+			if (!timedOut) finish(null, started ? `the running tests errored: ${error.message}` : `could not start the tests: ${error.message}`);
 		});
 		child.on("close", (code, signal) => {
 			closed = true;
 			closeSignal = signal ?? null;
 			onClosed();
 			// After a timeout the result waits for the kill to be confirmed.
-			if (!timedOut) finish(code ?? (signal ? null : 1));
+			if (!timedOut) finish(code);
 		});
 
 		timer = setTimeout(async () => {

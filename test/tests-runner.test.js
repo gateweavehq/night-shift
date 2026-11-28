@@ -346,6 +346,13 @@ test("a child that was created and then died on a signal has started, though it 
 	assert.equal(result.timedOut, false);
 });
 
+test("an error after a successful spawn belongs to the running tests", async () => {
+	const result = await runTests({ dir: ".", command: "x", spawn: () => startedChild((child) => child.emit("error", new Error("pipe broke"))) });
+	assert.equal(result.started, true);
+	assert.match(result.output, /running tests errored: pipe broke/);
+	assert.doesNotMatch(result.output, /could not start/);
+});
+
 test("a child that was created and then timed out has started", async () => {
 	const result = await runTests({
 		dir: ".",
