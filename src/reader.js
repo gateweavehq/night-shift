@@ -53,12 +53,21 @@ function unquoteDiffPath(token) {
 	return path.startsWith("b/") || path.startsWith("a/") ? path.slice(2) : path;
 }
 
-function pathFromDiffHeader(line) {
+function pathsFromDiffHeader(line) {
 	const tokens = line.trim().match(/"(?:\\.|[^"\\])*"|\S+/g) ?? [];
 	// Paths with spaces are not quoted in this header, so use the last b/ token and join the rest back.
 	const bIndex = tokens.findLastIndex((token) => token.startsWith("b/") || token.startsWith('"b/'));
-	const token = bIndex === -1 ? tokens[3] : tokens.slice(bIndex).join(" ");
-	return unquoteDiffPath(token ?? "") || "an unknown file";
+	const nextToken = bIndex === -1 ? tokens[3] : tokens.slice(bIndex).join(" ");
+	const oldToken = bIndex === -1 ? tokens[2] : tokens.slice(2, bIndex).join(" ");
+	return {
+		oldPath: unquoteDiffPath(oldToken ?? "") || "an unknown file",
+		path: unquoteDiffPath(nextToken ?? "") || "an unknown file",
+	};
+}
+
+// Rename paths carry no a/ or b/ prefix, so only quoting is removed there.
+function unquoteOnly(token) {
+	return token.startsWith('"') && token.endsWith('"') ? token.slice(1, -1) : token;
 }
 
 // A file name in a note that becomes Markdown. Use a longer run of backticks when the name itself has one.
@@ -67,10 +76,6 @@ function inlineCode(path) {
 	const marks = "`".repeat(longest + 1);
 	const padding = /^[`\s]|[`\s]$/.test(path) ? " " : "";
 	return `${marks}${padding}${path}${padding}${marks}`;
-}
-
-function stripBinaryPath(path) {
-	return unquoteDiffPath(path.trim());
 }
 
 function hunkCounts(line) {
@@ -117,20 +122,17 @@ function diffOmission(diff, maxBytes) {
 		}
 		hunk = null;
 		if (line.startsWith("diff --git ")) {
-			current = { path: pathFromDiffHeader(line), start, end: 0 };
+			const paths = pathsFromDiffHeader(line);
+			current = { ...paths, headerOldPath: paths.oldPath, headerPath: paths.path, start, end: 0 };
 			files.push(current);
 		} else if (current && line.startsWith("rename from ")) {
-			current.oldPath = unquoteDiffPath(line.slice(12).trimEnd());
+			current.oldPath = unquoteOnly(line.slice(12).trimEnd());
 		} else if (current && line.startsWith("rename to ")) {
-			current.path = unquoteDiffPath(line.slice(10).trimEnd());
+			current.path = unquoteOnly(line.slice(10).trimEnd());
 		} else if (current && line.startsWith("Binary files ")) {
-			const binary = /^Binary files (.+) and (.+) differ/.exec(line.trimEnd());
-			if (binary) {
-				const next = stripBinaryPath(binary[2]);
-				const old = stripBinaryPath(binary[1]);
-				current.oldPath = old;
-				current.path = next === "/dev/null" ? old : next;
-			}
+			// The paths in this line are split on " and ", which a file name can contain. The diff header is the safe source.
+			current.oldPath = current.headerOldPath;
+			current.path = current.headerPath;
 		} else if (current && line.startsWith("--- ")) {
 			current.oldPath = unquoteDiffPath(line.slice(4).trimEnd());
 		} else if (current && line.startsWith("+++ ")) {
@@ -148,7 +150,7 @@ function diffOmission(diff, maxBytes) {
 	for (const [index, file] of files.entries()) file.end = files[index + 1]?.start ?? offset;
 
 	const partial = [...files].reverse().find((file) => file.start < maxBytes && maxBytes < file.end);
-	const partialHunk = partial ? [...hunks].reverse().find((item) => item.file === partial && item.start < maxBytes) : undefined;
+	const partialHunk = partial ? [...hunks].reverse().find((item) => item.file === partial && item.start <= maxBytes) : undefined;
 	const hidden = files.filter((file) => file.start >= maxBytes).map((file) => file.path);
 	const parts = [];
 	if (partial) parts.push(`the remainder of ${inlineCode(partial.path)}${partialHunk ? ` after ${partialHunk.header}` : ""}`);

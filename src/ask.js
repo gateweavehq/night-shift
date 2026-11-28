@@ -12,12 +12,76 @@ const MAX_FINDINGS_SHOWN = 10;
 
 // Text from a model or a repository goes into a comment. One line, no mentions of other people, no
 // HTML, no key-shaped value. The cut comes before the word joiners, so it cannot split one from its `<` or `@`.
+function inlineCodeEnd(text, start) {
+	let marks = 0;
+	while (text[start + marks] === "`") marks++;
+	if (marks === 0) return -1;
+	const close = text.indexOf("`".repeat(marks), start + marks);
+	return close === -1 ? -1 : close + marks;
+}
+
+// Shorten the machine-written list of hidden files by naming fewer of them. The count ending is never cut,
+// and a file name is either a whole inline-code span or left out.
+function shortenHiddenFileList(text, max) {
+	const phrase = "all of ";
+	const at = text.indexOf(phrase);
+	if (at === -1) return null;
+	let pos = at + phrase.length;
+	const names = [];
+	while (text[pos] === "`") {
+		const end = inlineCodeEnd(text, pos);
+		if (end === -1) return null;
+		names.push(text.slice(pos, end));
+		pos = end;
+		if (text.startsWith(", ", pos) && text[pos + 2] === "`") pos += 2;
+		else break;
+	}
+	if (names.length === 0) return null;
+	const counted = /^, and (\d+) more files\b/.exec(text.slice(pos));
+	const total = names.length + Number(counted?.[1] ?? 0);
+	const prefix = text.slice(0, at) + phrase;
+	for (let shown = names.length; shown > 0; shown--) {
+		const list = `${names.slice(0, shown).join(", ")}, and ${total - shown} more files`;
+		const candidate = prefix + list;
+		if (candidate.length <= max) return candidate;
+	}
+	const withoutNames = `${prefix}${total} files`;
+	return withoutNames.length <= max ? withoutNames : null;
+}
+
+// Where a character cut would land inside an inline-code span, move it before that span.
+function outsideInlineCode(text, end) {
+	let openStart = -1;
+	let openMarks = 0;
+	for (let index = 0; index < end;) {
+		if (text[index] !== "`") {
+			index++;
+			continue;
+		}
+		let marks = 0;
+		while (text[index + marks] === "`") marks++;
+		if (openMarks === 0) {
+			openStart = index;
+			openMarks = marks;
+		} else if (marks === openMarks) {
+			openStart = -1;
+			openMarks = 0;
+		}
+		index += marks;
+	}
+	return openStart === -1 ? end : openStart;
+}
+
 function clip(text, max = 300) {
 	const flat = redactKeyShapes(String(text ?? ""))
 		.replace(/[\u0000-\u001f\u007f]/g, " ")
 		.replace(/\s+/g, " ")
 		.trim();
-	return inert(flat.length > max ? `${flat.slice(0, max - 3)}...` : flat);
+	if (flat.length <= max) return inert(flat);
+	const shortened = flat.startsWith("not shown:") ? shortenHiddenFileList(flat, max) : null;
+	if (shortened) return inert(shortened);
+	const end = outsideInlineCode(flat, max - 3);
+	return inert(`${flat.slice(0, end).trimEnd()}...`);
 }
 
 function plural(count, word) {

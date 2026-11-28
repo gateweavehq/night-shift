@@ -77,8 +77,8 @@ test("the cut note reads paths with spaces and a deleted file", () => {
 
 test("a diff at the limit is sent whole, and a cut falls only at a line boundary", () => {
 	assert.equal(cutDiff("x".repeat(MAX_DIFF_BYTES)).truncated, false);
-	// Byte 4 is inside the multi-byte character and inside its line, so even that line is left out.
-	const cut = cutDiff("a\néx\n", 4);
+	// Byte 3 is inside the multi-byte character and inside its line, so even that line is left out.
+	const cut = cutDiff("a\néx\n", 3);
 	assert.equal(cut.truncated, true);
 	assert.ok(cut.text.startsWith("a\n[the diff was cut here: only the first 2 of 6 bytes are shown;"));
 	assert.doesNotMatch(cut.text, /�|é/);
@@ -107,10 +107,29 @@ test("hunk content that looks like a file header does not rename its file", () =
 });
 
 test("rename-only and binary file headers keep their paths", () => {
-	const rename = ["diff --git a/old name.js b/new name.js", "similarity index 100%", "rename from old name.js", "rename to new name.js"].join("\n");
-	const binary = ["diff --git a/bin.dat b/bin.dat", "index 000..111 100644", "Binary files a/bin.dat and b/bin.dat differ"].join("\n");
-	assert.equal(cutDiff(`${rename}\n${binary}\n`, rename.length + 2).omitted, "not shown: all of `bin.dat`");
-	assert.equal(cutDiff(`${rename}\n`, 10).omitted, "not shown: all of `new name.js`");
+	const rename = ["diff --git a/a/old name.js b/b/new name.js", "similarity index 100%", "rename from a/old name.js", "rename to b/new name.js"].join("\n");
+	const binary = [
+		"diff --git a/bin and old.dat b/bin and new.dat",
+		"index 000..111 100644",
+		"Binary files a/bin and old.dat and b/bin and new.dat differ",
+	].join("\n");
+	assert.equal(cutDiff(`${rename}\n${binary}\n`, rename.length + 2).omitted, "not shown: all of `bin and new.dat`");
+	assert.equal(cutDiff(`${rename}\n`, 10).omitted, "not shown: all of `b/new name.js`");
+});
+
+test("a cut inside the first hunk header still names that hunk", () => {
+	const lines = [
+		"diff --git a/src/a.js b/src/a.js",
+		"--- a/src/a.js",
+		"+++ b/src/a.js",
+		"@@ -10 +10 @@ function name",
+		"-old",
+		"+new",
+	];
+	const text = `${lines.join("\n")}\n`;
+	const headerStart = text.indexOf(lines[3]);
+	const cut = cutDiff(text, headerStart + 5);
+	assert.equal(cut.omitted, "not shown: the remainder of `src/a.js` after @@ -10 +10 @@");
 });
 
 test("findings come back sorted by rank in the shared shape, with no verdict", async () => {
