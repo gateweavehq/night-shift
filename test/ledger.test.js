@@ -58,6 +58,31 @@ test("readLedger ignores a marker inside a fenced block", () => {
 	assert.deepEqual(readLedger([comment(8, "night-shift-bot", `\`\`\`text\n${quoted}`)], bot), []);
 });
 
+test("readLedger ignores a fenced marker inside a list item, and an unclosed list fence ends with the item", () => {
+	const quoted = marker("merged", { pr: 1 });
+	const real = marker("green", { attempt: 1 });
+	const ordered = `10. Last output:
+
+    \`\`\`text
+    ${quoted}`;
+	assert.deepEqual(readLedger([comment(12, "night-shift-bot", ordered)], bot), []);
+
+	const bullet = `- Last output:
+
+  \`\`\`text
+  ${quoted}
+
+${real}`;
+	assert.deepEqual(readLedger([comment(13, "night-shift-bot", bullet)], bot), [{ commentId: 13, step: "green", attempt: 1 }]);
+});
+
+test("a standalone marker indented as code is not ledger state", () => {
+	const real = marker("green", { attempt: 1 });
+	assert.deepEqual(readLedger([comment(14, "night-shift-bot", `An example:
+
+    ${real}`)], bot), []);
+});
+
 test("a trailing fenced block does not make an earlier line the last marker", () => {
 	const early = marker("green", { attempt: 1 });
 	const output = "```text\nSample output\n```";
