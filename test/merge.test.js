@@ -9,8 +9,9 @@ import { HOSTILE, assertInert, assertNoMarker, withoutOwnMarker } from "./fakes/
 
 async function asked() {
 	const w = world();
-	await w.build().afterPullRequest({ issue: 5, pullRequest: 7, headSha: SHA });
-	return w;
+	const ask = w.build();
+	await ask.afterPullRequest({ issue: 5, pullRequest: 7, headSha: SHA });
+	return { ...w, ask };
 }
 
 const steps = (gateway) => readLedger(gateway.commentsOn(5), { login: "owner" }).map((e) => e.step);
@@ -324,6 +325,22 @@ test("a listing that fails every time leaves the command unanswered, with a warn
 // ---- an answer that came while the service was away ----
 
 const SECRET = "9f3c1b7ad25e46808fb1c7d3e5a2940b6d18c3f7a5e2b9046c1d8f3a7e5b2c90";
+
+test("both the webhook path and the scan skip an ask on a closed or unlabelled issue", async () => {
+	for (const mutate of ["closed", "unlabelled"]) {
+		const { gateway, build, ask } = await asked();
+		const issue = gateway.state.issues.find((entry) => entry.number === 5);
+		if (mutate === "closed") issue.state = "closed";
+		else issue.labels = [];
+		gateway.comment(7, "owner", "/merge");
+		// This is the same process that asked, so its in-memory pull-to-issue shortcut is populated.
+		// It still re-checks the issue, so the shortcut cannot widen the shared scope.
+		assert.equal((await ask.onIssueComment(commentEvent("/merge"))).result, "ignored");
+		assert.deepEqual(await build().scan(), []);
+		assert.deepEqual(gateway.state.merges, [], mutate);
+		assert.deepEqual(steps(gateway), ["asked"], mutate);
+	}
+});
 
 test("a /merge posted while the service was down merges after the restart, pinned to the asked head", async () => {
 	const { gateway, build } = await asked();
