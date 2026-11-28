@@ -25,8 +25,10 @@ writeFileSync(".fake-args.json", JSON.stringify(args));
 writeFileSync(".fake-pid", String(process.pid));
 const prompt = args[args.indexOf("-p") + 1];
 if (prompt.includes("SPAWN-GRANDCHILD")) {
-	// A helper that holds the same pipes and outlives its parent, like a dev server the agent started.
-	const helper = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "inherit" });
+	// A helper that outlives its parent, like a dev server the agent started. On Windows only a
+	// detached helper with no inherited pipe is sure to do so.
+	const options = process.platform === "win32" ? { detached: true, stdio: "ignore" } : { stdio: "inherit" };
+	const helper = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], options);
 	writeFileSync(".fake-grandchild-pid", String(helper.pid));
 	setInterval(() => {}, 1000);
 } else if (prompt.includes("HANG-FOREVER")) setInterval(() => {}, 1000);
@@ -535,6 +537,15 @@ test("the edit loop reports a model that changed nothing", async () => {
 });
 
 const isAlive = (pid) => {
+	if (process.platform === "win32") {
+		// Signal 0 does not test a process on Windows. `tasklist` is the operating system's answer;
+		// a matching row in its CSV output starts with the quoted image name.
+		try {
+			return execFileSync("tasklist", ["/FI", `PID eq ${pid}`, "/FO", "CSV", "/NH"], { encoding: "utf8" }).trimStart().startsWith('"');
+		} catch {
+			return false;
+		}
+	}
 	try {
 		process.kill(pid, 0);
 		return true;
