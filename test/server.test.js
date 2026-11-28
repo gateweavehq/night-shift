@@ -129,7 +129,7 @@ test("a disconnect after response headers but before the body finishes is an abo
 			const socket = net.connect(t.port, "127.0.0.1", () => {
 				socket.write("POST /webhook HTTP/1.1\r\nhost: 127.0.0.1\r\ncontent-length: 0\r\n\r\n");
 			});
-			socket.once("data", () => setImmediate(() => socket.destroy()));
+			socket.once("readable", () => setImmediate(() => socket.destroy()));
 			socket.on("close", resolve);
 		});
 		await until(() => t.entries.some((entry) => entry.message === "request aborted by the client"), "the abort log");
