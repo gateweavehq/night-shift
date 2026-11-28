@@ -476,7 +476,8 @@ export function createRunner({
 		}
 
 		function testLesson(attempt, result) {
-			const how = result.timedOut ? "timed out" : result.exitCode === null ? "could not run" : `failed with exit code ${result.exitCode}`;
+			const ended = result.signal ? `was killed by ${result.signal}` : result.started === false ? "could not run" : "ended without an exit code";
+			const how = result.timedOut ? "timed out" : result.exitCode === null ? ended : `failed with exit code ${result.exitCode}`;
 			const tail = oneLine(tailBytes(safe(result.output), 300));
 			return `Attempt ${attempt}: \`${result.command}\` ${how}.${tail ? ` It ended with: ${tail}` : ""}`;
 		}
