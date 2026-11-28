@@ -46,16 +46,18 @@ const SYSTEM_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bi
 
 /**
  * Runs `setpriv` and keeps its child's ending exact. A number stays the exit code it was; a signal is sent to
- * this process too, so sudo and unshare can report a real signal instead of the shell's 128-plus-signal number.
+ * fd 3 for the shell to re-raise, so Node's own SIGUSR1 and SIGPIPE handling cannot change what it means.
  */
 export const SIGNAL_FORWARD_SOURCE = `
 import { spawn } from "node:child_process";
+import { writeSync } from "node:fs";
 const [uid, gid, ...command] = process.argv.slice(1);
 const child = spawn("setpriv", [\`--reuid=\${uid}\`, \`--regid=\${gid}\`, "--clear-groups", "--no-new-privs", "--", ...command], { stdio: "inherit" });
 child.on("error", () => process.exit(1));
 child.on("exit", (code, signal) => {
 	if (signal === null) process.exit(code ?? 1);
-	else process.kill(process.pid, signal);
+	try { writeSync(3, signal); } catch {}
+	process.exit(124);
 });
 `;
 
@@ -84,7 +86,11 @@ export function launchScript({ spriteSocket = SPRITE_SOCKET, tmpfs = FRESH_TMPFS
 		"done",
 		"uid=$1 gid=$2",
 		"shift 2",
-		`exec ${quote(nodePath)} --input-type=module -e ${quote(SIGNAL_FORWARD_SOURCE)} "$uid" "$gid" "$@"`,
+		"signal_file=/run/night-shift-signal",
+		'rm -f "$signal_file"',
+		`if ${quote(nodePath)} --input-type=module -e ${quote(SIGNAL_FORWARD_SOURCE)} "$uid" "$gid" "$@" 3>"$signal_file"; then status=0; else status=$?; fi`,
+		'if [ -s "$signal_file" ]; then signal=$(cat "$signal_file"); kill -s "${signal#SIG}" $$; exit 128; fi',
+		'exit "$status"',
 	].join("\n");
 }
 

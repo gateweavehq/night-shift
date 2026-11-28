@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { EventEmitter } from "node:events";
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
@@ -137,7 +137,11 @@ test("the launch script brings up loopback only, makes mounts private, masks the
 			"done",
 			"uid=$1 gid=$2",
 			"shift 2",
-			`exec ${quote(process.execPath)} --input-type=module -e ${quote(SIGNAL_FORWARD_SOURCE)} "$uid" "$gid" "$@"`,
+			"signal_file=/run/night-shift-signal",
+			'rm -f "$signal_file"',
+			`if ${quote(process.execPath)} --input-type=module -e ${quote(SIGNAL_FORWARD_SOURCE)} "$uid" "$gid" "$@" 3>"$signal_file"; then status=0; else status=$?; fi`,
+			'if [ -s "$signal_file" ]; then signal=$(cat "$signal_file"); kill -s "${signal#SIG}" $$; exit 128; fi',
+			'exit "$status"',
 		].join("\n"),
 	);
 	assert.ok(!LAUNCH_SCRIPT.includes("128 +"));
@@ -145,22 +149,33 @@ test("the launch script brings up loopback only, makes mounts private, masks the
 	assert.deepEqual([...FRESH_TMPFS], ["/run", "/.sprite/checkpoints", "/.sprite/logs", "/.sprite/policy", "/.sprite/tmp"]);
 });
 
-test("the signal forwarder keeps exit 143 numeric and passes a signal through", () => {
+test("the signal forwarder keeps exit 143 numeric and reports every signal for the shell to pass through", () => {
 	if (process.platform === "win32") return;
 	const dir = mkdtempSync(join(tmpdir(), "ns-forwarder-"));
 	try {
-		const fakeSetpriv = join(dir, "setpriv");
-		writeFileSync(fakeSetpriv, '#!/bin/sh\nwhile [ "$1" != "--" ]; do shift; done\nshift\nexec "$@"\n', { mode: 0o755 });
-		chmodSync(fakeSetpriv, 0o755);
+		writeFileSync(join(dir, "setpriv"), readFileSync(new URL("./fakes/setpriv", import.meta.url)), { mode: 0o755 });
+		writeFileSync(join(dir, "forwarder.js"), SIGNAL_FORWARD_SOURCE.replace("process.argv.slice(1)", "process.argv.slice(2)"));
 		const env = { ...process.env, PATH: `${dir}:${process.env.PATH}` };
-		const run = (script) =>
-			spawnSync(process.execPath, ["--input-type=module", "-e", SIGNAL_FORWARD_SOURCE, "1000", "1000", "/bin/sh", "-c", script], { env });
-		const exited = run("exit 143");
+		const run = (signal) => {
+			const target = join(dir, "target");
+			writeFileSync(target, `#!/bin/sh\n${signal === null ? "exit 143" : `kill -${signal.slice(3)} $$`}\n`, { mode: 0o755 });
+			const script = [
+				`signal_file=${join(dir, "signal")}`,
+				'rm -f "$signal_file"',
+				`if ${process.execPath} ${join(dir, "forwarder.js")} 1000 1000 /bin/sh ${target} 3>"$signal_file"; then status=0; else status=$?; fi`,
+				'if [ -s "$signal_file" ]; then signal=$(cat "$signal_file"); kill -s "${signal#SIG}" $$; exit 128; fi',
+				'exit "$status"',
+			].join("\n");
+			return spawnSync("/bin/sh", ["-c", script], { env });
+		};
+		const exited = run(null);
 		assert.equal(exited.status, 143);
 		assert.equal(exited.signal, null);
-		const killed = run("kill -TERM $$");
-		assert.equal(killed.status, null);
-		assert.equal(killed.signal, "SIGTERM");
+		for (const signal of ["SIGTERM", "SIGUSR1", "SIGPIPE"]) {
+			const killed = run(signal);
+			assert.equal(killed.status, null, signal);
+			assert.equal(killed.signal, signal, signal);
+		}
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
@@ -241,6 +256,10 @@ test("spawnFor leaves a normal exit 143 numeric and listeners can be removed", a
 	const listener = () => called++;
 	child.on("exit", listener);
 	child.off("exit", listener);
+	spawned[0].child.emit("exit", 143, null);
+	assert.equal(called, 0);
+	child.on("exit", listener);
+	child.removeListener("exit", listener);
 	spawned[0].child.emit("exit", 143, null);
 	assert.equal(called, 0);
 });

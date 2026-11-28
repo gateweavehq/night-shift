@@ -16,6 +16,7 @@ import { marker, readLedger } from "../src/ledger.js";
 import { createLog, createRedactor, overlapFor } from "../src/log.js";
 import { runTests as realRunTests, OUTPUT_TAIL_BYTES } from "../src/tests-runner.js";
 import { blockingCount, createRunner, giveUpReason, planFromLedger } from "../src/runner.js";
+import { spawnCloseNullChild } from "./fakes/close-null-child.js";
 import { createFakeGithub } from "./fakes/fake-github.js";
 import { HOSTILE, assertInert, assertNoMarker, withoutOwnMarker } from "./fakes/github-text.js";
 import { createFakeSpriteEnv, createFakeSpriteStore, ProcessRestarted } from "./fakes/fake-sprite-env.js";
@@ -865,14 +866,7 @@ test("a command that started is recorded whatever ended it, and one that never s
 		assert.equal(await world.journal().testCommand(), "npm test");
 	});
 	await withWorld({}, async (world) => {
-		const spawn = () => {
-			const child = Object.assign(new EventEmitter(), { pid: 1, stdout: new EventEmitter(), stderr: new EventEmitter() });
-			setImmediate(() => {
-				child.emit("spawn");
-				child.emit("close", null, null);
-			});
-			return child;
-		};
+		const spawn = spawnCloseNullChild;
 		const runTests = async (options) => (world.testCalls.push(options), realRunTests({ ...options, spawn }));
 		await assert.rejects(() => world.boot({ runTests }).run({ number: 1 }), ProcessRestarted);
 		assert.match(world.ledger(1).at(-1).lesson, /ended without an exit code/);
