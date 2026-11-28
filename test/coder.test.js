@@ -11,6 +11,7 @@ import { readCodexOutput } from "../src/coder/codex.js";
 import { resolveInside } from "../src/coder/edit-loop.js";
 import { createRedactor } from "../src/log.js";
 import { createModelClient } from "../src/models.js";
+import { fakeFileHandle, fakeStat, statByOptions } from "./fakes/file-stats.js";
 import { chatReply, createScriptedGateway } from "./fakes/scripted-gateway.js";
 
 // Fake `claude` and `codex` programs. They run in the working copy, record what they were given
@@ -277,31 +278,67 @@ test("Codex accepts a missing last-message file as an empty summary", async () =
 });
 
 test("Codex output without O_NOFOLLOW reads only the file it checked first", async () => {
-	const stat = (dev, ino) => ({ dev, ino, isFile: () => true });
-	const handle = (stat, text) => ({ stat: async () => stat, readFile: async () => text, close: async () => {} });
+	const sameStat = statByOptions(7, 8);
 	const same = await readCodexOutput("out", {
 		noFollow: undefined,
-		lstat: async () => stat(7, 8),
-		open: async () => handle(stat(7, 8), "original"),
+		lstat: async (_path, options) => sameStat(options),
+		open: async () => fakeFileHandle(sameStat, "original"),
 	});
 	assert.equal(same.regular, true);
 	assert.equal(same.text, "original");
 
+	const replacementStat = statByOptions(7, 9);
 	const swapped = await readCodexOutput("out", {
 		noFollow: undefined,
-		lstat: async () => stat(7, 8),
-		open: async () => handle(stat(7, 9), "replacement"),
+		lstat: async (_path, options) => sameStat(options),
+		open: async () => fakeFileHandle(replacementStat, "replacement"),
 	});
 	assert.equal(swapped.regular, false);
 	assert.match(swapped.problem, /regular file/);
+
+	// These two 64-bit inode numbers become the same JavaScript Number; bigint stats still tell them apart.
+	const beforeCollision = statByOptions("18014398509481985", "18014398509481985");
+	const afterCollision = statByOptions("18014398509481985", "18014398509481986");
+	const collision = await readCodexOutput("out", {
+		noFollow: undefined,
+		lstat: async (_path, options) => beforeCollision(options),
+		open: async () => fakeFileHandle(afterCollision, "replacement"),
+	});
+	assert.equal(collision.regular, false);
+	assert.match(collision.problem, /regular file/);
+});
+
+test("Codex output without O_NOFOLLOW is missing only when open and a confirming lstat both say ENOENT", async () => {
+	const enoent = () => Object.assign(new Error("missing"), { code: "ENOENT" });
+	const missing = await readCodexOutput("out", {
+		noFollow: undefined,
+		lstat: async () => {
+			throw enoent();
+		},
+		open: async () => {
+			throw enoent();
+		},
+	});
+	assert.equal(missing.missing, true);
+	assert.equal(missing.problem, null);
+
+	const unverified = await readCodexOutput("out", {
+		noFollow: undefined,
+		lstat: async () => {
+			throw enoent();
+		},
+		open: async () => fakeFileHandle(fakeStat(7, 8), "replacement"),
+	});
+	assert.equal(unverified.missing, false);
+	assert.equal(unverified.regular, false);
+	assert.match(unverified.problem, /regular file/);
 });
 
 test("Codex output treats a dangling link and a link raced into ENOENT as refusals", async () => {
 	const enoent = () => Object.assign(new Error("missing"), { code: "ENOENT" });
-	const link = { dev: 7, ino: 8, isFile: () => false };
 	const raced = await readCodexOutput("out", {
 		noFollow: 1,
-		lstat: async () => link,
+		lstat: async () => fakeStat(7, 8, { file: false }),
 		open: async () => {
 			throw enoent();
 		},
@@ -326,23 +363,26 @@ test("Codex output treats a dangling link and a link raced into ENOENT as refusa
 
 test("Codex output stays on the opened handle when the path is swapped after fstat", async () => {
 	let swapped = false;
-	const originalStat = { dev: 7, ino: 8, isFile: () => true };
-	const replacementStat = { dev: 7, ino: 9, isFile: () => true };
-	const handle = {
-		stat: async () => {
+	let opens = 0;
+	const originalStat = statByOptions(7, 8);
+	const replacementStat = statByOptions(7, 9);
+	const originalHandle = fakeFileHandle(originalStat, "original", {
+		onStat: () => {
 			swapped = true;
-			return originalStat;
 		},
-		readFile: async () => "original",
-		close: async () => {},
-	};
+	});
+	const replacementHandle = fakeFileHandle(replacementStat, "replacement");
 	const output = await readCodexOutput("out", {
 		noFollow: undefined,
-		lstat: async () => (swapped ? replacementStat : originalStat),
-		open: async () => handle,
+		lstat: async (_path, options) => (swapped ? replacementStat(options) : originalStat(options)),
+		open: async () => {
+			opens++;
+			return swapped ? replacementHandle : originalHandle;
+		},
 	});
 	assert.equal(output.regular, true);
 	assert.equal(output.text, "original");
+	assert.equal(opens, 1);
 });
 
 test("Codex refuses a last-message path that is not a regular file", async () => {
@@ -372,8 +412,7 @@ test("Codex keeps the output diagnostic ahead of a long stderr tail", async () =
 		execFileSync("mkfifo", [out(args)]);
 	};
 	const key = "sk-test-not-a-key-1234567890abcd";
-	const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-	const noise = Array.from({ length: 2100 }, (_, index) => alphabet[index % alphabet.length]).join("");
+	const noise = Array.from({ length: 2100 }, (_, index) => String.fromCodePoint(0x1000 + index)).join("");
 	const stderr = `${noise.slice(0, 1800)}\n${key}\n${noise.slice(1800)}`;
 	const coder = createCoder({ coder: { kind: "codex", model: "", family: "openai" } }, { parentEnv: {}, spawn: textSpawn({ stderr, code: 1, onSpawn: makeFifo }) });
 	const result = await coder.run({ issue, workdir: "." });

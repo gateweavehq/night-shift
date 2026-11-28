@@ -20,12 +20,11 @@ export async function readCodexOutput(path, fs = {}) {
 	let before = null;
 	if (!canRefuseLinks) {
 		try {
-			before = await lstatFile(path);
+			before = await lstatFile(path, { bigint: true });
 		} catch (error) {
-			if (error?.code === "ENOENT") return output({ missing: true, problem: null });
-			return output({ problem: CHECK_FAILED });
+			if (error?.code !== "ENOENT") return output({ problem: CHECK_FAILED });
 		}
-		if (!before.isFile()) return output({});
+		if (before !== null && !before.isFile()) return output({});
 	}
 	const flags = constants.O_RDONLY | (canRefuseLinks ? noFollow : 0) | (constants.O_NONBLOCK ?? 0);
 	let handle;
@@ -34,7 +33,7 @@ export async function readCodexOutput(path, fs = {}) {
 	} catch (error) {
 		if (error?.code === "ENOENT") {
 			try {
-				await lstatFile(path);
+				await lstatFile(path, { bigint: true });
 			} catch (lstatError) {
 				if (lstatError?.code === "ENOENT") return output({ missing: true, problem: null });
 				return output({ problem: CHECK_FAILED });
@@ -46,9 +45,9 @@ export async function readCodexOutput(path, fs = {}) {
 		return output({ problem: CHECK_FAILED });
 	}
 	try {
-		const stat = await handle.stat();
+		const stat = await handle.stat({ bigint: true });
 		if (!stat.isFile()) return output({});
-		if (before !== null && (stat.dev !== before.dev || stat.ino !== before.ino)) return output({});
+		if (!canRefuseLinks && (before === null || stat.dev !== before.dev || stat.ino !== before.ino)) return output({});
 		return output({ regular: true, text: await handle.readFile("utf8"), problem: null });
 	} catch {
 		return output({ problem: CHECK_FAILED });
