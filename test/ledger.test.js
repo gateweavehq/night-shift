@@ -347,11 +347,26 @@ function retryWorld({ earlier = 100, deleteDuringList = false } = {}) {
 	const github = createGithub({ gateway, repo: "acme/widgets" });
 	const retry = { delays: [0], sleep: async () => {} };
 	const mine = () => fake.commentsOn(5).filter((c) => c.user.login === bot.login);
-	return { fake, github, log, lines, retry, control, mine, stepLines: () => lines.filter((l) => l.message === "ledger: green") };
+	return { fake, gateway, github, log, lines, retry, control, mine, stepLines: () => lines.filter((l) => l.message === "ledger: green") };
 }
 
 const post = (w, extra = {}) =>
 	postStep({ github: w.github, log: w.log, login: bot.login, number: 5, step: "green", data: { attempt: 1 }, text: "The tests pass in acme/sk-test-not-a-key.", retry: w.retry, ...extra });
+
+// The forward page order main used before the backwards read. Break checks use it to prove the deletion test would
+// catch a regression, without depending on the implementation under test.
+async function listCommentsForward(gateway, number, { since } = {}) {
+	const base = `/repos/acme/widgets/issues/${number}/comments${since ? `?since=${encodeURIComponent(since)}` : ""}`;
+	const joiner = base.includes("?") ? "&" : "?";
+	const items = new Map();
+	for (let page = 1; page <= 20; page++) {
+		const res = await gateway.call("github", "GET", `${base}${joiner}per_page=100&page=${page}`);
+		if (res.status !== 200) throw Object.assign(new Error(`status ${res.status}`), { status: res.status });
+		for (const item of res.data) items.set(item.id, item);
+		if (res.data.length < 100) return [...items.values()];
+	}
+	throw new Error("too many pages");
+}
 
 test("a retry finds its save by the token when the gateway redacted the body: one comment, one log line", async () => {
 	const w = retryWorld({ earlier: 0 });
@@ -391,10 +406,27 @@ test("a comment deleted between page reads, with 100 earlier comments: one comme
 	assert.ok(w.control.lists.length > 0 && w.control.lists.every((path) => path.includes("since=")));
 });
 
-test("break check: reading the whole thread posts twice when a comment is deleted between pages", async () => {
+test("a comment deleted between page reads, with a multi-page recent window: one comment, one log line", async () => {
 	const w = retryWorld({ earlier: 100, deleteDuringList: true });
-	// The same retry with a lister that ignores the window, as a full read does.
-	const github = { ...w.github, listComments: (number) => w.github.listComments(number) };
+	// Unlike the earlier-comments test, all 100 filler comments are inside the `since` window here.
+	for (const c of w.fake.state.comments.get(5)) c.updated_at = new Date().toISOString();
+	await post(w);
+	assert.equal(w.mine().length, 1);
+	assert.equal(w.stepLines().length, 1);
+	assert.ok(w.control.lists.some((path) => /[?&]page=2(&|$)/.test(path)), w.control.lists.join("\n"));
+});
+
+test("break check: reading the window forwards posts twice when a comment is deleted between pages", async () => {
+	const w = retryWorld({ earlier: 100, deleteDuringList: true });
+	for (const c of w.fake.state.comments.get(5)) c.updated_at = new Date().toISOString();
+	const github = { ...w.github, listComments: (number, options) => listCommentsForward(w.gateway, number, options) };
+	await post(w, { github });
+	assert.equal(w.mine().length, 2);
+});
+
+test("break check: reading the whole thread forwards posts twice when a comment is deleted between pages", async () => {
+	const w = retryWorld({ earlier: 100, deleteDuringList: true });
+	const github = { ...w.github, listComments: (number) => listCommentsForward(w.gateway, number) };
 	await post(w, { github });
 	assert.equal(w.mine().length, 2);
 });
@@ -410,7 +442,7 @@ test("the claim is found by its token through the window: a page shift cannot ma
 test("break check: a claim that reads the whole thread posts a second claim after a page shift", async () => {
 	const w = retryWorld({ earlier: 100, deleteDuringList: true });
 	// Without the window lookup, the full read is the only way to find our claim, and the shift hides it.
-	const github = { ...w.github, listComments: async (number, options) => (options?.since ? [] : w.github.listComments(number)) };
+	const github = { ...w.github, listComments: async (number, options) => (options?.since ? [] : listCommentsForward(w.gateway, number)) };
 	await claimIssue({ github, login: bot.login, number: 5, retry: w.retry, log: w.log });
 	assert.equal(w.mine().length, 2);
 });
