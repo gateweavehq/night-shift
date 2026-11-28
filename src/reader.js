@@ -65,6 +65,17 @@ function pathsFromDiffHeader(line) {
 	};
 }
 
+// Binary patches name the same file twice in the diff header. Try every b/ split and prefer the one where both sides agree.
+function binaryPathsFromDiffHeader(line) {
+	const text = line.trim().slice("diff --git ".length);
+	for (let at = text.indexOf(" b/"); at !== -1; at = text.indexOf(" b/", at + 1)) {
+		const oldPath = unquoteDiffPath(text.slice(0, at));
+		const path = unquoteDiffPath(text.slice(at + 1));
+		if (oldPath === path) return { oldPath, path };
+	}
+	return pathsFromDiffHeader(line);
+}
+
 // Rename paths carry no a/ or b/ prefix, so only quoting is removed there.
 function unquoteOnly(token) {
 	return token.startsWith('"') && token.endsWith('"') ? token.slice(1, -1) : token;
@@ -123,7 +134,7 @@ function diffOmission(diff, maxBytes) {
 		hunk = null;
 		if (line.startsWith("diff --git ")) {
 			const paths = pathsFromDiffHeader(line);
-			current = { ...paths, headerOldPath: paths.oldPath, headerPath: paths.path, start, end: 0 };
+			current = { ...paths, headerLine: line, headerOldPath: paths.oldPath, headerPath: paths.path, start, end: 0 };
 			files.push(current);
 		} else if (current && line.startsWith("rename from ")) {
 			current.oldPath = unquoteOnly(line.slice(12).trimEnd());
@@ -131,8 +142,9 @@ function diffOmission(diff, maxBytes) {
 			current.path = unquoteOnly(line.slice(10).trimEnd());
 		} else if (current && line.startsWith("Binary files ")) {
 			// The paths in this line are split on " and ", which a file name can contain. The diff header is the safe source.
-			current.oldPath = current.headerOldPath;
-			current.path = current.headerPath;
+			const paths = binaryPathsFromDiffHeader(line.startsWith("Binary files ") ? current.headerLine : line);
+			current.oldPath = paths.oldPath;
+			current.path = paths.path;
 		} else if (current && line.startsWith("--- ")) {
 			current.oldPath = unquoteDiffPath(line.slice(4).trimEnd());
 		} else if (current && line.startsWith("+++ ")) {

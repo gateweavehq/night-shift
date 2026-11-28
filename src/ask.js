@@ -45,31 +45,22 @@ function shortenHiddenFileList(text, max) {
 		const candidate = prefix + list;
 		if (candidate.length <= max) return candidate;
 	}
-	const withoutNames = `${prefix}${total} files`;
-	return withoutNames.length <= max ? withoutNames : null;
+	const withoutNames = `${prefix}0 named files, and ${total} more files`;
+	if (withoutNames.length <= max) return withoutNames;
+	const minimal = `not shown: all of 0 named files, and ${total} more files`;
+	return minimal.length <= max ? minimal : null;
 }
 
 // Where a character cut would land inside an inline-code span, move it before that span.
 function outsideInlineCode(text, end) {
-	let openStart = -1;
-	let openMarks = 0;
-	for (let index = 0; index < end;) {
-		if (text[index] !== "`") {
-			index++;
-			continue;
-		}
-		let marks = 0;
-		while (text[index + marks] === "`") marks++;
-		if (openMarks === 0) {
-			openStart = index;
-			openMarks = marks;
-		} else if (marks === openMarks) {
-			openStart = -1;
-			openMarks = 0;
-		}
-		index += marks;
+	for (let index = 0; index < end; index++) {
+		if (text[index] !== "`") continue;
+		const close = inlineCodeEnd(text, index);
+		if (close === -1) return index < end ? index : end;
+		if (end < close) return index;
+		index = close - 1;
 	}
-	return openStart === -1 ? end : openStart;
+	return end;
 }
 
 function clip(text, max = 300) {

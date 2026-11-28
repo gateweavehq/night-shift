@@ -107,29 +107,34 @@ test("hunk content that looks like a file header does not rename its file", () =
 });
 
 test("rename-only and binary file headers keep their paths", () => {
-	const rename = ["diff --git a/a/old name.js b/b/new name.js", "similarity index 100%", "rename from a/old name.js", "rename to b/new name.js"].join("\n");
+	const rename = ["diff --git a/old.js b/renamed b/new name.js", "similarity index 100%", "rename from old.js", "rename to renamed b/new name.js"].join("\n");
 	const binary = [
-		"diff --git a/bin and old.dat b/bin and new.dat",
+		"diff --git a/x b/y and z.dat b/x b/y and z.dat",
 		"index 000..111 100644",
-		"Binary files a/bin and old.dat and b/bin and new.dat differ",
+		"Binary files a/x b/y and z.dat and b/x b/y and z.dat differ",
 	].join("\n");
-	assert.equal(cutDiff(`${rename}\n${binary}\n`, rename.length + 2).omitted, "not shown: all of `bin and new.dat`");
-	assert.equal(cutDiff(`${rename}\n`, 10).omitted, "not shown: all of `b/new name.js`");
+	assert.equal(cutDiff(`${rename}\n${binary}\n`, rename.length + 2).omitted, "not shown: all of `x b/y and z.dat`");
+	assert.equal(cutDiff(`${rename}\n`, 10).omitted, "not shown: all of `renamed b/new name.js`");
 });
 
-test("a cut inside the first hunk header still names that hunk", () => {
-	const lines = [
+test("a cut inside the first hunk header still names that hunk in the note, prompt and review", async () => {
+	const target = [
 		"diff --git a/src/a.js b/src/a.js",
 		"--- a/src/a.js",
 		"+++ b/src/a.js",
 		"@@ -10 +10 @@ function name",
 		"-old",
 		"+new",
-	];
-	const text = `${lines.join("\n")}\n`;
-	const headerStart = text.indexOf(lines[3]);
-	const cut = cutDiff(text, headerStart + 5);
+	].join("\n");
+	const padBase = "diff --git a/pad.js b/pad.js\n--- a/pad.js\n+++ b/pad.js\n@@ -1 +1 @@\n+";
+	const pad = `${padBase}${"x".repeat(MAX_DIFF_BYTES - 5 - Buffer.byteLength(padBase) - 1 - target.indexOf("@@ -10 +10 @@"))}\n`;
+	const text = `${pad}${target}\n`;
+	const cut = cutDiff(text);
 	assert.equal(cut.omitted, "not shown: the remainder of `src/a.js` after @@ -10 +10 @@");
+	const { gateway, reader } = setup([chatReply({ findings: [], not_checked: "" })]);
+	const result = await reader.review({ issue, diff: text });
+	assert.ok(JSON.parse(gateway.calls[0].body.messages[1].content).diff.includes("after @@ -10 +10 @@"));
+	assert.ok(result.notChecked.includes("after @@ -10 +10 @@"));
 });
 
 test("findings come back sorted by rank in the shared shape, with no verdict", async () => {
