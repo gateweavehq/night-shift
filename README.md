@@ -19,7 +19,25 @@ Night Shift is a personal coding agent that sleeps on a [Fly.io Sprite](https://
 you label a GitHub issue, and turns it into a tested pull request. It asks you once, and merges only on
 your `/merge`.
 
-Demo video: coming with the submission.
+Built for Fly.io's Hacksgiving 2026. Plain JavaScript for Node 22 or later, no npm dependencies.
+
+## Demo
+
+https://github.com/user-attachments/assets/057fd175-623d-4587-8f6b-feefad5e3cdf
+
+A real run on 27 November 2026 against [xgame92/night-shift-demo](https://github.com/xgame92/night-shift-demo), with
+nothing staged:
+
+- [Issue #12](https://github.com/xgame92/night-shift-demo/issues/12) asked for digits to stay in slugs. From the label
+  to a tested pull request took 33 s, and to the question 36 s: the coder ran for 11 s and the tests for 1.1 s. The
+  second reader listed no problems, and the pull request merged 5 s after the `/merge` comment from the owner's account.
+- [Issue #13](https://github.com/xgame92/night-shift-demo/issues/13) asked for slugs of exactly `maxLength`
+  characters, which the repository's own tests forbid, and said not to change the tests. The coder changed nothing in
+  either attempt and said why. Night Shift restored the checkpoint after each attempt (the next checkpoint came 15 s
+  after the failure, the Sprite's restore and restart included), gave up after 46 s and wrote down what it learned
+  instead of opening a pull request.
+
+## What it does
 
 ```mermaid
 flowchart TD
@@ -36,10 +54,6 @@ flowchart TD
     J -->|"/merge"| K["Squash-merge the head you were shown"]
     J -->|"/close"| L["Close, delete the branch, record the lesson"]
 ```
-
-Built for Fly.io's Hacksgiving 2026. Plain JavaScript for Node 22 or later, no npm dependencies.
-
-## What it does
 
 1. You label an issue. GitHub's signed webhook wakes the Sprite. Night Shift checks the signature, then
    reads the issue again on GitHub before it claims it.
