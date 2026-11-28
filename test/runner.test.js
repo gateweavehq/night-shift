@@ -1821,6 +1821,59 @@ test("start-up recovery restores a pending rollback without waiting for an issue
 	});
 });
 
+test("start-up recovery restores before GitHub and stops journal replay after that restore", async () => {
+	await withWorld({}, async (world) => {
+		world.script.tests.push(red("first failure"));
+		world.failRestores = 1;
+		await assert.rejects(() => world.boot().run({ number: 1 }), /restore interrupted/);
+		assert.equal(existsSync(rollbackMarker(world)), true);
+
+		const calls = [];
+		const watching = {
+			call: async (provider, method, apiPath, body, options) => {
+				calls.push(`${method} ${apiPath}`);
+				return world.github.call(provider, method, apiPath, body, options);
+			},
+		};
+		await assert.rejects(() => world.boot({ gateway: watching }).recover(), ProcessRestarted);
+		assert.equal(calls.some((call) => call.includes("/issues?")), false, "the open-issue list is not read before the restore");
+		assert.equal(calls.some((call) => call.includes("/comments")), false, "journal replay does not start after the restore");
+	});
+});
+
+test("a job waiting for recovery sees the halt and does not restore a second time", async () => {
+	await withWorld({}, async (world) => {
+		world.script.tests.push(red("first failure"));
+		world.failRestores = 1;
+		await assert.rejects(() => world.boot().run({ number: 1 }), /restore interrupted/);
+		assert.equal(existsSync(rollbackMarker(world)), true);
+
+		world.events.length = 0;
+		const inner = createFakeSpriteEnv({ root: world.disk, store: world.store });
+		const spriteEnv = {
+			...inner,
+			restore: async (id) => {
+				world.events.push(`restore ${id}`);
+				// A restore that returns before the restart, with the marker still on disk.
+			},
+		};
+		const calls = [];
+		const watching = {
+			call: async (provider, method, apiPath, body, options) => {
+				calls.push(`${method} ${apiPath}`);
+				return world.github.call(provider, method, apiPath, body, options);
+			},
+		};
+		const runner = world.boot({ spriteEnv, gateway: watching });
+		const recovery = runner.recover();
+		const result = await runner.run({ number: 1 });
+		await recovery;
+		assert.deepEqual(result, { status: "halted" });
+		assert.equal(world.events.filter((event) => event.startsWith("restore ")).length, 1);
+		assert.equal(calls.some((call) => call.includes("/issues?") || call.includes("/comments")), false, "recovery stops once the restore is requested");
+	});
+});
+
 test("a rollback marker found at start-up logs the restoring line before the restore, and starts no coder", async () => {
 	await withWorld({}, async (world) => {
 		world.script.tests.push(red("first failure"));
