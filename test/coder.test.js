@@ -25,8 +25,10 @@ writeFileSync(".fake-args.json", JSON.stringify(args));
 writeFileSync(".fake-pid", String(process.pid));
 const prompt = args[args.indexOf("-p") + 1];
 if (prompt.includes("SPAWN-GRANDCHILD")) {
-	// A helper that holds the same pipes and outlives its parent, like a dev server the agent started.
-	const helper = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "inherit" });
+	// A helper that outlives its parent, like a dev server the agent started. On Windows only a
+	// detached helper with no inherited pipe is sure to do so.
+	const options = process.platform === "win32" ? { detached: true, stdio: "ignore" } : { stdio: "inherit" };
+	const helper = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], options);
 	writeFileSync(".fake-grandchild-pid", String(helper.pid));
 	setInterval(() => {}, 1000);
 } else if (prompt.includes("HANG-FOREVER")) setInterval(() => {}, 1000);
