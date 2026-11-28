@@ -188,8 +188,8 @@ other line is a paragraph of its own, and its 1000-character cap counts the text
   write the config and create the service. On Linux they also do the sandbox's one-time work with sudo.
   `node src/setup.js` keeps working.
 - `main(argv, { env, stdout, stderr, hooks, deps })`: `deps` is for tests (`gateway`, `spriteEnv`, `coder`, `reader`,
-  `runnerOptions`, `retry`, `logWrite`, `onListening`, `platform`, `sandbox`, `createProxy`, `scanIntervalMs`, and
-  `doctor` for doctor's own).
+  `runnerOptions`, `retry`, `logWrite`, `onListening`, `platform`, `sandbox`, `createProxy`, `scanIntervalMs`,
+  `scanTimer`, and `doctor` for doctor's own).
 
 ### Threat model
 

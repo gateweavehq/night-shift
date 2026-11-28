@@ -168,7 +168,7 @@ async function doctorSandbox({ env, stdout, stderr, deps = {} }) {
  * src/ask.js in. `deps` is for tests only; each part defaults to the real one:
  * `gateway` (the raw gateway, before the secret filter is put around it), `spriteEnv`, `coder`, `coderOptions`
  * (passed to createCoder), `reader`, `runnerOptions` (passed to createRunner), `retry`, `logWrite`, `wakeOptions`
- * (passed to createWake), `scanIntervalMs` (the periodic owner-command scan's wait) and
+ * (passed to createWake), `scanIntervalMs` (the periodic owner-command scan's wait), `scanTimer` and
  * `onListening({ app, runner, port, close, recovery, startup })`. With `onListening`, serve
  * installs no signal handlers.
  */
@@ -272,31 +272,33 @@ async function serve({ env, stdout, hooks, deps = {} }) {
 
 	// After listen, so a delivery that arrives while we catch up is not lost, and after the journal is rebuilt.
 	// The start-up hold ends once the queue is idle and the scan of asked pull requests (in reconcile) is done.
-	const startup = recovery
-		.then(() => app.reconcile())
-		.catch((error) => log.error("reconcile failed", { error }))
-		.then(() => app.queue.idle())
-		.finally(startupRelease);
+	const startupScan = recovery.then(() => app.reconcile()).catch((error) => log.error("reconcile failed", { error }));
+	const startup = startupScan.then(() => app.queue.idle()).finally(startupRelease);
 
 	// A lost webhook leaves an owner command unseen until the next start. The scan is chained rather than
 	// interval-driven: one timer is outstanding at a time, so a frozen Sprite wakes to one late scan, not a burst.
-	const periodic = askAndMerge
-		? createPeriodicScan({
-				intervalMs: deps.scanIntervalMs ?? 10 * minute,
-				log,
-				scan: async () => {
-					if (runner.halted()) return;
-					const release = await wake.hold();
-					try {
-						await askAndMerge.scan();
-					} finally {
-						await release();
-					}
-				},
-			})
-		: null;
+	let closing = false;
+	let periodic = null;
+	startupScan.then(() => {
+		if (closing || !askAndMerge) return;
+		periodic = createPeriodicScan({
+			intervalMs: deps.scanIntervalMs ?? 10 * minute,
+			log,
+			...(deps.scanTimer ?? {}),
+			scan: async () => {
+				if (runner.halted()) return;
+				const release = await wake.hold();
+				try {
+					await askAndMerge.scan();
+				} finally {
+					await release();
+				}
+			},
+		});
+	});
 
 	const close = async () => {
+		closing = true;
 		periodic?.stop();
 		app.server.closeAllConnections?.();
 		await app.close();
