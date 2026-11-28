@@ -103,3 +103,13 @@ export function createFakeSpriteEnv({ root, store = createFakeSpriteStore() } = 
 		},
 	};
 }
+
+/** A restore double that records the call but returns instead of restarting the process. */
+export function restoreThatReturns(inner, onRestore) {
+	return {
+		...inner,
+		restore: async (id) => {
+			onRestore?.(id);
+		},
+	};
+}
