@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createAskAndMerge, renderAsk } from "../src/ask.js";
 import { readLedger } from "../src/ledger.js";
+import { cutDiff } from "../src/reader.js";
 import { SHA, commentEvent, world } from "./fakes/ask-world.js";
 import { HOSTILE, assertInert, assertNoMarker, withoutOwnMarker } from "./fakes/github-text.js";
 
@@ -168,6 +169,32 @@ test("the ask takes what ran and the review from the ledger when the caller give
 	const text = gateway.commentsOn(7)[0].body;
 	assert.match(text, /Ran: `npm test`, green \(attempt 2; 1 earlier attempt failed and was rolled back\)/);
 	assert.match(text, /listed no findings\. This is not an approval/);
+});
+
+test("file names in a posted not-checked note stay inline code", async () => {
+	const { gateway, build } = world();
+	const note = "not shown: the remainder of `src/*star*.js` after @@ -1 +1 @@; all of ``src/a`b.js``, `src/[link](x).js`";
+	await build().afterPullRequest({ issue: 5, pullRequest: 7, headSha: SHA, run, reader: { findings: [], notChecked: note } });
+	const body = gateway.commentsOn(7)[0].body;
+	assert.ok(body.includes("`src/*star*.js`"), body);
+	assert.ok(body.includes("``src/a`b.js``"), body);
+	assert.ok(body.includes("`src/[link](x).js`"), body);
+});
+
+test("a long hidden-file list is shortened whole into the posted ask", async () => {
+	const names = Array.from({ length: 8 }, (_, index) => `src/${"very-long-file-name-".repeat(3)}${index}.js`);
+	const diff = names.map((name) => `diff --git a/${name} b/${name}\n--- a/${name}\n+++ b/${name}\n@@ -1 +1 @@\n-x\n+y\n`).join("");
+	const omitted = cutDiff(diff, 10).omitted;
+	assert.ok(omitted.length > 300, omitted);
+
+	const { gateway, build } = world();
+	await build().afterPullRequest({ issue: 5, pullRequest: 7, headSha: SHA, run, reader: { findings: [], notChecked: omitted } });
+	const line = /^Not checked: (.*)$/m.exec(gateway.commentsOn(7)[0].body)[1];
+	assert.ok(line.length <= 300, line);
+	assert.deepEqual([...line.matchAll(/very-long-file-name/g)].length, 3 * 3);
+	assert.ok(line.includes(names[0]) && line.includes(names[1]) && line.includes(names[2]), line);
+	assert.ok(line.endsWith("and 5 more files"), line);
+	assert.equal(line.includes("..."), false, line);
 });
 
 test("renderAsk always says it is not an approval and how to answer", () => {

@@ -43,22 +43,93 @@ test("the response schema has no verdict or approval field", async () => {
 	assert.doesNotMatch(JSON.stringify(schema), /verdict|approv/i);
 });
 
-test("a diff over 60 KB is cut and the reader is told", async () => {
-	const { gateway, reader } = setup([chatReply({ findings: [], not_checked: "" })]);
-	await reader.review({ issue, diff: "x".repeat(MAX_DIFF_BYTES + 5000) });
+test("a diff over 60 KB is cut and the review says which files and hunks were not seen", async () => {
+	const file = (name, filler) => `diff --git a/${name} b/${name}
+--- a/${name}
++++ b/${name}
+@@ -1 +1 @@
+${filler}
+`;
+	const diff = file("src/a.js", `+${"x".repeat(MAX_DIFF_BYTES)}`) + file("src/b.js", "+small");
+	const { gateway, reader } = setup([chatReply({ findings: [], not_checked: "model note" })]);
+	const result = await reader.review({ issue, diff });
 
 	const sent = JSON.parse(gateway.calls[0].body.messages[1].content).diff;
-	assert.match(sent, /the diff was cut here: only the first 61440 of 66440 bytes are shown/);
-	assert.ok(sent.startsWith("x".repeat(MAX_DIFF_BYTES)));
-	assert.ok(sent.length < MAX_DIFF_BYTES + 200);
+	const note = "not shown: the remainder of `src/a.js` after @@ -1 +1 @@; all of `src/b.js`";
+	assert.ok(sent.includes("the diff was cut here"), sent.slice(-500));
+	assert.ok(sent.includes(note), sent.slice(-500));
+	assert.ok(result.notChecked.includes(note));
+	assert.ok(result.notChecked.includes("model note"));
 	assert.match(gateway.calls[0].body.messages[0].content, /cut/);
 });
 
-test("a diff at the limit is sent whole, and a cut never splits a character", () => {
+test("the cut note reads paths with spaces and a deleted file", () => {
+	const first = [
+		"diff --git a/src/a file.js b/src/a file.js",
+		"--- a/src/a file.js",
+		"+++ b/src/a file.js",
+		"@@ -1 +1 @@",
+		`+${"x".repeat(200)}`,
+	].join("\n");
+	const deleted = ["diff --git a/deleted.js b/deleted.js", "--- a/deleted.js", "+++ /dev/null", "@@ -1 +0,0 @@", "-x"].join("\n");
+	assert.equal(cutDiff(`${first}\n${deleted}\n`, 150).omitted, "not shown: the remainder of `src/a file.js` after @@ -1 +1 @@; all of `deleted.js`");
+});
+
+test("a diff at the limit is sent whole, and a cut falls only at a line boundary", () => {
 	assert.equal(cutDiff("x".repeat(MAX_DIFF_BYTES)).truncated, false);
-	const cut = cutDiff("eé".repeat(10), 4);
+	// Byte 3 is inside the multi-byte character and inside its line, so even that line is left out.
+	const cut = cutDiff("a\néx\n", 3);
 	assert.equal(cut.truncated, true);
-	assert.doesNotMatch(cut.text, /�/);
+	assert.ok(cut.text.startsWith("a\n[the diff was cut here: only the first 2 of 6 bytes are shown;"));
+	assert.doesNotMatch(cut.text, /�|é/);
+});
+
+test("hunk content that looks like a file header does not rename its file", () => {
+	const diff = [
+		"diff --git a/src/real.js b/src/real.js",
+		"--- a/src/real.js",
+		"+++ b/src/real.js",
+		"@@ -2 +2 @@",
+		"-old",
+		"+++ not-a-header.js",
+		"-later",
+		`+${"x".repeat(120)}`,
+		"diff --git a/src/hidden.js b/src/hidden.js",
+		"--- a/src/hidden.js",
+		"+++ b/src/hidden.js",
+		"@@ -1 +1 @@",
+		"-x",
+		"+y",
+	].join("\n");
+	const text = `${diff}\n`;
+	const cutAt = text.indexOf(`+${"x".repeat(120)}`) + 20;
+	assert.equal(cutDiff(text, cutAt).omitted, "not shown: the remainder of `src/real.js` after @@ -2 +2 @@; all of `src/hidden.js`");
+});
+
+test("rename-only and binary file headers keep their paths", () => {
+	const rename = ["diff --git a/a/old name.js b/b/new name.js", "similarity index 100%", "rename from a/old name.js", "rename to b/new name.js"].join("\n");
+	const binary = [
+		"diff --git a/bin and old.dat b/bin and new.dat",
+		"index 000..111 100644",
+		"Binary files a/bin and old.dat and b/bin and new.dat differ",
+	].join("\n");
+	assert.equal(cutDiff(`${rename}\n${binary}\n`, rename.length + 2).omitted, "not shown: all of `bin and new.dat`");
+	assert.equal(cutDiff(`${rename}\n`, 10).omitted, "not shown: all of `b/new name.js`");
+});
+
+test("a cut inside the first hunk header still names that hunk", () => {
+	const lines = [
+		"diff --git a/src/a.js b/src/a.js",
+		"--- a/src/a.js",
+		"+++ b/src/a.js",
+		"@@ -10 +10 @@ function name",
+		"-old",
+		"+new",
+	];
+	const text = `${lines.join("\n")}\n`;
+	const headerStart = text.indexOf(lines[3]);
+	const cut = cutDiff(text, headerStart + 5);
+	assert.equal(cut.omitted, "not shown: the remainder of `src/a.js` after @@ -10 +10 @@");
 });
 
 test("findings come back sorted by rank in the shared shape, with no verdict", async () => {
