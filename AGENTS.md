@@ -100,7 +100,9 @@ Every state change is posted to the issue first, as a comment whose last line is
   narrow: when the whole window fits on one page, no deletion can move a save onto a page that was already read. The read now
   keeps the same property across several pages by reading them backwards: a deletion can show a comment twice, which
   de-duplication absorbs, but cannot hide a later comment the way a forward read can. What remains outside that guarantee is a
-  save outside the window because of clock skew, deletion of the save itself, or a GitHub answer that is inconsistent in another way.
+  save outside the window because of clock skew, deletion of the save itself, the scan's page cap (a capped read warns and is
+  partial), an older comment edited into the `since` window (which can push the save out of view), or a GitHub answer that is
+  inconsistent in another way.
 - `claimIssue` retries its whole read-then-post itself, so its post is `retry: false`. A claim body is the same for everyone, so
   the claim's marker carries the same `post` token: a retry looks for a `claimed` comment with our token in the same window
   before it reads the whole ledger, so a page shift in the full read cannot make a second claim. A claim with our token was saved

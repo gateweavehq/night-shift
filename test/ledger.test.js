@@ -3,6 +3,7 @@ import { test } from "node:test";
 import { randomBytes } from "node:crypto";
 import { redactingGateway } from "../src/gateway.js";
 import { createGithub } from "../src/github.js";
+import { listCommentsForward } from "./fakes/comments-forward.js";
 import { POST_TOKEN, SINCE_MARGIN_MS, claimIssue, isFinal, marker, newPostToken, postStep, readLedger, sinceFor } from "../src/ledger.js";
 import { createRedactor, hasKeyShape } from "../src/log.js";
 import { createFakeGithub } from "./fakes/fake-github.js";
@@ -352,21 +353,6 @@ function retryWorld({ earlier = 100, deleteDuringList = false } = {}) {
 
 const post = (w, extra = {}) =>
 	postStep({ github: w.github, log: w.log, login: bot.login, number: 5, step: "green", data: { attempt: 1 }, text: "The tests pass in acme/sk-test-not-a-key.", retry: w.retry, ...extra });
-
-// The forward page order main used before the backwards read. Break checks use it to prove the deletion test would
-// catch a regression, without depending on the implementation under test.
-async function listCommentsForward(gateway, number, { since } = {}) {
-	const base = `/repos/acme/widgets/issues/${number}/comments${since ? `?since=${encodeURIComponent(since)}` : ""}`;
-	const joiner = base.includes("?") ? "&" : "?";
-	const items = new Map();
-	for (let page = 1; page <= 20; page++) {
-		const res = await gateway.call("github", "GET", `${base}${joiner}per_page=100&page=${page}`);
-		if (res.status !== 200) throw Object.assign(new Error(`status ${res.status}`), { status: res.status });
-		for (const item of res.data) items.set(item.id, item);
-		if (res.data.length < 100) return [...items.values()];
-	}
-	throw new Error("too many pages");
-}
 
 test("a retry finds its save by the token when the gateway redacted the body: one comment, one log line", async () => {
 	const w = retryWorld({ earlier: 0 });

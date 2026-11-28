@@ -56,7 +56,7 @@ export function createServer({ handler, log, maxBodyBytes = MAX_BODY_BYTES }) {
 // afterReconcile runs after every reconcile (start-up included), for work that GitHub will not send again.
 // wake (src/wake.js) keeps the Sprite awake from a webhook's answer to the end of the work it starts.
 export function createApp({ config, webhookSecret, gateway, log, onIssue = async () => {}, onComment, deliveriesPath, retry, halted = () => false, afterReconcile, wake }) {
-	const github = createGithub({ gateway, repo: config.repo });
+	const github = createGithub({ gateway, repo: config.repo, log });
 	const wanted = String(config.label).toLowerCase();
 
 	// A signed webhook body is a hint and GitHub is the truth: the issue is read again before it is claimed. It must

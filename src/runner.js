@@ -330,7 +330,7 @@ export function createRunner({
 	// On a real Sprite a restore answers at once and the whole environment restarts a moment later. Between the two
 	// this process must take no new work and write nothing, so once a restore has returned this stays true.
 	let restored = false;
-	const github = createGithub({ gateway, repo: config.repo });
+	const github = createGithub({ gateway, repo: config.repo, log });
 	const limits = { maxAttempts: 2, coderMinutes: 15, testMinutes: 10, ...config.limits };
 	const base = config.baseBranch ?? "main";
 	const login = config.agentLogin;
