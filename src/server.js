@@ -7,47 +7,138 @@ import { createQueue, reconcile } from "./queue.js";
 import { createDeliveryStore, createWebhookHandler } from "./webhook.js";
 
 const MAX_BODY_BYTES = 5 * 1024 * 1024;
+const BODY_TIMEOUT_MS = 300_000;
+const DELIVERY_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-export function createServer({ handler, log, maxBodyBytes = MAX_BODY_BYTES }) {
-	function reply(res, status, body) {
-		const text = JSON.stringify(body);
-		res.writeHead(status, { "content-type": "application/json", "content-length": Buffer.byteLength(text) });
-		res.end(text);
+export function createServer({
+	handler,
+	log,
+	maxBodyBytes = MAX_BODY_BYTES,
+	bodyTimeoutMs = BODY_TIMEOUT_MS,
+}) {
+	function reply(res, status, body, { close = false } = {}) {
+		const bytes = Buffer.from(JSON.stringify(body), "utf8");
+		res.writeHead(status, {
+			"content-type": "application/json",
+			"content-length": bytes.length,
+			...(close ? { connection: "close" } : {}),
+		});
+		const step = 64 * 1024;
+		if (bytes.length <= step) {
+			res.end(bytes);
+			return undefined;
+		}
+		return (async () => {
+			const unblocked = () => new Promise((resolve) => {
+				const done = () => {
+					res.off("drain", done);
+					res.off("close", done);
+					resolve();
+				};
+				res.once("drain", done);
+				res.once("close", done);
+			});
+			for (let at = 0; at < bytes.length; at += step) {
+				if (res.destroyed) return;
+				try {
+					if (!res.write(bytes.subarray(at, at + step))) await unblocked();
+				} catch {
+					return;
+				}
+			}
+			if (!res.destroyed) res.end();
+		})();
 	}
 
-	return createHttpServer(async (req, res) => {
+	const server = createHttpServer(async (req, res) => {
 		const path = (req.url ?? "").split("?")[0];
-		const delivery = Array.isArray(req.headers["x-github-delivery"]) ? req.headers["x-github-delivery"][0] : req.headers["x-github-delivery"];
+		const deliveryHeader = Array.isArray(req.headers["x-github-delivery"])
+			? req.headers["x-github-delivery"][0]
+			: req.headers["x-github-delivery"];
+		const delivery = typeof deliveryHeader === "string" && DELIVERY_ID.test(deliveryHeader)
+			? deliveryHeader
+			: undefined;
 		const request = { method: req.method, path, ...(delivery ? { delivery } : {}) };
 		let readingBody = false;
+		let bodyTimedOut = false;
+		let serverClosing = false;
+		let abortLogged = false;
+		// A rejected upload is not drained: the bytes that follow it are ambiguous, so the answer is a close.
+		// Ending the socket after `finish` lets a response queued behind an earlier one reach the wire first.
+		const closeAfterResponse = () => {
+			serverClosing = true;
+			req.pause();
+			res.once("finish", () => {
+				if (res.socket && !res.socket.destroyed) res.socket.end();
+			});
+		};
+		const logAbort = () => {
+			if (abortLogged || bodyTimedOut) return;
+			abortLogged = true;
+			log.info("request aborted by the client", request);
+		};
+		res.on("close", () => {
+			if (!serverClosing && !res.writableFinished) logAbort();
+		});
 		try {
-			if (path !== "/webhook") return reply(res, 404, { error: "not found" });
-			if (req.method !== "POST") return reply(res, 405, { error: "use POST" });
+			const stopBodyTimer = () => clearTimeout(bodyTimer);
+			const bodyTimer = bodyTimeoutMs > 0
+				? setTimeout(() => {
+						bodyTimedOut = true;
+						log.info("request body timed out", request);
+						closeAfterResponse();
+						if (!res.headersSent) reply(res, 408, { error: "request body timed out" }, { close: true });
+					}, bodyTimeoutMs)
+				: null;
+			req.once("end", stopBodyTimer);
+			req.once("close", stopBodyTimer);
+
+			if (path !== "/webhook") {
+				closeAfterResponse();
+				await reply(res, 404, { error: "not found" }, { close: true });
+				return;
+			}
+			if (req.method !== "POST") {
+				closeAfterResponse();
+				await reply(res, 405, { error: "use POST" }, { close: true });
+				return;
+			}
 
 			const chunks = [];
 			let size = 0;
 			readingBody = true;
-			for await (const chunk of req) {
-				size += chunk.length;
-				if (size > maxBodyBytes) {
-					reply(res, 413, { error: "body too large" });
-					req.destroy();
-					return;
+			try {
+				for await (const chunk of req) {
+					size += chunk.length;
+					if (size > maxBodyBytes) {
+						reply(res, 413, { error: "body too large" });
+						serverClosing = true;
+						req.destroy();
+						return;
+					}
+					chunks.push(chunk);
 				}
-				chunks.push(chunk);
+			} catch (error) {
+				stopBodyTimer();
+				throw error;
 			}
 			readingBody = false;
+			if (bodyTimedOut) return;
 			const { status, body } = await handler.handle({ headers: req.headers, rawBody: Buffer.concat(chunks) });
-			reply(res, status, body);
+			await reply(res, status, body);
 		} catch (error) {
+			if (bodyTimedOut) return;
 			if (readingBody && (error?.message === "aborted" || error?.code === "ECONNRESET")) {
-				log.info("request aborted by the client", request);
+				logAbort();
 				return;
 			}
 			log.error("request failed", { ...request, error });
 			if (!res.headersSent) reply(res, 500, { error: "internal error" });
 		}
 	});
+	// The timer above keeps Node's request deadline even for an upload answered before its body is read.
+	server.requestTimeout = 0;
+	return server;
 }
 
 // onIssue runs after an issue is claimed; slice 2 fills it in. onComment gets issue_comment.created.
