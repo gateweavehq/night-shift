@@ -196,16 +196,17 @@ export function formatDuration(ms) {
 	return `${minutes} min ${seconds % 60} s`;
 }
 
-function renderFinding(finding) {
+function renderFinding(finding, number) {
 	const where = finding.file ? ` ${code(finding.line ? `${finding.file}:${finding.line}` : finding.file)}` : "";
 	const bare = (flat) => flat.replace(/[()*]/g, "");
 	const severity = SEVERITIES.has(finding.severity) ? finding.severity : field(finding.severity, 40, bare) || "unknown";
 	const status = finding.status ? field(finding.status, 40, bare) : "";
 	const state = status ? ` (${status})` : "";
-	const rank = Number.isFinite(finding.rank) ? finding.rank : line(finding.rank, 10, (flat) => flat.replace(/\D/g, ""));
-	const lines = [`${rank}. **${severity}**${state}${where}: ${plain(finding.claim)}`];
-	if (finding.evidence) lines.push(`   - Evidence: ${plain(finding.evidence)}`);
-	if (finding.fix) lines.push(`   - Suggested fix: ${plain(finding.fix)}`);
+	const marker = `${number}.`;
+	const indent = " ".repeat(marker.length + 1);
+	const lines = [`${marker} **${severity}**${state}${where}: ${plain(finding.claim)}`];
+	if (finding.evidence) lines.push(`${indent}- Evidence: ${plain(finding.evidence)}`);
+	if (finding.fix) lines.push(`${indent}- Suggested fix: ${plain(finding.fix)}`);
 	return lines.join("\n");
 }
 
@@ -236,7 +237,7 @@ export function renderPullRequestBody({ issueNumber, summary: rawSummary, files:
 	const reader = clean(rawReader);
 	const changed = files.map((file) => `- ${field(file.status, 40)} ${code(file.path)}`);
 	const checkpoints = run.checkpoints?.length ? run.checkpoints.map(code).join(", ") : "none";
-	const findings = reader.findings.length > 0 ? reader.findings.map(renderFinding) : ["The second reader listed no problems."];
+	const findings = reader.findings.length > 0 ? reader.findings.map((finding, index) => renderFinding(finding, index + 1)) : ["The second reader listed no problems."];
 	const summaryText = summaryBlocks(summary);
 	const notChecked = plain(reader.notChecked);
 	return [
