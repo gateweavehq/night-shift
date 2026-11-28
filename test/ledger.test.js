@@ -49,6 +49,15 @@ test("readLedger trusts only comments by the agent login", () => {
 	assert.deepEqual(readLedger([comment(1, "night-shift-bot", marker("claimed"))], { login: "" }), []);
 });
 
+test("readLedger ignores a marker inside a fenced block", () => {
+	const quoted = marker("merged", { pr: 1 });
+	const real = marker("green", { attempt: 1 });
+	const output = `Last output:\n\n\`\`\`text\n${quoted}\n\`\`\``;
+	const entries = readLedger([comment(7, "night-shift-bot", `${output}\n\n${real}`)], bot);
+	assert.deepEqual(entries.map((entry) => [entry.commentId, entry.step]), [[7, "green"]]);
+	assert.deepEqual(readLedger([comment(8, "night-shift-bot", `\`\`\`text\n${quoted}`)], bot), []);
+});
+
 test("isFinal sees merged, declined and gave-up only", () => {
 	assert.equal(isFinal([{ step: "claimed" }, { step: "green" }]), false);
 	for (const step of ["merged", "declined", "gave-up"]) assert.equal(isFinal([{ step: "claimed" }, { step }]), true);
