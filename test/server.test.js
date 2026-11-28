@@ -124,17 +124,34 @@ test("a body timeout answers 408 and is logged as a timeout", async () => {
 test("a disconnect after response headers but before the body finishes is an abort", async () => {
 	const big = "x".repeat(32 * 1024 * 1024);
 	const t = await setup(okHandler({ big }));
+	// A proxy that stops reading after the first response bytes keeps the rest of the large answer
+	// in flight, then propagates the client disconnect immediately. Reading directly from the client
+	// can let a fast loopback receive the whole answer before the destroy call.
+	const proxy = net.createServer((downstream) => {
+		const upstream = net.connect(t.port, "127.0.0.1");
+		downstream.pipe(upstream);
+		upstream.once("readable", () => {
+			const first = upstream.read(1024) ?? upstream.read();
+			downstream.write(first, () => {
+				downstream.destroy();
+				upstream.destroy();
+			});
+		});
+		downstream.on("close", () => upstream.destroy());
+	});
+	await new Promise((resolve) => proxy.listen(0, "127.0.0.1", resolve));
 	try {
 		await new Promise((resolve) => {
-			const socket = net.connect(t.port, "127.0.0.1", () => {
+			const socket = net.connect(proxy.address().port, "127.0.0.1", () => {
 				socket.write("POST /webhook HTTP/1.1\r\nhost: 127.0.0.1\r\ncontent-length: 0\r\n\r\n");
 			});
-			socket.once("readable", () => setImmediate(() => socket.destroy()));
+			socket.resume();
 			socket.on("close", resolve);
 		});
 		await until(() => t.entries.some((entry) => entry.message === "request aborted by the client"), "the abort log");
 		assert.equal(t.entries.some((item) => item.level === "error"), false);
 	} finally {
+		await new Promise((resolve) => proxy.close(resolve));
 		await t.close();
 	}
 });
