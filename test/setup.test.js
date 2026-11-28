@@ -293,7 +293,7 @@ test("the webhook command reads the secret on the Sprite by an absolute path and
 		const text = out.text();
 		// The Sprite's own shell opens an absolute path: nothing is expanded on the caller's machine.
 		const commandLines = text.split(/\r?\n/).filter((line) => /sprite exec|gh api/.test(line));
-		assert.equal(commandLines.some((line) => line.includes("~")), false);
+		assert.equal(commandLines.some((line) => /(^|[\s"'])~\//.test(line)), false);
 		assert.ok(text.includes(`${secretPipe(resolve(secretFile))} | gh api repos/acme/widgets/hooks`));
 		assert.equal(text.includes("active="), false);
 		assert.match(text, /-F "config\[secret\]=@-"/);

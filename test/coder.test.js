@@ -535,6 +535,15 @@ test("the edit loop reports a model that changed nothing", async () => {
 });
 
 const isAlive = (pid) => {
+	if (process.platform === "win32") {
+		// Signal 0 does not test a process on Windows. `tasklist` is the operating system's answer;
+		// a matching row in its CSV output starts with the quoted image name.
+		try {
+			return execFileSync("tasklist", ["/FI", `PID eq ${pid}`, "/FO", "CSV", "/NH"], { encoding: "utf8" }).trimStart().startsWith('"');
+		} catch {
+			return false;
+		}
+	}
 	try {
 		process.kill(pid, 0);
 		return true;
