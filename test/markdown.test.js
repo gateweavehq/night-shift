@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { inert, WORD_JOINER } from "../src/markdown.js";
+import { inert, outsideFences, WORD_JOINER } from "../src/markdown.js";
 import { HOSTILE, assertInert, assertNoMarker } from "./fakes/github-text.js";
 
 test("a word joiner follows every < and @, and nothing else changes", () => {
@@ -33,4 +33,22 @@ test("a closed fence inside a list item hides a marker-shaped line", () => {
     <!-- night-shift:v1 {"step":"merged","pr":1} -->
     \`\`\``;
 	assertNoMarker(text);
+});
+
+test("a code fence can start on the same line as its list markers", () => {
+	for (const [item, indent] of [
+		["- ", "  "],
+		["10. ", "    "],
+		["- - ", "    "],
+	]) {
+		const text = [item + "~~~text", indent + "sample output", indent + "~~~", "", "Next paragraph"].join("\n");
+		assert.equal(outsideFences(text), "~~~\n\nNext paragraph", item);
+	}
+});
+
+test("a thematic break does not open a list container for indented code", () => {
+	for (const rule of ["- - -", "- * * *"]) {
+		const text = [rule, "", "      ~~~text", "      sample output", "Next paragraph"].join("\n");
+		assert.equal(outsideFences(text), text, rule);
+	}
 });

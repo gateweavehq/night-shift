@@ -37,19 +37,10 @@ export function outsideFences(text) {
 		for (const char of text) width = char === " " ? width + 1 : width + (4 - (width % 4));
 		return width - start;
 	};
-	const sliceAtColumn = (line, column) => {
-		let width = 0;
-		for (let index = 0; index < line.length; index++) {
-			if (width >= column) return line.slice(index);
-			if (line[index] === " ") width++;
-			else if (line[index] === "\t") width += 4 - (width % 4);
-			else return line.slice(index);
-		}
-		return "";
-	};
 	const fenceOpen = (rest) => /^(`{3,}(?=[^`]*$)|~{3,})/.exec(rest);
 	const fenceClose = (rest, open) => new RegExp(`^${open.char}{${open.length},}[\\t ]*$`).test(rest);
 	const listOpen = (rest) => /^([-+*]|\d{1,9}[.)])([ \t]+)/.exec(rest);
+	const thematicBreak = /^([-*_])(?:[ \t]*\1){2,}[ \t]*$/;
 
 	for (const line of lines) {
 		const leading = indentation(line);
@@ -78,18 +69,16 @@ export function outsideFences(text) {
 		let containerIndent = lists.at(-1)?.indent ?? 0;
 		let contentIndent = indent;
 		let rest = line.slice(leading.index);
-		if (indent - containerIndent <= 3) {
+		while (contentIndent - containerIndent <= 3 && !thematicBreak.test(rest)) {
 			const item = listOpen(rest);
-			if (item) {
-				// One to four spaces after the marker belong to it; five or more leave an indented code block.
-				const padding = whitespaceWidth(item[2], indent + item[1].length);
-				containerIndent = indent + item[1].length + (padding >= 5 ? 1 : padding);
-				lists.push({ indent: containerIndent });
-				const content = sliceAtColumn(line, containerIndent);
-				const contentLeading = indentation(content);
-				contentIndent = containerIndent + contentLeading.width;
-				rest = content.slice(contentLeading.index);
-			}
+			if (!item) break;
+			const markerEnd = contentIndent + item[1].length;
+			const padding = whitespaceWidth(item[2], markerEnd);
+			// One to four spaces belong to the marker. Extra padding keeps the content indented.
+			containerIndent = markerEnd + (padding >= 5 ? 1 : padding);
+			lists.push({ indent: containerIndent });
+			contentIndent = markerEnd + padding;
+			rest = rest.slice(item[0].length);
 		}
 
 		const relativeIndent = contentIndent - containerIndent;
