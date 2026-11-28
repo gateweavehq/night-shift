@@ -173,32 +173,67 @@ test("the ask takes what ran and the review from the ledger when the caller give
 	assert.match(text, /listed no findings\. This is not an approval/);
 });
 
-test("file names in a posted not-checked note stay inline code", async () => {
-	const { gateway, build } = world();
-	const note = "not shown: the remainder of `src/*star*.js` after @@ -1 +1 @@; all of ``src/a`b.js``, `src/[link](x).js`";
-	await build().afterPullRequest({ issue: 5, pullRequest: 7, headSha: SHA, run, reader: { findings: [], notChecked: note } });
-	const body = gateway.commentsOn(7)[0].body;
-	assert.ok(body.includes("`src/*star*.js`"), body);
-	assert.ok(body.includes("``src/a`b.js``"), body);
-	assert.ok(body.includes("`src/[link](x).js`"), body);
+// The note line of an ask, without the word joiners that keep "@@" from being read as a mention.
+const noteOf = (body) => /^Not checked: (.*)$/m.exec(body.replaceAll("\u2060", ""))[1];
+
+test("file names in a cut-diff note are code spans that backticks in the name cannot close", () => {
+	const paths = ["src/a`b.js", "src/a`b``c.js", "`lead.js", "trail`", "src/plain.js"];
+	const { body } = renderAsk({
+		issue: 5, pullRequest: 7, url: "u", run,
+		reader: {
+			findings: [],
+			notChecked: "stored text",
+			omission: { partial: { path: "``both``" }, files: paths.map((path) => ({ path })), total: paths.length, modelNote: "" },
+		},
+	});
+	// Each span is one backtick longer than the longest run in the name. A name that starts or ends with a backtick
+	// is padded with a space, so a reader of the comment gets the name back exactly as it was written.
+	assert.equal(
+		noteOf(body),
+		"not shown: the remainder of ``` ``both`` ```; all of ``src/a`b.js``, ```src/a`b``c.js```, `` `lead.js ``, `` trail` ``, `src/plain.js`",
+	);
 });
 
-test("a long hidden-file list is shortened whole into the posted ask", async () => {
-	const names = Array.from({ length: 8 }, (_, index) => `src/${"very-long-file-name-".repeat(3)}${index}.js`);
-	names[1] = `src/; all of ${"very-long-file-name-".repeat(3)}1.js`;
-	names[2] = "src/a`b``c" + "very-long-file-name-".repeat(3) + "2.js";
+test("a review stored before the omission was data is never read back into file names", async () => {
+	// The ledger of an older run holds only the text that was rendered then. Its names contain "; all of " and backticks.
+	const names = "`src/head; all of `it`.js` after @@ -1 +1 @@; all of ``src/a`b.js``, `src/[link](x).js`";
+	const notes = [`not shown: the remainder of ${names}, and 4 more files`, `not shown: the remainder of ${names}, \`${"x".repeat(300)}.js\`, and 4 more files`];
+	for (const notChecked of notes) {
+		const { gateway, build } = world();
+		const entry = { step: "review", attempt: 1, findings: [], notChecked };
+		gateway.comment(5, "owner", `x\n\n<!-- night-shift:v1 ${JSON.stringify(entry)} -->`);
+		await build().afterPullRequest({ issue: 5, pullRequest: 7, headSha: SHA, run });
+		const body = gateway.commentsOn(7)[0].body;
+		assert.equal(noteOf(body), "not shown: part of the diff was not reviewed");
+		assert.equal(body.includes("src/"), false, body);
+		assert.equal(body.includes("more files"), false, body);
+	}
+});
+
+test("a long hidden-file list from a real cut diff keeps every name whole and its full count in the posted ask", async () => {
+	const names = [
+		"src/head; all of `it`.js",
+		"src/; all of x.js",
+		"src/a`b``c.js",
+		"`lead.js",
+		...Array.from({ length: 4 }, (_, index) => `src/${"very-long-file-name-".repeat(3)}${index}.js`),
+	];
 	const diff = names.map((name, index) => `diff --git a/${name} b/${name}\n--- a/${name}\n+++ b/${name}\n@@ -1 +1 @@\n-x\n+${"y".repeat(index === 0 ? 62000 : 10)}\n`).join("");
-	assert.ok(cutDiff(diff, 10).omitted.length > 300);
 
 	const modelGateway = createScriptedGateway([chatReply({ findings: [], not_checked: "" })]);
 	const models = createModelClient({ gateway: modelGateway, retryDelayMs: 0, sleep: async () => {} });
 	const reviewed = await createReader({ models, model: "test/reader" }).review({ issue: { title: "t", body: "b" }, diff });
 	const { gateway, build } = world();
 	await build().afterPullRequest({ issue: 5, pullRequest: 7, headSha: SHA, run, reader: reviewed });
-	const line = /^Not checked: (.*)$/m.exec(gateway.commentsOn(7)[0].body)[1];
-	assert.ok(line.length <= 300, line);
-	assert.match(line, /and [1-8] more files$/, line);
-	assert.equal(line.includes("..."), false, line);
+	const line = noteOf(gateway.commentsOn(7)[0].body);
+
+	// Seven files are hidden whole, and the reader keeps five of their names. The line names as many as fit in 300
+	// characters and counts the rest, so the count is the number of hidden files whatever the names contain.
+	const spans = ["`src/; all of x.js`", "```src/a`b``c.js```", "`` `lead.js ``", ...names.slice(4).map((name) => `\`${name}\``)];
+	const prefix = "not shown: the remainder of ``src/head; all of `it`.js`` after @@ -1 +1 @@; all of ";
+	const fits = [5, 4, 3, 2, 1].map((n) => `${prefix}${spans.slice(0, n).join(", ")}, and ${7 - n} more files`).find((candidate) => candidate.length <= 300);
+	assert.equal(line, fits);
+	assert.ok(line.includes("```src/a`b``c.js```") && line.includes("`` `lead.js ``"), line);
 });
 
 test("the ask keeps the omitted count and model note when a partial path is too long", () => {

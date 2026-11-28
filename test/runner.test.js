@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { main } from "../bin/night-shift.js";
+import { createAskAndMerge } from "../src/ask.js";
 import { createCoder } from "../src/coder/index.js";
 import { commitAndOpenPullRequest } from "../src/commit.js";
 import { createJournal } from "../src/journal.js";
@@ -1193,6 +1194,29 @@ test("a final read that fails does not stop the pull request, and the body says 
 		assert.ok(body.includes("The value has the wrong sign."));
 		assert.ok(body.includes("(first version, fix attempted)"));
 		assert.equal(world.github.state.blobs[0].toString("utf8"), "export const value = 2;\n");
+	});
+});
+
+test("a final read that fails still leaves the cut-diff warning in the ask to the owner", async () => {
+	await withWorld({}, async (world) => {
+		const cut = {
+			...blocking,
+			omission: { partial: { path: "src/app.js", hunk: "@@ -1 +1 @@" }, files: [{ path: "src/other.js" }], total: 1, modelNote: "" },
+			notChecked: "not shown: the remainder of `src/app.js` after @@ -1 +1 @@; all of `src/other.js`",
+		};
+		world.script.reviews.push(cut, new Error("the model was unavailable"));
+		world.script.coder.push(writes("export const value = 1.5;\n"), writes("export const value = 2;\n"));
+		assert.equal((await world.boot().run({ number: 1 })).status, "pull-request");
+		assert.equal(world.ledger(1).filter((e) => e.step === "review")[1].readFailed, true);
+		// The ask is the real one, over the same GitHub the runner wrote its ledger to.
+		const ask = createAskAndMerge({ gateway: world.github, config: { repo: config.repo, agentLogin: BOT, ownerLogin: "owner" }, log: quiet });
+		// The fake GitHub numbers commits "c1", "c2": the ask wants a hex commit id, and the head is not what this checks.
+		assert.deepEqual(await ask.afterPullRequest({ ...world.hookCalls[0], headSha: "a".repeat(40) }), { asked: true });
+		// Word joiners keep "@@" from being read as a mention or a hunk header on GitHub.
+		const body = world.github.commentsOn(world.hookCalls[0].pullRequest.number)[0].body.replaceAll("\u2060", "");
+		assert.ok(body.includes("Not checked: not shown: the remainder of `src/app.js` after @@ -1 +1 @@; all of `src/other.js`"), body);
+		assert.ok(body.includes("The second reader could not read the version after the fix round"), body);
+		assert.ok(body.includes("The value has the wrong sign."), body);
 	});
 });
 
