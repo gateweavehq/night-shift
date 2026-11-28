@@ -312,11 +312,14 @@ test("break check: with mounts shared with the host, the self-test refuses", { s
 		return;
 	}
 	const covered = [ctx.coveredDir];
+	const runDir = path.join(ctx.root, "run-shared-mount-check");
+	mkdirSync(runDir, { mode: 0o755 });
 	try {
 		const result = await brokenSelfTest({
-			// util-linux makes a new mount namespace private by itself; "unchanged" takes that away as well.
+			// util-linux makes a new mount namespace private by itself; "unchanged" takes that away as well. The
+			// launcher's signal file has its own stand-in here, so nothing creates it in the host's /run.
 			unshareFlags: [...UNSHARE_FLAGS, "--propagation", "unchanged"],
-			script: script(without(/--make-rprivate/), covered),
+			script: without(/--make-rprivate/)(launchScript({ spriteSocket: ctx.spriteSocket, tmpfs: covered, runDir })),
 			tmpfs: covered,
 		});
 		assert.deepEqual(result.failed, ["every mount is private to the sandbox"]);

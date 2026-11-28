@@ -70,7 +70,7 @@ export const UNSHARE_FLAGS = Object.freeze(["--net", "--mount", "--fork"]);
  * What root runs in the new namespaces before it drops to the coder user. `$1` and `$2` are the coder's uid
  * and gid, and the rest is the command. sudo's secure_path lacks /.sprite/bin, so the command is absolute.
  */
-export function launchScript({ spriteSocket = SPRITE_SOCKET, tmpfs = FRESH_TMPFS, nodePath = process.execPath } = {}) {
+export function launchScript({ spriteSocket = SPRITE_SOCKET, tmpfs = FRESH_TMPFS, nodePath = process.execPath, runDir = "/run" } = {}) {
 	return [
 		"set -eu",
 		`PATH=${SYSTEM_PATH}`,
@@ -86,10 +86,15 @@ export function launchScript({ spriteSocket = SPRITE_SOCKET, tmpfs = FRESH_TMPFS
 		"done",
 		"uid=$1 gid=$2",
 		"shift 2",
-		"signal_file=/run/night-shift-signal",
+		`signal_file=${quote(`${runDir}/night-shift-signal`)}`,
 		'rm -f "$signal_file"; exec 3>"$signal_file" 4<"$signal_file"; rm -f "$signal_file"',
-		`if ${quote(nodePath)} --input-type=module -e ${quote(SIGNAL_FORWARD_SOURCE)} "$uid" "$gid" "$@" 3>&3 4<&-; then status=0; else status=$?; fi`,
-		'if signal=$(cat <&4) && [ -n "$signal" ]; then kill -s "${signal#SIG}" $$; exit 128; fi',
+		`if ${quote(nodePath)} --input-type=module -e ${quote(SIGNAL_FORWARD_SOURCE)} -- "$uid" "$gid" "$@" 3>&3 4<&-; then status=0; else status=$?; fi`,
+		'if signal=$(cat <&4) && [ -n "$signal" ]; then',
+		'	case "$signal" in',
+		'		SIGHUP|SIGINT|SIGQUIT|SIGILL|SIGTRAP|SIGABRT|SIGBUS|SIGFPE|SIGKILL|SIGUSR1|SIGSEGV|SIGUSR2|SIGPIPE|SIGALRM|SIGTERM|SIGSTKFLT|SIGXCPU|SIGXFSZ|SIGVTALRM|SIGPROF|SIGSYS) kill -s "${signal#SIG}" $$ ;;',
+		'	esac',
+		'	exit 128',
+		'fi',
 		'exit "$status"',
 	].join("\n");
 }
@@ -100,8 +105,8 @@ export const LAUNCH_SCRIPT = launchScript();
  * The launch script of a test run. The tests are not the coder and get no model: on top of the coder's guards, the
  * proxy's socket directory is covered by an empty tmpfs, so no path in the sandbox leads to a proxy socket.
  */
-export function testLaunchScript({ spriteSocket = SPRITE_SOCKET, tmpfs = FRESH_TMPFS, socketDir = SANDBOX_PATHS.socketDir, nodePath = process.execPath } = {}) {
-	return launchScript({ spriteSocket, tmpfs: [...tmpfs, socketDir], nodePath });
+export function testLaunchScript({ spriteSocket = SPRITE_SOCKET, tmpfs = FRESH_TMPFS, socketDir = SANDBOX_PATHS.socketDir, nodePath = process.execPath, runDir = "/run" } = {}) {
+	return launchScript({ spriteSocket, tmpfs: [...tmpfs, socketDir], nodePath, runDir });
 }
 
 /**

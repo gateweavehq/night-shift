@@ -137,16 +137,22 @@ test("the launch script brings up loopback only, makes mounts private, masks the
 			"done",
 			"uid=$1 gid=$2",
 			"shift 2",
-			"signal_file=/run/night-shift-signal",
+			`signal_file=${quote("/run/night-shift-signal")}`,
 			'rm -f "$signal_file"; exec 3>"$signal_file" 4<"$signal_file"; rm -f "$signal_file"',
-			`if ${quote(process.execPath)} --input-type=module -e ${quote(SIGNAL_FORWARD_SOURCE)} "$uid" "$gid" "$@" 3>&3 4<&-; then status=0; else status=$?; fi`,
-			'if signal=$(cat <&4) && [ -n "$signal" ]; then kill -s "${signal#SIG}" $$; exit 128; fi',
+			`if ${quote(process.execPath)} --input-type=module -e ${quote(SIGNAL_FORWARD_SOURCE)} -- "$uid" "$gid" "$@" 3>&3 4<&-; then status=0; else status=$?; fi`,
+			'if signal=$(cat <&4) && [ -n "$signal" ]; then',
+			'	case "$signal" in',
+			'		SIGHUP|SIGINT|SIGQUIT|SIGILL|SIGTRAP|SIGABRT|SIGBUS|SIGFPE|SIGKILL|SIGUSR1|SIGSEGV|SIGUSR2|SIGPIPE|SIGALRM|SIGTERM|SIGSTKFLT|SIGXCPU|SIGXFSZ|SIGVTALRM|SIGPROF|SIGSYS) kill -s "${signal#SIG}" $$ ;;',
+			'	esac',
+			'	exit 128',
+			'fi',
 			'exit "$status"',
 		].join("\n"),
 	);
 	assert.ok(!LAUNCH_SCRIPT.includes("128 +"));
 	assert.equal(SPRITE_SOCKET, "/.sprite/api.sock");
 	assert.deepEqual([...FRESH_TMPFS], ["/run", "/.sprite/checkpoints", "/.sprite/logs", "/.sprite/policy", "/.sprite/tmp"]);
+	assert.match(launchScript({ runDir: "/tmp/a run" }), /signal_file='\/tmp\/a run\/night-shift-signal'/);
 });
 
 test("the signal forwarder keeps exit 143 numeric and reports every signal for the shell to pass through", () => {
@@ -156,13 +162,14 @@ test("the signal forwarder keeps exit 143 numeric and reports every signal for t
 		writeFileSync(join(dir, "setpriv"), readFileSync(new URL("./fakes/setpriv", import.meta.url)), { mode: 0o755 });
 		writeFileSync(join(dir, "forwarder.js"), SIGNAL_FORWARD_SOURCE.replace("process.argv.slice(1)", "process.argv.slice(2)"));
 		const env = { ...process.env, PATH: `${dir}:${process.env.PATH}` };
+		const shellQuote = (text) => `'${String(text).replaceAll("'", "'\\''")}'`;
 		const run = (signal) => {
-			const target = join(dir, "target");
+			const target = join(dir, "target with space");
 			writeFileSync(target, `#!/bin/sh\n${signal === null ? "exit 143" : `kill -${signal.slice(3)} $$`}\n`, { mode: 0o755 });
 			const script = [
-				`signal_file=${join(dir, "signal")}`,
+				`signal_file=${shellQuote(join(dir, "signal with space"))}`,
 				'rm -f "$signal_file"; exec 3>"$signal_file" 4<"$signal_file"; rm -f "$signal_file"',
-				`if ${process.execPath} ${join(dir, "forwarder.js")} 1000 1000 /bin/sh ${target} 3>&3 4<&-; then status=0; else status=$?; fi`,
+				`if ${shellQuote(process.execPath)} ${shellQuote(join(dir, "forwarder.js"))} 1000 1000 /bin/sh ${shellQuote(target)} 3>&3 4<&-; then status=0; else status=$?; fi`,
 				'if signal=$(cat <&4) && [ -n "$signal" ]; then kill -s "${signal#SIG}" $$; exit 128; fi',
 				'exit "$status"',
 			].join("\n");
