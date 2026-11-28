@@ -64,7 +64,7 @@ function parseCoderBaseUrl(value) {
 	if (!/^https:\/\/[^/\s\\]/i.test(input) || /[\s\\?#]/.test(input) || !URL.canParse(input)) throw new Error(message);
 	const url = new URL(input);
 	if (url.username || url.password) throw new Error(message);
-	return input;
+	return url.href;
 }
 
 // Apply defaults before saved values. Only options actually passed on this run replace saved ones.
@@ -97,6 +97,14 @@ function buildConfig(options, saved) {
 		family: options.coderFamily,
 		baseUrl: parseCoderBaseUrl(options.coderBaseUrl),
 	});
+	if (
+		options.coderKind !== undefined &&
+		options.coderKind !== (saved.coder?.kind ?? "claude-code") &&
+		options.coderBaseUrl === undefined
+	) {
+		// A saved endpoint belongs to the previous adapter. A change of kind starts with its defaults.
+		delete config.coder.baseUrl;
+	}
 	applyModelOptions(config, "reader", { family: "openai" }, {
 		model: options.readerModel,
 		family: options.readerFamily,

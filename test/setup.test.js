@@ -134,6 +134,22 @@ test("the default agent login follows a change of owner", async () => {
 	});
 });
 
+test("changing coder kind clears the old endpoint unless a new pin is supplied", async () => {
+	await inTemp(async (dir) => {
+		const env = { NIGHT_SHIFT_CONFIG: join(dir, "config.json") };
+		const deps = { env, run: ok, sandboxSetup: null, stdout: sink() };
+		const first = await setup({ ...options, coderModel: "model-a", coderBaseUrl: "https://MODELS.example.com:443" }, deps);
+		assert.equal(first.config.coder.baseUrl, "https://models.example.com/");
+		const same = await setup({ ...options, coderKind: "claude-code" }, deps);
+		assert.equal(same.config.coder.baseUrl, first.config.coder.baseUrl);
+		const changed = await setup({ ...options, coderKind: "codex" }, deps);
+		assert.equal(changed.config.coder.kind, "codex");
+		assert.equal(changed.config.coder.baseUrl, undefined);
+		const pinned = await setup({ ...options, coderKind: "claude-code", coderBaseUrl: "https://api.example.com/model" }, deps);
+		assert.equal(pinned.config.coder.baseUrl, "https://api.example.com/model");
+	});
+});
+
 test("the coder base URL flag writes an https pin and refuses another value", async () => {
 	await inTemp(async (dir) => {
 		const args = parseSetupArgs([

@@ -192,11 +192,11 @@ node bin/night-shift.js setup --repo OWNER/REPO --owner-login YOUR_LOGIN --url h
   gate. The command subscribes the webhook to the `issues` and `issue_comment` events.
 
 On the first setup, pass `--coder-model` and `--reader-model`. The models must be of different families.
-The families default to `anthropic` for
-the coder and `openai` for the reader on a new setup. Repeat setup keeps saved settings. When you
-change a model's provider, also set its family. Set `--coder-kind` if you switch coder binaries.
-Use `--coder-base-url https://…` to pin the coder's model endpoint. To clear the pin, remove
-`coder.baseUrl` from `config.json`.
+The defaults are `anthropic` for the coder and `openai` for the reader. Repeat setup keeps saved
+settings. When you change a model's provider, also set its family. Set `--coder-kind` if you switch
+coder binaries.
+Use `--coder-base-url https://…` to pin the coder's model endpoint. Supply it again when you change
+coder kind. To clear the pin by hand, remove `coder.baseUrl` from `config.json`.
 
 ### 4. `doctor`
 
