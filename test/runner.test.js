@@ -1612,6 +1612,12 @@ test("giveUpReason does not count an older could-not-run lesson as red tests", (
 	assert.equal(giveUpReason([fail("Attempt 1: `npm test` could not run."), fail("Attempt 2: `npm test` could not run.")], 2), "2 attempts failed.");
 });
 
+test("an older red-shaped lesson whose output says the command could not run is a launch failure", () => {
+	const fail = (lesson) => ({ step: "attempt-failed", lesson });
+	const legacy = (attempt) => `Attempt ${attempt}: \`npm test\` failed with exit code 1. It ended with: could not run`;
+	assert.equal(giveUpReason([fail(legacy(1)), fail(legacy(2))], 2), "2 attempts failed.");
+});
+
 test("the edit loop's explicit no-edit result gets the shared no-change lesson and the true give-up reason", async () => {
 	const gateway = createScriptedGateway([
 		chatReply({ files: [] }),
