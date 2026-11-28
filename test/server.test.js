@@ -123,6 +123,44 @@ test("a body timeout answers 408 and is logged as a timeout", async () => {
 	}
 });
 
+test("a queued timeout answer reaches the wire before the socket is destroyed", async () => {
+	let releaseFirst;
+	const firstAnswered = new Promise((resolve) => {
+		releaseFirst = resolve;
+	});
+	let calls = 0;
+	const handler = {
+		handle: async () => {
+			calls += 1;
+			if (calls === 1) await firstAnswered;
+			return { status: 200, body: { first: true } };
+		},
+	};
+	const t = await setup(handler, { bodyTimeoutMs: 30 });
+	try {
+		const received = await new Promise((resolve) => {
+			let data = "";
+			const socket = net.connect(t.port, "127.0.0.1", () => {
+				socket.write(
+					"POST /webhook HTTP/1.1\r\nhost: 127.0.0.1\r\ncontent-length: 2\r\n\r\n{}" +
+						"POST /webhook HTTP/1.1\r\nhost: 127.0.0.1\r\ncontent-length: 1000\r\n\r\npartial",
+				);
+				setTimeout(releaseFirst, 60);
+			});
+			socket.on("data", (chunk) => {
+				data += chunk;
+			});
+			socket.on("close", () => resolve(data));
+			setTimeout(() => socket.destroy(), 500);
+		});
+		assert.equal((received.match(/HTTP\/1\.1 200\b/g) ?? []).length, 1);
+		assert.equal((received.match(/HTTP\/1\.1 408\b/g) ?? []).length, 1);
+		assert.ok(received.indexOf("HTTP/1.1 200") < received.indexOf("HTTP/1.1 408"));
+	} finally {
+		await t.close();
+	}
+});
+
 test("a disconnect after response headers but before the body finishes is an abort", async () => {
 	const big = "x".repeat(32 * 1024 * 1024);
 	const t = await setup(okHandler({ big }));
@@ -203,7 +241,7 @@ test("an upload rejected as 404 or 405 still reaches its request deadline", asyn
 			const outcome = await new Promise((resolve) => {
 				let data = "";
 				const socket = net.connect(t.port, "127.0.0.1", () => {
-					socket.write(`${method} ${path} HTTP/1.1\r\nhost: 127.0.0.1\r\ncontent-length: 1000\r\nconnection: close\r\n\r\npartial`);
+					socket.write(`${method} ${path} HTTP/1.1\r\nhost: 127.0.0.1\r\ncontent-length: 1000\r\n\r\npartial`);
 				});
 				socket.on("data", (chunk) => {
 					data += chunk;
