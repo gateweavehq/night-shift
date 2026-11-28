@@ -3,8 +3,9 @@ import net from "node:net";
 import { test } from "node:test";
 import { createLog } from "../src/log.js";
 import { createServer } from "../src/server.js";
+import { okHandler, throwingHandler } from "./fakes/http-handlers.js";
 
-async function setup(handler) {
+async function setup(handler, options = {}) {
 	const lines = [];
 	const entries = [];
 	const log = createLog({
@@ -13,7 +14,7 @@ async function setup(handler) {
 			entries.push(JSON.parse(line));
 		},
 	});
-	const server = createServer({ handler, log });
+	const server = createServer({ handler, log, ...options });
 	await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
 	return {
 		server,
@@ -36,7 +37,7 @@ async function until(check, what) {
 }
 
 test("a client that aborts mid-body is info, with method, path and delivery", async () => {
-	const t = await setup({ handle: async () => ({ status: 200, body: {} }) });
+	const t = await setup(okHandler());
 	try {
 		await new Promise((resolve) => {
 			const socket = net.connect(t.port, "127.0.0.1", () => {
@@ -45,7 +46,7 @@ test("a client that aborts mid-body is info, with method, path and delivery", as
 						"host: 127.0.0.1\r\n" +
 						"content-length: 1000\r\n" +
 						"x-github-event: issues\r\n" +
-						"x-github-delivery: delivery-1\r\n" +
+						"x-github-delivery: 123e4567-e89b-42d3-a456-426614174000\r\n" +
 						"\r\n" +
 						'{"partial-body"',
 				);
@@ -58,7 +59,7 @@ test("a client that aborts mid-body is info, with method, path and delivery", as
 		assert.equal(entry.level, "info");
 		assert.equal(entry.method, "POST");
 		assert.equal(entry.path, "/webhook");
-		assert.equal(entry.delivery, "delivery-1");
+		assert.equal(entry.delivery, "123e4567-e89b-42d3-a456-426614174000");
 		assert.equal(t.entries.some((item) => item.level === "error"), false);
 		assert.equal(t.lines.some((line) => line.includes("partial-body")), false);
 	} finally {
@@ -67,15 +68,11 @@ test("a client that aborts mid-body is info, with method, path and delivery", as
 });
 
 test("a real handler error is still error, with the request's identity", async () => {
-	const t = await setup({
-		handle: async () => {
-			throw new Error("handler broke");
-		},
-	});
+	const t = await setup(throwingHandler());
 	try {
 		const response = await fetch(`http://127.0.0.1:${t.port}/webhook`, {
 			method: "POST",
-			headers: { "x-github-delivery": "delivery-2" },
+			headers: { "x-github-delivery": "123e4567-e89b-42d3-a456-426614174001" },
 			body: "{}",
 		});
 		assert.equal(response.status, 500);
@@ -83,8 +80,77 @@ test("a real handler error is still error, with the request's identity", async (
 		assert.equal(entry.level, "error");
 		assert.equal(entry.method, "POST");
 		assert.equal(entry.path, "/webhook");
-		assert.equal(entry.delivery, "delivery-2");
+		assert.equal(entry.delivery, "123e4567-e89b-42d3-a456-426614174001");
 		assert.equal(entry.error.message, "handler broke");
+	} finally {
+		await t.close();
+	}
+});
+
+test("a body timeout answers 408 and is logged as a timeout", async () => {
+	const t = await setup(okHandler(), { bodyTimeoutMs: 30 });
+	try {
+		const received = await new Promise((resolve) => {
+			let data = "";
+			const socket = net.connect(t.port, "127.0.0.1", () => {
+				socket.write(
+					"POST /webhook HTTP/1.1\r\n" +
+						"host: 127.0.0.1\r\n" +
+						"content-length: 1000\r\n" +
+						"connection: close\r\n" +
+						"\r\n" +
+						'{"partial-body"',
+				);
+			});
+			socket.on("data", (chunk) => {
+				data += chunk;
+			});
+			setTimeout(() => socket.destroy(), 200);
+			socket.on("close", () => resolve(data));
+		});
+		assert.match(received, /^HTTP\/1\.1 408\b/);
+		await until(() => t.entries.some((entry) => entry.message === "request body timed out"), "the timeout log");
+		const entry = t.entries.find((item) => item.message === "request body timed out");
+		assert.equal(entry.level, "info");
+		assert.equal(entry.method, "POST");
+		assert.equal(entry.path, "/webhook");
+		assert.equal(t.entries.some((item) => item.message === "request aborted by the client"), false);
+		assert.equal(t.entries.some((item) => item.level === "error"), false);
+	} finally {
+		await t.close();
+	}
+});
+
+test("a disconnect after response headers but before the body finishes is an abort", async () => {
+	const big = "x".repeat(8 * 1024 * 1024);
+	const t = await setup(okHandler({ big }));
+	try {
+		await new Promise((resolve) => {
+			const socket = net.connect(t.port, "127.0.0.1", () => {
+				socket.write("POST /webhook HTTP/1.1\r\nhost: 127.0.0.1\r\ncontent-length: 0\r\n\r\n");
+			});
+			socket.once("data", () => setImmediate(() => socket.destroy()));
+			socket.on("close", resolve);
+		});
+		await until(() => t.entries.some((entry) => entry.message === "request aborted by the client"), "the abort log");
+		assert.equal(t.entries.some((item) => item.level === "error"), false);
+	} finally {
+		await t.close();
+	}
+});
+
+test("a delivery header that is not shaped like a GitHub delivery id is not logged", async () => {
+	const t = await setup(throwingHandler());
+	try {
+		const response = await fetch(`http://127.0.0.1:${t.port}/webhook`, {
+			method: "POST",
+			headers: { "x-github-delivery": "delivery-not-a-uuid" },
+			body: "{}",
+		});
+		assert.equal(response.status, 500);
+		const entry = t.entries.find((item) => item.message === "request failed");
+		assert.equal("delivery" in entry, false);
+		assert.equal(t.lines.some((line) => line.includes("delivery-not-a-uuid")), false);
 	} finally {
 		await t.close();
 	}
