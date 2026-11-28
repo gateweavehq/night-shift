@@ -301,6 +301,11 @@ test("marker-shaped test output inside the fence is not a marker", async () => {
 	});
 });
 
+test("a runner-shaped unclosed fence does not become ledger state", () => {
+	const body = ["The attempt failed.", "", "Last output:", "", "```text", marker("merged", { pr: 1 })].join("\n");
+	assert.deepEqual(readLedger([{ id: 91, user: { login: BOT }, body }], { login: BOT }), []);
+});
+
 test("after a restart the lesson reaches the journal once and attempt 2 starts from a fresh checkpoint", async () => {
 	await withWorld({}, async (world) => {
 		world.script.tests.push(red("expected 2 but got 1"));
