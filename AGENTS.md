@@ -96,9 +96,13 @@ Every state change is posted to the issue first, as a comment whose last line is
 - How a retry finds its earlier save: it matches the agent's login, the marker's step and the marker's `post` token, never the
   body text (the gateway may have redacted the body, so it can differ from what was built). It reads only the comments updated
   since the first try began, less a 10 minute margin for clock skew (`since` query on the issue comments endpoint:
-  `github.listComments(number, { since })`, `sinceFor` and `SINCE_MARGIN_MS` in src/ledger.js). A short window cannot shift
-  a saved comment onto a page that was already read, which a read of the whole thread can when a comment is deleted
-  between two page reads.
+  `github.listComments(number, { since })`, `sinceFor` and `SINCE_MARGIN_MS` in src/ledger.js). The single-page guarantee is
+  narrow: when the whole window fits on one page, no deletion can move a save onto a page that was already read. The read now
+  keeps the same property across several pages by reading them backwards: a deletion can show a comment twice, which
+  de-duplication absorbs, but cannot hide a later comment the way a forward read can. What remains outside that guarantee is a
+  save outside the window because of clock skew, deletion of the save itself, the scan's page cap (a capped read warns and is
+  partial), an older comment edited into the `since` window (which can push the save out of view), or a GitHub answer that is
+  inconsistent in another way.
 - `claimIssue` retries its whole read-then-post itself, so its post is `retry: false`. A claim body is the same for everyone, so
   the claim's marker carries the same `post` token: a retry looks for a `claimed` comment with our token in the same window
   before it reads the whole ledger, so a page shift in the full read cannot make a second claim. A claim with our token was saved
@@ -178,14 +182,18 @@ other line is a paragraph of its own, and its 1000-character cap counts the text
 ### The command (bin/night-shift.js)
 
 - `night-shift serve` runs the service. Without `hooks` it wires `createAskAndMerge` from src/ask.js into the runner:
-  `afterPullRequest` asks the owner once, and `issue_comment` webhooks reach `onIssueComment`. Mail is not part of v1.
+  `afterPullRequest` asks the owner once, and `issue_comment` webhooks reach `onIssueComment`. While it is up, a scan
+  of every still-open ask runs every 10 minutes in case an answer's webhook was lost. The scan is chained, not
+  interval-driven: one timer is outstanding and the next wait starts after the scan, so a Sprite frozen in hibernation
+  wakes to one late scan rather than a burst, and scans never overlap. Mail is not part of v1.
 - `night-shift doctor` checks that no key or signed-in coding agent is on the Sprite, and prints the sandbox self-test (see
   the threat model).
 - `night-shift setup` is `node src/setup.js` (`setup` and `parseSetupArgs` from src/setup.js): both make the webhook secret,
   write the config and create the service. On Linux they also do the sandbox's one-time work with sudo.
   `node src/setup.js` keeps working.
 - `main(argv, { env, stdout, stderr, hooks, deps })`: `deps` is for tests (`gateway`, `spriteEnv`, `coder`, `reader`,
-  `runnerOptions`, `retry`, `logWrite`, `onListening`, `platform`, `sandbox`, `createProxy`, and `doctor` for doctor's own).
+  `runnerOptions`, `retry`, `logWrite`, `onListening`, `platform`, `sandbox`, `createProxy`, `scanIntervalMs`,
+  `scanTimer`, and `doctor` for doctor's own).
 
 ### Threat model
 

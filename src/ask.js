@@ -203,7 +203,7 @@ function numberOf(value, name) {
 export function createAskAndMerge({ gateway, config, log, journal, github, pulls, retry, redact }) {
 	if (!config?.ownerLogin) throw new Error('ask: config needs "ownerLogin"');
 
-	github ??= createGithub({ gateway, repo: config.repo });
+	github ??= createGithub({ gateway, repo: config.repo, log });
 	pulls ??= createPulls({ gateway, repo: config.repo });
 	const store = createAskStore({ github, config });
 	const merger = createMerger({ github, pulls, config, log, journal, retry, redact });

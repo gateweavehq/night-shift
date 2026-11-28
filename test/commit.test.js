@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { commitAndOpenPullRequest, CommitError } from "../src/commit.js";
+import { fakeGithub, fakeMovedRefGithub } from "./fakes/github-git.js";
 import { createScriptedGateway } from "./fakes/scripted-gateway.js";
 
 const ourPull = (extra = {}) => ({
@@ -11,34 +12,6 @@ const ourPull = (extra = {}) => ({
 });
 
 const DUPLICATE = { status: 422, data: { message: "Validation Failed", errors: [{ message: "A pull request already exists for o:night-shift/issue-5." }] } };
-
-// A small in-memory GitHub: it numbers what it creates, and tests can leave a branch or a pull request there already.
-// `refHead` is the commit the branch points at, or undefined when there is no branch. A list answers successive
-// reads of the ref in order (the last one repeats), so a test can move the branch in the middle of a run.
-// `headTree` is the tree of the first head.
-function fakeGithub({ refHead: refHeads, headTree = "old-tree", refStatus = 201, patch = {}, pullReply, pulls } = {}) {
-	let blobs = 0;
-	let reads = 0;
-	const heads = Array.isArray(refHeads) ? refHeads : [refHeads];
-	const refHead = heads[0];
-	return createScriptedGateway(({ method, path }) => {
-		if (method === "GET" && path.endsWith("/git/commits/base-sha")) return { data: { sha: "base-sha", tree: { sha: "base-tree" } } };
-		if (method === "GET" && refHead && path.endsWith(`/git/commits/${refHead}`)) return { data: { sha: refHead, tree: { sha: headTree }, parents: [{ sha: "base-sha" }] } };
-		if (method === "GET" && path.endsWith("/git/ref/heads/night-shift/issue-5")) {
-			const head = heads[Math.min(reads++, heads.length - 1)];
-			return head ? { data: { object: { type: "commit", sha: head } } } : { status: 404, data: { message: "Not Found" } };
-		}
-		if (method === "POST" && path.endsWith("/git/blobs")) return { status: 201, data: { sha: `blob-${++blobs}` } };
-		if (method === "POST" && path.endsWith("/git/trees")) return { status: 201, data: { sha: "new-tree" } };
-		if (method === "POST" && path.endsWith("/git/commits")) return { status: 201, data: { sha: "new-commit" } };
-		if (method === "POST" && path.endsWith("/git/refs")) return refStatus === 201 ? { status: 201, data: {} } : { status: refStatus, data: { message: "Reference already exists" } };
-		if (method === "PATCH" && path.includes("/git/refs/heads/")) return patch;
-		if (method === "POST" && path.endsWith("/pulls")) return pullReply ?? { status: 201, data: { number: 7, html_url: "https://github.com/o/r/pull/7" } };
-		if (method === "GET" && path.includes("/pulls?")) return { data: pulls ?? [] };
-		if (method === "PATCH" && path.endsWith("/pulls/7")) return { data: { number: 7, html_url: "https://github.com/o/r/pull/7" } };
-		return undefined;
-	});
-}
 
 const files = [
 	{ path: "src/new.js", status: "added", mode: "100644", content: Buffer.from("export const a = 1;\n") },
@@ -116,14 +89,14 @@ const noWrites = (gateway) => {
 	assert.deepEqual(writes, [], "nothing was written to GitHub");
 };
 
-test("a branch whose head this run recorded is moved with a forced update on a commit whose parent is the base", async () => {
+test("a branch whose head this run recorded is moved with a fast-forward update on a commit whose parent is that head", async () => {
 	const gateway = fakeGithub({ refHead: "old-head", pulls: [ourPull()] });
 	const result = await commitAndOpenPullRequest(input(gateway, { ownedCommits: ["old-head"], baseTree: "base-tree" }));
 	const patch = gateway.calls.find((call) => call.method === "PATCH" && call.path.includes("/git/refs/"));
 	assert.equal(patch.path, "/repos/o/r/git/refs/heads/night-shift/issue-5");
-	assert.deepEqual(patch.body, { sha: "new-commit", force: true });
-	// Every commit's parent is the base SHA, even when the branch already exists.
-	assert.deepEqual(gateway.calls.find((call) => call.path.endsWith("/git/commits") && call.method === "POST").body.parents, ["base-sha"]);
+	assert.deepEqual(patch.body, { sha: "new-commit", force: false });
+	// The update commit descends from the recorded head, which lets GitHub reject it atomically if the ref moved.
+	assert.deepEqual(gateway.calls.find((call) => call.path.endsWith("/git/commits") && call.method === "POST").body.parents, ["old-head"]);
 	assert.equal(gateway.calls.some((call) => call.path.endsWith("/git/refs") && call.method === "POST"), false);
 	// The ref is read again right before the update.
 	const order = gateway.calls.map((call) => `${call.method} ${call.path.replace("/repos/o/r", "")}`);
@@ -131,6 +104,24 @@ test("a branch whose head this run recorded is moved with a forced update on a c
 	const secondRead = order.indexOf("GET /git/ref/heads/night-shift/issue-5", 1);
 	assert.ok(commitAt !== -1 && secondRead > commitAt && secondRead < order.findIndex((call) => call.startsWith("PATCH /git/refs/")));
 	assert.equal(result.commitSha, "new-commit");
+});
+
+test("a retry from a newer base keeps the old branch head in the commit ancestry", async () => {
+	const gateway = fakeGithub({ refHead: "old-head", pulls: [ourPull()], compareStatus: "diverged" });
+	await commitAndOpenPullRequest(input(gateway, { ownedCommits: ["old-head"], baseTree: "new-base-tree" }));
+	const commit = gateway.calls.find((call) => call.method === "POST" && call.path.endsWith("/git/commits"));
+	assert.deepEqual(commit.body.parents, ["old-head", "base-sha"]);
+});
+
+test("a ref that moves after the last read is not overwritten", async () => {
+	const { gateway, head, concurrent } = fakeMovedRefGithub({ pull: ourPull() });
+	await assert.rejects(commitAndOpenPullRequest(input(gateway, { ownedCommits: ["old-head"] })), (error) => {
+		assert.ok(error instanceof CommitError);
+		assert.equal(error.status, 409);
+		assert.match(error.message, /moved while Night Shift worked/);
+		return true;
+	});
+	assert.equal(head(), concurrent, "the concurrent commit is still the branch head");
 });
 
 test("a branch that moved before the update is left untouched and reported as a conflict", async () => {
@@ -155,6 +146,15 @@ test("a branch that already holds the same work is left where it is", async () =
 	assert.equal(gateway.calls.some((call) => call.path.endsWith("/git/commits") && call.method === "POST"), false);
 	assert.equal(gateway.calls.some((call) => call.method === "PATCH" && call.path.includes("/git/refs/")), false);
 	assert.equal(gateway.calls.filter((call) => call.path.endsWith("/git/ref/heads/night-shift/issue-5")).length, 1, "no update, so no second read");
+});
+
+test("the same tree from a newer diverged base is committed on both ancestries", async () => {
+	const gateway = fakeGithub({ refHead: "old-head", headTree: "new-tree", pulls: [ourPull()], compareStatus: "diverged" });
+	const result = await commitAndOpenPullRequest(input(gateway, { ownedCommits: ["old-head"], baseTree: "new-base-tree" }));
+	const commit = gateway.calls.find((call) => call.method === "POST" && call.path.endsWith("/git/commits"));
+	assert.deepEqual(commit.body.parents, ["old-head", "base-sha"]);
+	assert.equal(result.commitSha, "new-commit");
+	assert.equal(gateway.calls.some((call) => call.method === "PATCH" && call.path.includes("/git/refs/")), true);
 });
 
 test("a branch whose head this run did not make is refused and left alone, whatever its parent is", async () => {

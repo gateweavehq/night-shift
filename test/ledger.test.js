@@ -3,6 +3,7 @@ import { test } from "node:test";
 import { randomBytes } from "node:crypto";
 import { redactingGateway } from "../src/gateway.js";
 import { createGithub } from "../src/github.js";
+import { listCommentsForward } from "./fakes/comments-forward.js";
 import { POST_TOKEN, SINCE_MARGIN_MS, claimIssue, isFinal, marker, newPostToken, postStep, readLedger, sinceFor } from "../src/ledger.js";
 import { createRedactor, hasKeyShape } from "../src/log.js";
 import { createFakeGithub } from "./fakes/fake-github.js";
@@ -347,7 +348,7 @@ function retryWorld({ earlier = 100, deleteDuringList = false } = {}) {
 	const github = createGithub({ gateway, repo: "acme/widgets" });
 	const retry = { delays: [0], sleep: async () => {} };
 	const mine = () => fake.commentsOn(5).filter((c) => c.user.login === bot.login);
-	return { fake, github, log, lines, retry, control, mine, stepLines: () => lines.filter((l) => l.message === "ledger: green") };
+	return { fake, gateway, github, log, lines, retry, control, mine, stepLines: () => lines.filter((l) => l.message === "ledger: green") };
 }
 
 const post = (w, extra = {}) =>
@@ -391,10 +392,27 @@ test("a comment deleted between page reads, with 100 earlier comments: one comme
 	assert.ok(w.control.lists.length > 0 && w.control.lists.every((path) => path.includes("since=")));
 });
 
-test("break check: reading the whole thread posts twice when a comment is deleted between pages", async () => {
+test("a comment deleted between page reads, with a multi-page recent window: one comment, one log line", async () => {
 	const w = retryWorld({ earlier: 100, deleteDuringList: true });
-	// The same retry with a lister that ignores the window, as a full read does.
-	const github = { ...w.github, listComments: (number) => w.github.listComments(number) };
+	// Unlike the earlier-comments test, all 100 filler comments are inside the `since` window here.
+	for (const c of w.fake.state.comments.get(5)) c.updated_at = new Date().toISOString();
+	await post(w);
+	assert.equal(w.mine().length, 1);
+	assert.equal(w.stepLines().length, 1);
+	assert.ok(w.control.lists.some((path) => /[?&]page=2(&|$)/.test(path)), w.control.lists.join("\n"));
+});
+
+test("break check: reading the window forwards posts twice when a comment is deleted between pages", async () => {
+	const w = retryWorld({ earlier: 100, deleteDuringList: true });
+	for (const c of w.fake.state.comments.get(5)) c.updated_at = new Date().toISOString();
+	const github = { ...w.github, listComments: (number, options) => listCommentsForward(w.gateway, number, options) };
+	await post(w, { github });
+	assert.equal(w.mine().length, 2);
+});
+
+test("break check: reading the whole thread forwards posts twice when a comment is deleted between pages", async () => {
+	const w = retryWorld({ earlier: 100, deleteDuringList: true });
+	const github = { ...w.github, listComments: (number) => listCommentsForward(w.gateway, number) };
 	await post(w, { github });
 	assert.equal(w.mine().length, 2);
 });
@@ -410,7 +428,7 @@ test("the claim is found by its token through the window: a page shift cannot ma
 test("break check: a claim that reads the whole thread posts a second claim after a page shift", async () => {
 	const w = retryWorld({ earlier: 100, deleteDuringList: true });
 	// Without the window lookup, the full read is the only way to find our claim, and the shift hides it.
-	const github = { ...w.github, listComments: async (number, options) => (options?.since ? [] : w.github.listComments(number)) };
+	const github = { ...w.github, listComments: async (number, options) => (options?.since ? [] : listCommentsForward(w.gateway, number)) };
 	await claimIssue({ github, login: bot.login, number: 5, retry: w.retry, log: w.log });
 	assert.equal(w.mine().length, 2);
 });

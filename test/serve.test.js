@@ -12,6 +12,7 @@ import { readLedger } from "../src/ledger.js";
 import { sign } from "../src/webhook.js";
 import { createFakeGithub } from "./fakes/fake-github.js";
 import { createFakeWorkspaceFactory } from "./fakes/fake-workspace.js";
+import { manualTimers } from "./fakes/periodic-timers.js";
 
 const OWNER = "owner";
 const REPO = "acme/widgets";
@@ -131,6 +132,7 @@ async function startService({ coderKind = "edit-loop", configExtra = {}, deps: e
 		held,
 		app: live.app,
 		runner: live.runner,
+		startup: live.startup,
 		deliveriesFile: path.join(dir, "deliveries.jsonl"),
 		ledger: (number) => readLedger(github.commentsOn(number), { login: OWNER }),
 		steps: (number) => readLedger(github.commentsOn(number), { login: OWNER }).map((e) => e.step),
@@ -217,6 +219,23 @@ test("a signed issues.labeled webhook ends in an open pull request and one ask, 
 		await until(() => t.steps(1).includes("merged"), "the merge");
 		assert.deepEqual(t.github.state.merges, [{ number: 101, sha: pull.head.sha }]);
 		assert.equal(pull.merged, true);
+	});
+});
+
+test("a /merge whose webhook never arrives is merged exactly once by the next periodic scan", async () => {
+	const timers = manualTimers();
+	await withService({ deps: { scanIntervalMs: 1, scanTimer: timers } }, async (t) => {
+		t.issue(1);
+		await t.label(1);
+		await until(() => t.steps(1).includes("asked"), "the ask");
+		await t.startup;
+		assert.equal(timers.count(), 1);
+		const pull = t.github.state.pulls[0];
+		// The command exists on GitHub, but no issue_comment delivery ever reaches the service.
+		t.github.addComment(101, "/merge", OWNER);
+		await timers.fireOldest();
+		assert.equal(t.steps(1).at(-1), "merged");
+		assert.deepEqual(t.github.state.merges, [{ number: 101, sha: pull.head.sha }]);
 	});
 });
 
@@ -539,6 +558,7 @@ test("the start-up keep-awake hold is taken before any GitHub read and covers th
 test("a /merge that was turned away with a 503 while the service restarted merges once it is back", async () => {
 	const github = createFakeGithub({ agentLogin: OWNER, hexShas: true });
 	const first = await startService({ github });
+	await first.startup;
 	first.issue(1);
 	first.issue(2);
 	await first.label(1);
@@ -566,6 +586,7 @@ test("a /merge that was turned away with a 503 while the service restarted merge
 
 test("an owner /merge whose pull request read is still pending when a restore happens sends no merge, no close and no comment", async () => {
 	await withService({}, async (t) => {
+		await t.startup;
 		t.issue(1);
 		t.issue(2);
 		await t.label(1);

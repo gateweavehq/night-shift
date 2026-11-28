@@ -114,6 +114,9 @@ export function createAskStore({ github, config }) {
 	}
 
 	async function pending() {
+		// Pending asks are scoped to issues that are still open and labelled. There is no durable pull-to-issue
+		// index across a restart, so the webhook hint and the periodic scan share this scope: both skip an ask
+		// whose issue was closed or unlabelled until it is open and labelled again.
 		const found = [];
 		for (const issue of await github.listOpenLabeledIssues(config.label)) {
 			const ask = currentAsk(await ledger(issue.number));
@@ -129,8 +132,14 @@ export function createAskStore({ github, config }) {
 		async find(pullRequest) {
 			const cached = issueOfPull.get(pullRequest);
 			if (cached !== undefined) {
-				const ask = currentAsk(await ledger(cached));
-				if (ask?.pr === pullRequest) return { issue: cached, ask };
+				const issue = await github.getIssue(cached);
+				const labelled = (issue.labels ?? []).some((label) => (label?.name ?? label) === config.label);
+				if (issue.state === "open" && labelled) {
+					const ask = currentAsk(await ledger(cached));
+					if (ask?.pr === pullRequest) return { issue: cached, ask };
+				} else {
+					issueOfPull.delete(pullRequest);
+				}
 			}
 			return (await pending()).find((found) => found.ask.pr === pullRequest) ?? null;
 		},
