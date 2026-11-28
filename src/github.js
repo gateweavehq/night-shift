@@ -1,8 +1,8 @@
 // The few GitHub calls this slice needs, all through the gateway: issues and comments.
 
 const PER_PAGE = 100;
-// A guard against a server that never ends a list. Reaching it is an error, never a short list:
-// a ledger decision made on part of the comments could claim twice or queue a finished issue.
+// A guard against a server that never ends a list. A forward read errors at it; a backward read keeps
+// its newest partial answer and warns, because the caller may still find the recent save it needs.
 const MAX_PAGES = 10_000;
 
 export const RETRY_DELAYS_MS = [1000, 2000, 4000, 8000];
@@ -31,7 +31,7 @@ export async function withRetry(fn, { delays = RETRY_DELAYS_MS, sleep = wait, lo
 	}
 }
 
-export function createGithub({ gateway, repo, perPage = PER_PAGE }) {
+export function createGithub({ gateway, repo, perPage = PER_PAGE, maxPages = MAX_PAGES, log } = {}) {
 	if (!/^[\w.-]+\/[\w.-]+$/.test(String(repo))) throw new Error('repo must look like "owner/name"');
 
 	async function requestFull(method, path, body) {
@@ -53,13 +53,13 @@ export function createGithub({ gateway, repo, perPage = PER_PAGE }) {
 	async function paged(path, keyOf) {
 		const items = new Map();
 		const joiner = path.includes("?") ? "&" : "?";
-		for (let page = 1; page <= MAX_PAGES; page++) {
+		for (let page = 1; page <= maxPages; page++) {
 			const data = await request("GET", `${path}${joiner}per_page=${perPage}&page=${page}`);
 			if (!Array.isArray(data)) throw new Error(`GitHub GET ${path} did not return a list`);
 			for (const item of data) items.set(keyOf(item) ?? items.size, item);
 			if (data.length < perPage) return [...items.values()];
 		}
-		throw new Error(`GitHub GET ${path} has more than ${MAX_PAGES} pages`);
+		throw new Error(`GitHub GET ${path} has more than ${maxPages} pages`);
 	}
 
 	// The page number a Link header gives for a relation (`last`, `prev`), or null. Only the number is used: the
@@ -77,8 +77,8 @@ export function createGithub({ gateway, repo, perPage = PER_PAGE }) {
 	}
 
 	// Reads a list from its last page backwards (Link `last`, then `prev`). The newest items come first, which is where
-	// an answer is. A comment deleted between two page reads moves later items onto a page that was already read, so
-	// the worst a deletion does is show an item twice. It never hides one, which reading forwards would. Items are
+	// an answer is. A comment deleted between two page reads shifts later items toward the pages not read yet, so
+	// the worst it does is show an item twice. It never hides one, which reading forwards would. Items are
 	// de-duplicated by key and returned oldest first. `onPage(items)` sees each page as it comes and returns true to
 	// stop: the caller knows how far back it needs to go.
 	async function pagedBackwards(path, keyOf, onPage) {
@@ -92,15 +92,32 @@ export function createGithub({ gateway, repo, perPage = PER_PAGE }) {
 			page = last;
 			res = await requestFull("GET", at(page));
 		} else if (last === null) {
-			// A Link header without `last`: follow `next` to the end, and read back from there.
-			for (let reads = 0; reads < MAX_PAGES; reads++) {
+			// A Link header without `last`: follow `next` to the end, and read back from there. A proxy that drops
+			// Link altogether gets the same end from the first short or empty page.
+			let ended = false;
+			for (let reads = 0; reads < maxPages; reads++) {
+				if (!Array.isArray(res.data)) throw new Error(`GitHub GET ${path} did not return a list`);
 				const next = pageOf(res.headers, "next");
-				if (next === null || next <= page) break;
-				page = next;
+				if (next !== null && next > page) {
+					page = next;
+					res = await requestFull("GET", at(page));
+					continue;
+				}
+				if (res.data.length < perPage) {
+					ended = true;
+					break;
+				}
+				page += 1;
 				res = await requestFull("GET", at(page));
+				if (Array.isArray(res.data) && res.data.length === 0) {
+					ended = true;
+					break;
+				}
 			}
+			if (!ended) throw new Error(`GitHub GET ${path} has more than ${maxPages} pages`);
 		}
-		for (let reads = 0; reads < MAX_PAGES; reads++) {
+		let complete = false;
+		for (let reads = 0; reads < maxPages; reads++) {
 			if (!Array.isArray(res.data)) throw new Error(`GitHub GET ${path} did not return a list`);
 			// The list got shorter since the first read: the page is past the end, so the one before it is the last.
 			if (res.data.length === 0 && page > 1) {
@@ -109,12 +126,19 @@ export function createGithub({ gateway, repo, perPage = PER_PAGE }) {
 				continue;
 			}
 			for (const item of res.data) items.set(keyOf(item) ?? items.size, item);
-			if (onPage?.(res.data) === true) break;
+			if (onPage?.(res.data) === true) {
+				complete = true;
+				break;
+			}
 			const prev = pageOf(res.headers, "prev") ?? (page > 1 ? page - 1 : null);
-			if (prev === null) break;
+			if (prev === null) {
+				complete = true;
+				break;
+			}
 			page = prev;
 			res = await requestFull("GET", at(page));
 		}
+		if (!complete) log?.warn("GitHub list scan reached its page cap", { path, maxPages });
 		return [...items.values()].sort((a, b) => (a?.id ?? 0) - (b?.id ?? 0));
 	}
 
@@ -127,7 +151,10 @@ export function createGithub({ gateway, repo, perPage = PER_PAGE }) {
 		// A signed webhook body is only a hint. This read is how a claim is checked against GitHub.
 		getIssue: (number) => request("GET", `/repos/${repo}/issues/${number}`),
 		// `since` (an ISO time) lists only comments updated at or after it, so a short window is read instead of the whole thread.
-		listComments: (number, { since } = {}) => paged(`/repos/${repo}/issues/${number}/comments${since ? `?since=${encodeURIComponent(since)}` : ""}`, (c) => c?.id),
+		// The read goes backwards even without a caller stopping it: a deletion during a multi-page window can duplicate a
+		// comment, which de-duplication absorbs, but cannot move the retry's save onto a page that was already read.
+		listComments: (number, { since } = {}) =>
+			pagedBackwards(`/repos/${repo}/issues/${number}/comments${since ? `?since=${encodeURIComponent(since)}` : ""}`, (c) => c?.id),
 		// Newest page first; see pagedBackwards.
 		listCommentsBackwards: (number, onPage) => pagedBackwards(`/repos/${repo}/issues/${number}/comments`, (c) => c?.id, onPage),
 		createComment: (number, body) => request("POST", `/repos/${repo}/issues/${number}/comments`, { body }),
