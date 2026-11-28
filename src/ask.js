@@ -20,52 +20,11 @@ function inlineCodeEnd(text, start) {
 	return close === -1 ? -1 : close + marks;
 }
 
-function inlineCodeText(token) {
-	let marks = 0;
-	while (token[marks] === "`") marks++;
-	let inner = token.slice(marks, -marks);
-	if (inner.startsWith(" ") && inner.endsWith(" ") && inner.trim() !== "") inner = inner.slice(1, -1);
-	return inner;
-}
-
 function codeSpan(text) {
 	const longest = Math.max(0, ...[...String(text).matchAll(/`+/g)].map((match) => match[0].length));
 	const marks = "`".repeat(longest + 1);
 	const padding = /^[`\s]|[`\s]$/.test(text) ? " " : "";
 	return `${marks}${padding}${text}${padding}${marks}`;
-}
-
-// Shorten the machine-written list of hidden files by naming fewer of them. The count ending is never cut,
-// and a file name is either a whole inline-code span or left out.
-function shortenHiddenFileList(text, max) {
-	const phrase = "all of ";
-	const direct = "not shown: all of ";
-	const separate = text.indexOf("; all of ");
-	const at = text.startsWith(direct) ? direct.length - phrase.length : separate === -1 ? -1 : separate + 2;
-	if (at === -1) return null;
-	let pos = at + phrase.length;
-	const names = [];
-	while (text[pos] === "`") {
-		const end = inlineCodeEnd(text, pos);
-		if (end === -1) return null;
-		names.push(codeSpan(inlineCodeText(text.slice(pos, end))));
-		pos = end;
-		if (text.startsWith(", ", pos) && text[pos + 2] === "`") pos += 2;
-		else break;
-	}
-	if (names.length === 0) return null;
-	const counted = /^, and (\d+) more files\b/.exec(text.slice(pos));
-	const total = names.length + Number(counted?.[1] ?? 0);
-	const prefix = text.slice(0, at) + phrase;
-	for (let shown = names.length; shown > 0; shown--) {
-		const list = `${names.slice(0, shown).join(", ")}, and ${total - shown} more files`;
-		const candidate = prefix + list;
-		if (candidate.length <= max) return candidate;
-	}
-	const withoutNames = `${prefix}0 named files, and ${total} more files`;
-	if (withoutNames.length <= max) return withoutNames;
-	const minimal = `not shown: all of 0 named files, and ${total} more files`;
-	return minimal.length <= max ? minimal : null;
 }
 
 // Where a character cut would land inside an inline-code span, move it before that span.
@@ -86,11 +45,12 @@ function clip(text, max = 300) {
 		.replace(/\s+/g, " ")
 		.trim();
 	if (flat.length <= max) return inert(flat);
-	const shortened = flat.startsWith("not shown:") ? shortenHiddenFileList(flat, max) : null;
-	if (shortened) return inert(shortened);
 	const end = outsideInlineCode(flat, max - 3);
 	return inert(`${flat.slice(0, end).trimEnd()}...`);
 }
+
+// What a note says when only its rendered text is left, or the data names nothing. It is never read back into names.
+const NOT_REVIEWED = "not shown: part of the diff was not reviewed";
 
 // Render the reader's structured omission once. Counts stay numeric data here; no file name is ever scanned
 // out of rendered text, so punctuation in a name cannot change the count or its ending.
@@ -106,7 +66,7 @@ function renderOmission(omission, max) {
 	const all = `all of ${plural(total, "file")}`;
 	if (`not shown: ${partial}; ${all}`.length > max && partial) partial = "the remainder of one file";
 	const prefix = `not shown: ${partial ? `${partial}; ` : ""}`;
-	if (total === 0) return partial ? `not shown: ${partial}` : null;
+	if (total === 0) return partial ? `not shown: ${partial}` : NOT_REVIEWED;
 	if (total === names.length) {
 		const whole = `${prefix}all of ${names.join(", ")}`;
 		if (whole.length <= max) return whole;
@@ -121,7 +81,9 @@ function renderOmission(omission, max) {
 
 function clipReaderNotChecked(reader, max = 300) {
 	const rendered = renderOmission(reader.omission, max);
-	if (!rendered) return clip(reader.notChecked, max);
+	// A review stored before the omission was structured has only the text it rendered then. That text is not parsed
+	// back into names: it is replaced by a plain line, so a name in it cannot change a count or open a code span.
+	if (!rendered) return String(reader.notChecked ?? "").startsWith("not shown:") ? NOT_REVIEWED : clip(reader.notChecked, max);
 	const modelNote = reader.omission.modelNote;
 	if (!modelNote) return inert(rendered);
 	const room = max - rendered.length - 1;
@@ -144,9 +106,24 @@ function ranLine(run, entries) {
 	return `Ran: ${command ? `\`${command}\`` : "the repository's tests"}, ${source.passed === false ? "red" : "green"}${took} (attempt ${attempt}${rolledBack}).`;
 }
 
+// The read the pull request shows, from the ledger. Only reviews of the attempt that opened this pull request count: a
+// review of an earlier, rolled-back attempt says nothing about this diff. After a fix round the second read can fail:
+// its entry then has no findings, and the pull request keeps the first read. The ask keeps it too, with its cut-diff
+// note, or the owner is not told that part of the diff was never reviewed. With no read to show, the result has no
+// findings and the ask says so.
+function shownReview(entries, pullRequest) {
+	const reviews = entries.filter((entry) => entry.step === "review");
+	const opened = entries.findLast((entry) => entry.step === "pull-request" && entry.number === pullRequest);
+	const attempt = opened ? opened.attempt : reviews.at(-1)?.attempt;
+	const ofAttempt = reviews.filter((entry) => entry.attempt === attempt);
+	const first = ofAttempt.findLast((entry) => entry.readFailed !== true);
+	if (!first) return undefined;
+	return ofAttempt.at(-1).readFailed === true ? { ...first, finalReadFailed: true } : first;
+}
+
 function readerLines(reader) {
 	if (!reader || !Array.isArray(reader.findings)) {
-		return ["The second reader's findings are in the pull request description. This is not an approval."];
+		return ["No second read of this version succeeded or is recorded, so no second model reviewed it. This is not an approval."];
 	}
 	const findings = reader.findings;
 	const lines = [];
@@ -168,6 +145,9 @@ function readerLines(reader) {
 		if (findings.length > MAX_FINDINGS_SHOWN) {
 			lines.push(`...and ${findings.length - MAX_FINDINGS_SHOWN} more in the pull request description.`);
 		}
+	}
+	if (reader.finalReadFailed) {
+		lines.push("The second reader could not read the version after the fix round, so the findings above are about the first version.");
 	}
 	if (reader.notChecked) lines.push(`Not checked: ${clipReaderNotChecked(reader)}`);
 	return lines;
@@ -281,7 +261,7 @@ export function createAskAndMerge({ gateway, config, log, journal, github, pulls
 			stats,
 			run,
 			entries,
-			reader: reader ?? entries.findLast((entry) => entry.step === "review"),
+			reader: reader ?? shownReview(entries, prNumber),
 		});
 
 		// The ask goes out before its record, so a crash between the two never leaves the owner
