@@ -3,7 +3,7 @@
 // Run it as `night-shift setup --repo OWNER/NAME --owner-login LOGIN ...` or `node src/setup.js ...`.
 
 import { randomBytes as nodeRandomBytes } from "node:crypto";
-import { chmod as nodeChmod, mkdir as nodeMkdir, writeFile as nodeWriteFile } from "node:fs/promises";
+import { chmod as nodeChmod, mkdir as nodeMkdir, readFile as nodeReadFile, writeFile as nodeWriteFile } from "node:fs/promises";
 import { homedir as nodeHomedir } from "node:os";
 import { realpathSync } from "node:fs";
 import { dirname, resolve } from "node:path";
@@ -25,6 +25,7 @@ const OPTIONS = {
 	"--coder-kind": "coderKind",
 	"--coder-model": "coderModel",
 	"--coder-family": "coderFamily",
+	"--coder-base-url": "coderBaseUrl",
 	"--reader-model": "readerModel",
 	"--reader-family": "readerFamily",
 	"--url": "url",
@@ -51,11 +52,38 @@ function buildConfig(options) {
 		agentLogin: options.agentLogin ?? options.ownerLogin,
 		ownerLogin: options.ownerLogin,
 	};
-	if (options.coderModel) {
-		config.coder = { kind: options.coderKind ?? "claude-code", model: options.coderModel, family: options.coderFamily ?? "anthropic" };
+	let coderBaseUrl;
+	if (options.coderBaseUrl !== undefined) {
+		try {
+			coderBaseUrl = new URL(options.coderBaseUrl);
+		} catch {
+			throw new Error("setup: --coder-base-url must be an https:// URL");
+		}
+		if (coderBaseUrl.protocol !== "https:") throw new Error("setup: --coder-base-url must be an https:// URL");
+		coderBaseUrl = options.coderBaseUrl.trim();
+	}
+	if (options.coderModel || coderBaseUrl) {
+		config.coder = {
+			kind: options.coderKind ?? "claude-code",
+			...(options.coderModel ? { model: options.coderModel } : {}),
+			family: options.coderFamily ?? "anthropic",
+			...(coderBaseUrl ? { baseUrl: coderBaseUrl } : {}),
+		};
 	}
 	if (options.readerModel) config.reader = { model: options.readerModel, family: options.readerFamily ?? "openai" };
 	return config;
+}
+
+const plainObject = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
+
+// Fields setup has no argument for stay as they are. For object fields such as coder and reader,
+// one level is merged so a new model does not remove a pinned base URL.
+function mergeConfig(existing, fresh) {
+	const merged = { ...existing, ...fresh };
+	for (const key of new Set([...Object.keys(existing), ...Object.keys(fresh)])) {
+		if (plainObject(existing[key]) && plainObject(fresh[key])) merged[key] = { ...existing[key], ...fresh[key] };
+	}
+	return merged;
 }
 
 const BIN = fileURLToPath(new URL("../bin/night-shift.js", import.meta.url));
@@ -84,7 +112,7 @@ export function secretPipe(secretPath, sprite = "<sprite>") {
  * @param {object} [deps]
  * @param {(file: string, args: string[]) => Promise<{code: number, stdout: string, stderr: string}>} [deps.run] runs sprite-env
  * @param {(size: number) => Buffer} [deps.randomBytes]
- * @param {{mkdir: Function, writeFile: Function, chmod: Function}} [deps.fs]
+ * @param {{mkdir: Function, writeFile: Function, chmod: Function, readFile: Function}} [deps.fs]
  * @param {{write: (text: string) => void}} [deps.stdout]
  * @param {string} [deps.bin] the command the service runs
  * @param {Function|null} [deps.sandboxSetup] the sandbox's one-time work with sudo (`setupSandbox` from src/sandbox.js); it
@@ -97,14 +125,14 @@ export async function setup(
 		homedir = nodeHomedir,
 		run = defaultRun,
 		randomBytes = nodeRandomBytes,
-		fs = { mkdir: nodeMkdir, writeFile: nodeWriteFile, chmod: nodeChmod },
+		fs = { mkdir: nodeMkdir, writeFile: nodeWriteFile, chmod: nodeChmod, readFile: nodeReadFile },
 		stdout = process.stdout,
 		bin = BIN,
 		platform = process.platform,
 		sandboxSetup = platform === "linux" ? setupSandbox : null,
 	} = {},
 ) {
-	const config = buildConfig(options);
+	const freshConfig = buildConfig(options);
 	// Absolute, resolved here: setup runs on the Sprite, and the command it prints runs there too, from
 	// another working directory.
 	const paths = configPaths({ env, homedir });
@@ -123,6 +151,14 @@ export async function setup(
 		newSecret = false;
 	}
 	await fs.chmod(secretPath, 0o600);
+	let existing = {};
+	try {
+		const parsed = JSON.parse(await fs.readFile(configPath, "utf8"));
+		if (plainObject(parsed)) existing = parsed;
+	} catch {
+		// No readable or valid earlier config: setup writes a fresh one, as before.
+	}
+	const config = mergeConfig(existing, freshConfig);
 	await fs.writeFile(configPath, `${JSON.stringify(config, null, "\t")}\n`, { mode: 0o600 });
 
 	const created = await run("sprite-env", [
@@ -182,6 +218,7 @@ const USAGE = `usage: night-shift setup --repo OWNER/NAME --owner-login LOGIN [o
   --label NAME           the issue label that wakes Night Shift (default night-shift)
   --agent-login LOGIN    the login the agent posts as (default: the owner's)
   --coder-kind KIND --coder-model MODEL --coder-family FAMILY
+  --coder-base-url URL     pin the coder model endpoint (must be https)
   --reader-model MODEL --reader-family FAMILY
   --url URL              the Sprite's public URL, for the webhook address
 `;

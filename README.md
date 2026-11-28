@@ -193,7 +193,8 @@ node bin/night-shift.js setup --repo OWNER/REPO --owner-login YOUR_LOGIN --url h
 
 `--coder-model` and `--reader-model` are required: without them the config has no model families, and
 `serve` refuses to start. The two must be of different families. The families default to `anthropic` for
-the coder and `openai` for the reader; set `--coder-family` and `--reader-family` for other models.
+the coder and `openai` for the reader; set `--coder-family` and `--reader-family` for other models. Use
+`--coder-base-url https://…` to pin the coder's model endpoint; a repeat setup keeps it and other unflagged fields.
 
 ### 4. `doctor`
 

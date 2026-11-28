@@ -77,6 +77,50 @@ test("a second setup keeps the secret and tolerates an existing service", async 
 	});
 });
 
+test("a repeat setup keeps fields it was not given, including a pinned coder base and limits", async () => {
+	await inTemp(async (dir) => {
+		const env = { NIGHT_SHIFT_CONFIG: join(dir, "config.json") };
+		const first = { ...options, coderModel: "model-a", readerModel: "model-b" };
+		await setup(first, { env, run: ok, sandboxSetup: null, stdout: sink() });
+		const file = join(dir, "config.json");
+		const existing = JSON.parse(readFileSync(file, "utf8"));
+		existing.coder.baseUrl = "https://models.example.com/v1";
+		existing.reader.extra = "kept";
+		existing.limits = { maxAttempts: 4, coderMinutes: 20 };
+		existing.unflagged = { nested: true };
+		writeFileSync(file, JSON.stringify(existing));
+
+		await setup(first, { env, run: ok, sandboxSetup: null, stdout: sink() });
+		let config = JSON.parse(readFileSync(file, "utf8"));
+		assert.equal(config.coder.baseUrl, "https://models.example.com/v1");
+		assert.equal(config.coder.model, "model-a");
+		assert.equal(config.reader.extra, "kept");
+		assert.deepEqual(config.limits, { maxAttempts: 4, coderMinutes: 20 });
+		assert.deepEqual(config.unflagged, { nested: true });
+
+		await setup({ ...first, coderBaseUrl: "https://pinned.example.com/v1" }, { env, run: ok, sandboxSetup: null, stdout: sink() });
+		config = JSON.parse(readFileSync(file, "utf8"));
+		assert.equal(config.coder.baseUrl, "https://pinned.example.com/v1");
+	});
+});
+
+test("the coder base URL flag writes an https pin and refuses another value", async () => {
+	await inTemp(async (dir) => {
+		const args = parseSetupArgs([
+			"--repo", "acme/widgets",
+			"--owner-login", "owner",
+			"--coder-model", "model-a",
+			"--coder-base-url", "https://models.example.com/v1",
+		]);
+		await setup(args, { env: { NIGHT_SHIFT_CONFIG: join(dir, "config.json") }, run: ok, sandboxSetup: null, stdout: sink() });
+		assert.equal(JSON.parse(readFileSync(join(dir, "config.json"), "utf8")).coder.baseUrl, "https://models.example.com/v1");
+	});
+	await assert.rejects(
+		setup({ ...options, coderModel: "model-a", coderBaseUrl: "http://models.example.com" }, { stdout: sink(), sandboxSetup: null }),
+		/coder-base-url.*https/,
+	);
+});
+
 test("another service failure is an error", async () => {
 	await inTemp(async (dir) => {
 		const boom = async () => ({ code: 2, stdout: "", stderr: "boom" });
