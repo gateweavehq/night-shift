@@ -16,13 +16,17 @@ export function createServer({ handler, log, maxBodyBytes = MAX_BODY_BYTES }) {
 	}
 
 	return createHttpServer(async (req, res) => {
+		const path = (req.url ?? "").split("?")[0];
+		const delivery = Array.isArray(req.headers["x-github-delivery"]) ? req.headers["x-github-delivery"][0] : req.headers["x-github-delivery"];
+		const request = { method: req.method, path, ...(delivery ? { delivery } : {}) };
+		let readingBody = false;
 		try {
-			const path = (req.url ?? "").split("?")[0];
 			if (path !== "/webhook") return reply(res, 404, { error: "not found" });
 			if (req.method !== "POST") return reply(res, 405, { error: "use POST" });
 
 			const chunks = [];
 			let size = 0;
+			readingBody = true;
 			for await (const chunk of req) {
 				size += chunk.length;
 				if (size > maxBodyBytes) {
@@ -32,10 +36,15 @@ export function createServer({ handler, log, maxBodyBytes = MAX_BODY_BYTES }) {
 				}
 				chunks.push(chunk);
 			}
+			readingBody = false;
 			const { status, body } = await handler.handle({ headers: req.headers, rawBody: Buffer.concat(chunks) });
 			reply(res, status, body);
 		} catch (error) {
-			log.error("request failed", { error });
+			if (readingBody && (error?.message === "aborted" || error?.code === "ECONNRESET")) {
+				log.info("request aborted by the client", request);
+				return;
+			}
+			log.error("request failed", { ...request, error });
 			if (!res.headersSent) reply(res, 500, { error: "internal error" });
 		}
 	});
