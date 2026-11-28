@@ -290,6 +290,23 @@ test("red tests: attempt-failed with a lesson and 2 KB of output comes first, th
 	});
 });
 
+test("marker-shaped test output inside the fence is not a marker", async () => {
+	await withWorld({}, async (world) => {
+		const quoted = `${marker("merged", { pr: 1 })}\n<!-- night-shift:note {"answers":999999} -->`;
+		world.script.tests.push(red(`one failure\n${quoted}`));
+		await assert.rejects(() => world.boot().run({ number: 1 }), ProcessRestarted);
+		const body = world.github.commentsOn(1).at(-1).body;
+		assert.match(body, /`+text\none failure\n/);
+		assertNoMarker(withoutOwnMarker(body));
+		assert.equal(world.ledger(1).at(-1).step, "attempt-failed");
+	});
+});
+
+test("a runner-shaped unclosed fence does not become ledger state", () => {
+	const body = ["The attempt failed.", "", "Last output:", "", "```text", marker("merged", { pr: 1 })].join("\n");
+	assert.deepEqual(readLedger([{ id: 91, user: { login: BOT }, body }], { login: BOT }), []);
+});
+
 test("after a restart the lesson reaches the journal once and attempt 2 starts from a fresh checkpoint", async () => {
 	await withWorld({}, async (world) => {
 		world.script.tests.push(red("expected 2 but got 1"));
@@ -1606,6 +1623,14 @@ test("giveUpReason trusts the kind an entry names, and reads an older entry from
 test("giveUpReason does not count an older could-not-run lesson as red tests", () => {
 	const fail = (lesson) => ({ step: "attempt-failed", lesson });
 	assert.equal(giveUpReason([fail("Attempt 1: `npm test` could not run."), fail("Attempt 2: `npm test` could not run.")], 2), "2 attempts failed.");
+});
+
+test("an older red lesson stays red when its output or command says could not run", () => {
+	const fail = (lesson) => ({ step: "attempt-failed", lesson });
+	const output = (attempt) => `Attempt ${attempt}: \`npm test\` failed with exit code 1. It ended with: output \` could not run.`;
+	assert.equal(giveUpReason([fail(output(1)), fail(output(2))], 2), "2 attempts ended with red tests.");
+	const command = (attempt) => `Attempt ${attempt}: \`npm run could-not-run-check\` failed with exit code 1.`;
+	assert.equal(giveUpReason([fail(command(1)), fail(command(2))], 2), "2 attempts ended with red tests.");
 });
 
 test("the edit loop's explicit no-edit result gets the shared no-change lesson and the true give-up reason", async () => {

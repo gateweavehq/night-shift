@@ -3,6 +3,7 @@
 
 import { randomBytes } from "node:crypto";
 import { withRetry } from "./github.js";
+import { outsideFences } from "./markdown.js";
 
 export const STEPS = [
 	"claimed",
@@ -46,7 +47,7 @@ export function marker(step, data = {}) {
 
 function parseMarker(body) {
 	if (typeof body !== "string") return null;
-	const lines = body.trimEnd().split(/\r?\n/);
+	const lines = outsideFences(body).trimEnd().split(/\r?\n/);
 	const last = lines[lines.length - 1].trim();
 	if (!last.startsWith(PREFIX) || !last.endsWith(SUFFIX)) return null;
 	try {

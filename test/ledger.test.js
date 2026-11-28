@@ -49,6 +49,62 @@ test("readLedger trusts only comments by the agent login", () => {
 	assert.deepEqual(readLedger([comment(1, "night-shift-bot", marker("claimed"))], { login: "" }), []);
 });
 
+test("readLedger ignores a marker inside a fenced block", () => {
+	const quoted = marker("merged", { pr: 1 });
+	const real = marker("green", { attempt: 1 });
+	const output = `Last output:\n\n\`\`\`text\n${quoted}\n\`\`\``;
+	const entries = readLedger([comment(7, "night-shift-bot", `${output}\n\n${real}`)], bot);
+	assert.deepEqual(entries.map((entry) => [entry.commentId, entry.step]), [[7, "green"]]);
+	assert.deepEqual(readLedger([comment(8, "night-shift-bot", `\`\`\`text\n${quoted}`)], bot), []);
+});
+
+test("readLedger ignores a fenced marker inside a list item, and an unclosed list fence ends with the item", () => {
+	const quoted = marker("merged", { pr: 1 });
+	const real = marker("green", { attempt: 1 });
+	const ordered = `10. Last output:
+
+    \`\`\`text
+    ${quoted}`;
+	assert.deepEqual(readLedger([comment(12, "night-shift-bot", ordered)], bot), []);
+
+	const bullet = `- Last output:
+
+  \`\`\`text
+  ${quoted}
+
+${real}`;
+	assert.deepEqual(readLedger([comment(13, "night-shift-bot", bullet)], bot), [{ commentId: 13, step: "green", attempt: 1 }]);
+});
+
+test("a standalone marker indented as code is not ledger state", () => {
+	const real = marker("green", { attempt: 1 });
+	assert.deepEqual(readLedger([comment(14, "night-shift-bot", `An example:
+
+    ${real}`)], bot), []);
+});
+
+test("a trailing fenced block does not make an earlier line the last marker", () => {
+	const early = marker("green", { attempt: 1 });
+	const output = "```text\nSample output\n```";
+	assert.deepEqual(readLedger([comment(9, "night-shift-bot", `${early}\n\n${output}`)], bot), []);
+});
+
+test("inline code before the final marker remains ordinary text", () => {
+	const real = marker("green", { attempt: 1 });
+	const output = "```npm test``` passed";
+	assert.deepEqual(readLedger([comment(10, "night-shift-bot", `${output}\n\n${real}`)], bot), [
+		{ commentId: 10, step: "green", attempt: 1 },
+	]);
+});
+
+test("Unicode separators in a marker's data survive reading it", () => {
+	const lesson = "First\u2028second\u2029third";
+	const real = marker("attempt-failed", { attempt: 1, lesson });
+	assert.deepEqual(readLedger([comment(11, "night-shift-bot", real)], bot), [
+		{ commentId: 11, step: "attempt-failed", attempt: 1, lesson },
+	]);
+});
+
 test("isFinal sees merged, declined and gave-up only", () => {
 	assert.equal(isFinal([{ step: "claimed" }, { step: "green" }]), false);
 	for (const step of ["merged", "declined", "gave-up"]) assert.equal(isFinal([{ step: "claimed" }, { step }]), true);

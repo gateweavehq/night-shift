@@ -19,7 +19,25 @@ Night Shift is a personal coding agent that sleeps on a [Fly.io Sprite](https://
 you label a GitHub issue, and turns it into a tested pull request. It asks you once, and merges only on
 your `/merge`.
 
-Demo video: coming with the submission.
+Built for Fly.io's Hacksgiving 2026. Plain JavaScript for Node 22 or later, no npm dependencies.
+
+## Demo
+
+https://github.com/user-attachments/assets/c17b745d-cdf6-4b5e-b2a1-c46bc882ae18
+
+A real run on 27 November 2026 against [xgame92/night-shift-demo](https://github.com/xgame92/night-shift-demo), with
+nothing staged:
+
+- [Issue #12](https://github.com/xgame92/night-shift-demo/issues/12) asked for digits to stay in slugs. From the label
+  to a tested pull request took 33 s, and to the question 36 s: the coder ran for 11 s and the tests for 1.1 s. The
+  second reader listed no problems, and the pull request merged 5 s after the `/merge` comment from the owner's account.
+- [Issue #13](https://github.com/xgame92/night-shift-demo/issues/13) asked for slugs of exactly `maxLength`
+  characters, which the repository's own tests forbid, and said not to change the tests. The coder changed nothing in
+  either attempt and said why. Night Shift restored the checkpoint after each attempt (the next checkpoint came 15 s
+  after the failure, the Sprite's restore and restart included), gave up after 46 s and wrote down what it learned
+  instead of opening a pull request.
+
+## What it does
 
 ```mermaid
 flowchart TD
@@ -36,10 +54,6 @@ flowchart TD
     J -->|"/merge"| K["Squash-merge the head you were shown"]
     J -->|"/close"| L["Close, delete the branch, record the lesson"]
 ```
-
-Built for Fly.io's Hacksgiving 2026. Plain JavaScript for Node 22 or later, no npm dependencies.
-
-## What it does
 
 1. You label an issue. GitHub's signed webhook wakes the Sprite. Night Shift checks the signature, then
    reads the issue again on GitHub before it claims it.
@@ -177,9 +191,12 @@ node bin/night-shift.js setup --repo OWNER/REPO --owner-login YOUR_LOGIN --url h
   Make the Sprite's URL public: GitHub cannot send a Sprites token, so the signature check is the
   gate. The command subscribes the webhook to the `issues` and `issue_comment` events.
 
-`--coder-model` and `--reader-model` are required: without them the config has no model families, and
-`serve` refuses to start. The two must be of different families. The families default to `anthropic` for
-the coder and `openai` for the reader; set `--coder-family` and `--reader-family` for other models.
+On the first setup, pass `--coder-model` and `--reader-model`. The models must be of different families.
+The defaults are `anthropic` for the coder and `openai` for the reader. Repeat setup keeps saved
+settings. When you change a model's provider, also set its family. Set `--coder-kind` if you switch
+coder binaries.
+Use `--coder-base-url https://…` to pin the coder's model endpoint. Supply it again when you change
+coder kind. To clear the pin by hand, remove `coder.baseUrl` from `config.json`.
 
 ### 4. `doctor`
 
