@@ -150,18 +150,20 @@ export async function commitAndOpenPullRequest({ gateway, repo, issueNumber, bas
 		if (ref.status !== 201 && ref.status !== 200) throw new CommitError(`GitHub POST /git/refs failed with status ${ref.status}${describe(ref, redact)}`, { status: ref.status });
 	} else {
 		const head = await github("GET", `/git/commits/${existingHead}`);
-		if (head?.tree?.sha === tree.sha) {
-			// The same work is already on the branch: nothing to move.
+		// The work may have restarted from a newer base than the branch's first try. Reuse the head
+		// only when it already contains that base; an identical tree alone does not record the move.
+		const comparison = existingHead === baseSha
+			? { status: "identical" }
+			: await github("GET", `/compare/${baseSha}...${existingHead}`);
+		let parents = [existingHead];
+		if (comparison?.status === "behind") parents = [baseSha];
+		else if (comparison?.status === "diverged") parents = [existingHead, baseSha];
+		if (head?.tree?.sha === tree.sha && (comparison?.status === "ahead" || comparison?.status === "identical")) {
+			// The same work is already on the branch, and its ancestry already contains this base.
 			commitSha = existingHead;
 		} else {
-			// The work may have restarted from a newer base than the branch's first try. Keep both sides in the
-			// ancestry when they diverged; when one already contains the other, the containing side is enough.
-			let parents = [existingHead];
-			if (existingHead !== baseSha) {
-				const comparison = await github("GET", `/compare/${baseSha}...${existingHead}`);
-				if (comparison?.status === "behind") parents = [baseSha];
-				else if (comparison?.status === "diverged") parents = [existingHead, baseSha];
-			}
+			// Keep both sides in the ancestry when they diverged; when one already contains the other,
+			// the containing side is enough.
 			// The first parent is the head this run recorded whenever it is not already behind the base, so the update
 			// is a fast-forward while that head is current.
 			const commit = await github("POST", "/git/commits", {

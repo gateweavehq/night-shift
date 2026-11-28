@@ -148,6 +148,15 @@ test("a branch that already holds the same work is left where it is", async () =
 	assert.equal(gateway.calls.filter((call) => call.path.endsWith("/git/ref/heads/night-shift/issue-5")).length, 1, "no update, so no second read");
 });
 
+test("the same tree from a newer diverged base is committed on both ancestries", async () => {
+	const gateway = fakeGithub({ refHead: "old-head", headTree: "new-tree", pulls: [ourPull()], compareStatus: "diverged" });
+	const result = await commitAndOpenPullRequest(input(gateway, { ownedCommits: ["old-head"], baseTree: "new-base-tree" }));
+	const commit = gateway.calls.find((call) => call.method === "POST" && call.path.endsWith("/git/commits"));
+	assert.deepEqual(commit.body.parents, ["old-head", "base-sha"]);
+	assert.equal(result.commitSha, "new-commit");
+	assert.equal(gateway.calls.some((call) => call.method === "PATCH" && call.path.includes("/git/refs/")), true);
+});
+
 test("a branch whose head this run did not make is refused and left alone, whatever its parent is", async () => {
 	// The fake's head commit has the base as its parent: a shared parent proves nothing.
 	for (const ownedCommits of [undefined, [], ["some-other-commit"]]) {
