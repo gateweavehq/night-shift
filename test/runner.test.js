@@ -865,6 +865,12 @@ test("a command that started is recorded whatever ended it, and one that never s
 		assert.equal(await world.journal().testCommand(), "npm test");
 	});
 	await withWorld({}, async (world) => {
+		world.script.tests.push({ exitCode: null, timedOut: false, started: true, signal: null, output: "" });
+		await assert.rejects(() => world.boot().run({ number: 1 }), ProcessRestarted);
+		assert.match(world.ledger(1).at(-1).lesson, /ended without an exit code/);
+		assert.doesNotMatch(world.ledger(1).at(-1).lesson, /exit code 1/);
+	});
+	await withWorld({}, async (world) => {
 		world.script.tests.push({ exitCode: null, timedOut: false, started: false, output: "could not start the tests: spawn failed" });
 		await assert.rejects(() => world.boot().run({ number: 1 }), ProcessRestarted);
 		assert.equal(world.ledger(1).at(-1).testCommand, undefined);
