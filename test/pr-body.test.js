@@ -48,6 +48,22 @@ test("the findings are ranked, with their evidence and fix, and what was not che
 	assert.match(renderPullRequestBody({ summary: "s", files, run, reader: { findings: [], notChecked: "" } }), /listed no problems/);
 });
 
+test("finding numbers follow display order, however the reader ranked them", () => {
+	const filler = Array.from({ length: 7 }, (_, index) => ({ rank: index + 1, severity: "nit", claim: `filler ${index + 1}` }));
+	const weird = [
+		...filler,
+		{ rank: -1, severity: "blocking", claim: "negative first.", evidence: "negative evidence", fix: "negative fix" },
+		{ rank: 0, severity: "should-fix", claim: "zero next.", evidence: "zero evidence", fix: "zero fix" },
+		{ rank: 1_000_000_000, severity: "nit", claim: "oversized last.", evidence: "oversized evidence", fix: "oversized fix" },
+	];
+	const body = renderPullRequestBody({ summary: "s", files, run, reader: { findings: weird, notChecked: "" } });
+	assert.match(body, /8\. \*\*blocking\*\*: negative first\./);
+	assert.match(body, /9\. \*\*should-fix\*\*: zero next\./);
+	assert.match(body, /10\. \*\*nit\*\*: oversized last\./);
+	assert.doesNotMatch(body, /(?:^-|\n)(?:-1|0|1000000000)\. /);
+	assert.match(body, /10\. \*\*nit\*\*: oversized last\.\n    - Evidence: oversized evidence\n    - Suggested fix: oversized fix/);
+});
+
 test("no text in the body says approve or LGTM, even when a finding does", () => {
 	const dirty = {
 		findings: [{ rank: 1, severity: "nit", file: "a.js", line: 1, claim: "LGTM, I approve", evidence: "It looks good", fix: "Ready to merge" }],

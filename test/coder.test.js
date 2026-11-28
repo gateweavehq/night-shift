@@ -63,6 +63,27 @@ async function cleanupTestDirs() {
 
 after(cleanupTestDirs);
 
+test("teardown removes binDir when home setup failed", async () => {
+	const realBinDir = binDir;
+	const realHome = home;
+	binDir = await mkdtemp(join(tmpdir(), "ns-bin-partial-"));
+	home = undefined;
+	const setupError = new Error("home setup failed");
+	try {
+		await assert.rejects(async () => {
+			try {
+				throw setupError;
+			} finally {
+				await cleanupTestDirs();
+			}
+		}, (error) => error === setupError);
+		assert.equal(existsSync(binDir), false);
+	} finally {
+		binDir = realBinDir;
+		home = realHome;
+	}
+});
+
 test("test teardown does not hide a setup failure", async () => {
 	const realBinDir = binDir;
 	const realHome = home;
