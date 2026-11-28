@@ -19,24 +19,6 @@ Night Shift is a personal coding agent that sleeps on a [Fly.io Sprite](https://
 you label a GitHub issue, and turns it into a tested pull request. It asks you once, and merges only on
 your `/merge`.
 
-[Watch the demo](#demo): one real run on a Sprite, from the label to the merge, and an issue it would not fake.
-
-```mermaid
-flowchart TD
-    A["You label an issue"] --> B["Signed webhook to the Sprite's public URL"]
-    B --> C["Claim: the issue is read again on GitHub"]
-    C --> D["Checkpoint"]
-    D --> E["Coder makes the change"]
-    E --> F{"Tests pass?"}
-    F -->|no| G["Record the lesson, then restore the checkpoint"]
-    G -->|try again| D
-    F -->|yes| H["Second reader lists problems"]
-    H --> I["Pull request"]
-    I --> J["Ask you once"]
-    J -->|"/merge"| K["Squash-merge the head you were shown"]
-    J -->|"/close"| L["Close, delete the branch, record the lesson"]
-```
-
 Built for Fly.io's Hacksgiving 2026. Plain JavaScript for Node 22 or later, no npm dependencies.
 
 ## Demo
@@ -56,6 +38,22 @@ nothing staged:
   instead of opening a pull request.
 
 ## What it does
+
+```mermaid
+flowchart TD
+    A["You label an issue"] --> B["Signed webhook to the Sprite's public URL"]
+    B --> C["Claim: the issue is read again on GitHub"]
+    C --> D["Checkpoint"]
+    D --> E["Coder makes the change"]
+    E --> F{"Tests pass?"}
+    F -->|no| G["Record the lesson, then restore the checkpoint"]
+    G -->|try again| D
+    F -->|yes| H["Second reader lists problems"]
+    H --> I["Pull request"]
+    I --> J["Ask you once"]
+    J -->|"/merge"| K["Squash-merge the head you were shown"]
+    J -->|"/close"| L["Close, delete the branch, record the lesson"]
+```
 
 1. You label an issue. GitHub's signed webhook wakes the Sprite. Night Shift checks the signature, then
    reads the issue again on GitHub before it claims it.
