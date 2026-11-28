@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createAskAndMerge, renderAsk } from "../src/ask.js";
 import { readLedger } from "../src/ledger.js";
-import { createReader, cutDiff } from "../src/reader.js";
+import { createReader } from "../src/reader.js";
 import { createModelClient } from "../src/models.js";
 import { chatReply, createScriptedGateway } from "./fakes/scripted-gateway.js";
 import { SHA, commentEvent, world } from "./fakes/ask-world.js";
@@ -171,6 +171,45 @@ test("the ask takes what ran and the review from the ledger when the caller give
 	const text = gateway.commentsOn(7)[0].body;
 	assert.match(text, /Ran: `npm test`, green \(attempt 2; 1 earlier attempt failed and was rolled back\)/);
 	assert.match(text, /listed no findings\. This is not an approval/);
+});
+
+const ledgerStep = (gateway, entry) => gateway.comment(5, "owner", `x\n\n<!-- night-shift:v1 ${JSON.stringify(entry)} -->`);
+
+test("a review of an earlier, rolled-back attempt is never shown for the pull request of a later one", async () => {
+	const { gateway, build } = world();
+	const old = { step: "review", attempt: 1, round: 1, findings: [{ rank: 1, severity: "blocking", claim: "Old attempt finding." }], notChecked: "old note" };
+	ledgerStep(gateway, old);
+	ledgerStep(gateway, { step: "attempt-failed", attempt: 1 });
+	ledgerStep(gateway, { step: "green", attempt: 2, command: "npm test", passed: true });
+	ledgerStep(gateway, { step: "pull-request", attempt: 2, number: 7 });
+	await build().afterPullRequest({ issue: 5, pullRequest: 7, headSha: SHA });
+	const body = gateway.commentsOn(7)[0].body;
+	assert.equal(body.includes("Old attempt finding"), false, body);
+	assert.equal(body.includes("old note"), false, body);
+	assert.match(body, /No second read of this version succeeded or is recorded, so no second model reviewed it\. This is not an approval\./);
+});
+
+test("a review of the attempt that opened the pull request is shown, whatever came before it", async () => {
+	const { gateway, build } = world();
+	ledgerStep(gateway, { step: "review", attempt: 1, round: 1, findings: [{ rank: 1, severity: "blocking", claim: "Old attempt finding." }], notChecked: "" });
+	ledgerStep(gateway, { step: "attempt-failed", attempt: 1 });
+	ledgerStep(gateway, { step: "review", attempt: 2, round: 1, findings: [{ rank: 1, severity: "nit", claim: "Current finding." }], notChecked: "" });
+	ledgerStep(gateway, { step: "pull-request", attempt: 2, number: 7 });
+	await build().afterPullRequest({ issue: 5, pullRequest: 7, headSha: SHA });
+	const body = gateway.commentsOn(7)[0].body;
+	assert.match(body, /1\. nit: Current finding\./);
+	assert.equal(body.includes("Old attempt finding"), false, body);
+});
+
+test("a failed read with no first read, or no read at all, is said plainly and is not a list of findings", async () => {
+	for (const entries of [[{ step: "review", attempt: 1, round: 2, readFailed: true }], []]) {
+		const { gateway, build } = world();
+		for (const entry of entries) ledgerStep(gateway, entry);
+		await build().afterPullRequest({ issue: 5, pullRequest: 7, headSha: SHA });
+		const body = gateway.commentsOn(7)[0].body;
+		assert.match(body, /No second read of this version succeeded or is recorded, so no second model reviewed it\. This is not an approval\./);
+		assert.equal(body.includes("findings are in the pull request description"), false, body);
+	}
 });
 
 // The note line of an ask, without the word joiners that keep "@@" from being read as a mention.

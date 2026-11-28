@@ -106,19 +106,24 @@ function ranLine(run, entries) {
 	return `Ran: ${command ? `\`${command}\`` : "the repository's tests"}, ${source.passed === false ? "red" : "green"}${took} (attempt ${attempt}${rolledBack}).`;
 }
 
-// The read the pull request shows, from the ledger. After a fix round the second read can fail: its entry then has
-// no findings, and the pull request keeps the first read. The ask must keep it too, with its cut-diff note, or the
-// owner is not told that part of the diff was never reviewed.
-function shownReview(entries) {
-	const last = entries.findLast((entry) => entry.step === "review");
-	if (last?.readFailed !== true) return last;
-	const first = entries.findLast((entry) => entry.step === "review" && entry.attempt === last.attempt && entry.readFailed !== true);
-	return first ? { ...first, finalReadFailed: true } : last;
+// The read the pull request shows, from the ledger. Only reviews of the attempt that opened this pull request count: a
+// review of an earlier, rolled-back attempt says nothing about this diff. After a fix round the second read can fail:
+// its entry then has no findings, and the pull request keeps the first read. The ask keeps it too, with its cut-diff
+// note, or the owner is not told that part of the diff was never reviewed. With no read to show, the result has no
+// findings and the ask says so.
+function shownReview(entries, pullRequest) {
+	const reviews = entries.filter((entry) => entry.step === "review");
+	const opened = entries.findLast((entry) => entry.step === "pull-request" && entry.number === pullRequest);
+	const attempt = opened ? opened.attempt : reviews.at(-1)?.attempt;
+	const ofAttempt = reviews.filter((entry) => entry.attempt === attempt);
+	const first = ofAttempt.findLast((entry) => entry.readFailed !== true);
+	if (!first) return undefined;
+	return ofAttempt.at(-1).readFailed === true ? { ...first, finalReadFailed: true } : first;
 }
 
 function readerLines(reader) {
 	if (!reader || !Array.isArray(reader.findings)) {
-		return ["The second reader's findings are in the pull request description. This is not an approval."];
+		return ["No second read of this version succeeded or is recorded, so no second model reviewed it. This is not an approval."];
 	}
 	const findings = reader.findings;
 	const lines = [];
@@ -256,7 +261,7 @@ export function createAskAndMerge({ gateway, config, log, journal, github, pulls
 			stats,
 			run,
 			entries,
-			reader: reader ?? shownReview(entries),
+			reader: reader ?? shownReview(entries, prNumber),
 		});
 
 		// The ask goes out before its record, so a crash between the two never leaves the owner
