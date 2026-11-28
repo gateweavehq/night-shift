@@ -221,6 +221,19 @@ test("a signed issues.labeled webhook ends in an open pull request and one ask, 
 	});
 });
 
+test("a /merge whose webhook never arrives is merged by the next periodic scan", async () => {
+	await withService({ deps: { scanIntervalMs: 80 } }, async (t) => {
+		t.issue(1);
+		await t.label(1);
+		await until(() => t.steps(1).includes("asked"), "the ask");
+		const pull = t.github.state.pulls[0];
+		// The command exists on GitHub, but no issue_comment delivery ever reaches the service.
+		t.github.addComment(101, "/merge", OWNER);
+		await until(() => t.steps(1).includes("merged"), "the periodic merge");
+		assert.deepEqual(t.github.state.merges, [{ number: 101, sha: pull.head.sha }]);
+	});
+});
+
 test("a /merge from another login does nothing", async () => {
 	await withService({}, async (t) => {
 		t.issue(1);

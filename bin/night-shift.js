@@ -12,6 +12,7 @@ import { createGateway, modelBaseUrl, redactingGateway } from "../src/gateway.js
 import { createJournal } from "../src/journal.js";
 import { createLog, createRedactor, hasKeyShape } from "../src/log.js";
 import { createModelProxy } from "../src/model-proxy.js";
+import { createPeriodicScan } from "../src/periodic.js";
 import { createModelClient } from "../src/models.js";
 import { assertFamilies, createReader } from "../src/reader.js";
 import { createRunner } from "../src/runner.js";
@@ -167,7 +168,8 @@ async function doctorSandbox({ env, stdout, stderr, deps = {} }) {
  * src/ask.js in. `deps` is for tests only; each part defaults to the real one:
  * `gateway` (the raw gateway, before the secret filter is put around it), `spriteEnv`, `coder`, `coderOptions`
  * (passed to createCoder), `reader`, `runnerOptions` (passed to createRunner), `retry`, `logWrite`, `wakeOptions`
- * (passed to createWake) and `onListening({ app, runner, port, close, recovery, startup })`. With `onListening`, serve
+ * (passed to createWake), `scanIntervalMs` (the periodic owner-command scan's wait) and
+ * `onListening({ app, runner, port, close, recovery, startup })`. With `onListening`, serve
  * installs no signal handlers.
  */
 async function serve({ env, stdout, hooks, deps = {} }) {
@@ -201,6 +203,7 @@ async function serve({ env, stdout, hooks, deps = {} }) {
 	let recovery;
 	let port;
 	let startupRelease;
+	let askAndMerge;
 	const spriteEnv = deps.spriteEnv ?? createSpriteEnv({ redact });
 	// A Sprite sleeps once no request is open. After a restore nothing holds it between the start and the runner's own
 	// heartbeat, so the start-up work holds it too.
@@ -218,7 +221,8 @@ async function serve({ env, stdout, hooks, deps = {} }) {
 				...deps.coderOptions,
 			});
 		// The owner's yes or no is read from the pull request. Mail is not part of the first version.
-		const ask = hooks ? null : createAskAndMerge({ gateway, config, log, journal, retry: deps.retry, redact });
+		askAndMerge = hooks ? null : createAskAndMerge({ gateway, config, log, journal, retry: deps.retry, redact });
+		const ask = askAndMerge;
 		// The runner checks that the reader's model family differs from the coder's, and refuses to start if not.
 		runner = createRunner({
 			config,
@@ -274,9 +278,29 @@ async function serve({ env, stdout, hooks, deps = {} }) {
 		.then(() => app.queue.idle())
 		.finally(startupRelease);
 
+	// A lost webhook leaves an owner command unseen until the next start. The scan is chained rather than
+	// interval-driven: one timer is outstanding at a time, so a frozen Sprite wakes to one late scan, not a burst.
+	const periodic = askAndMerge
+		? createPeriodicScan({
+				intervalMs: deps.scanIntervalMs ?? 10 * minute,
+				log,
+				scan: async () => {
+					if (runner.halted()) return;
+					const release = await wake.hold();
+					try {
+						await askAndMerge.scan();
+					} finally {
+						await release();
+					}
+				},
+			})
+		: null;
+
 	const close = async () => {
+		periodic?.stop();
 		app.server.closeAllConnections?.();
 		await app.close();
+		await periodic?.idle();
 		await proxy?.close();
 	};
 	if (deps.onListening) {
