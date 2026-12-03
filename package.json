@@ -13,6 +13,7 @@
 		"node": ">=22"
 	},
 	"scripts": {
+		"prepare": "node scripts/secret-scan/install-hook.mjs",
 		"test": "node --test \"test/**/*.test.js\"",
 		"test:sandbox": "node --test test/integration/sandbox.linux.js"
 	}
