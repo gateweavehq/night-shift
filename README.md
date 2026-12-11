@@ -207,6 +207,19 @@ would stay in the Sprite and in its checkpoints. Where a tool needs a key variab
 
 Then label an issue.
 
+## For AI agents (NO_DNA)
+
+[NO_DNA](https://no-dna.org) is one variable that says the operator is not a human. When `NO_DNA` is set
+and not empty, `doctor` and `setup` print one JSON object on stdout and write errors as JSON on stderr.
+Neither command ever prompts. Pass `--json` to get the same without the variable, or `--no-json` to get
+the text back even when it is set.
+
+- `doctor`: `{"ok":true,"problems":[],"sandbox":{"ok":true,"checks":[{"name":"...","ok":true,"detail":"..."}]}}`.
+  The sandbox part is `{"skipped":"reason"}` when the self-test did not run. The exit code is the same as in text mode.
+- `setup`: `{"ok":true,"configPath":"...","secretPath":"...","newSecret":true,"newService":true,"webhookUrl":"...","sandbox":[...],"next":[...]}`.
+  The webhook secret is never in it; `next` holds the `gh` command that sends it to GitHub over a pipe.
+  A failure is `{"ok":false,"error":"..."}` on stderr, with exit code 1, or 2 for wrong arguments.
+
 ## How the ask works
 
 GitHub is the truth, and a webhook is only a hint to look. Before Night Shift claims an issue, it reads
