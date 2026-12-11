@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { main as binMain } from "../bin/night-shift.js";
+import { main as binMain, unexpectedFailureLine } from "../bin/night-shift.js";
 import { noDna, outputMode } from "../src/no-dna.js";
 import { main as setupMain } from "../src/setup.js";
 
@@ -196,4 +196,21 @@ test("an unknown command is a JSON error in JSON mode and the old text otherwise
 	const plain = sink();
 	assert.equal(await binMain(["nonsense"], { env: {}, stdout: sink(), stderr: plain }), 2);
 	assert.equal(plain.text(), "usage: night-shift <serve|doctor|setup>\n");
+});
+
+test("an unexpected doctor or setup failure stays machine-readable under NO_DNA", () => {
+	const error = new Error("disk vanished");
+	const json = JSON.parse(unexpectedFailureLine(error, ["doctor"], { NO_DNA: "1" }));
+	assert.equal(json.ok, false);
+	assert.equal(json.error, "disk vanished");
+
+	// An explicit --json asks for the machine contract without NO_DNA.
+	assert.equal(JSON.parse(unexpectedFailureLine(error, ["setup", "--json"], {})).ok, false);
+
+	// The human forms are unchanged: plain text, and --no-json wins over NO_DNA.
+	assert.equal(unexpectedFailureLine(error, ["doctor"], {}), "night-shift: disk vanished\n");
+	assert.equal(unexpectedFailureLine(error, ["doctor", "--no-json"], { NO_DNA: "1" }), "night-shift: disk vanished\n");
+
+	// serve is a service, outside the one-shot contract: text even under NO_DNA.
+	assert.equal(unexpectedFailureLine(error, ["serve"], { NO_DNA: "1" }), "night-shift: disk vanished\n");
 });

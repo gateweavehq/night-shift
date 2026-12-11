@@ -353,6 +353,17 @@ export async function main(argv, { env = process.env, stdout = process.stdout, s
 	return 2;
 }
 
+/**
+ * The line an unexpected failure leaves behind. The one-shot commands keep their machine contract even
+ * when the failure is nothing the command planned for: under NO_DNA a doctor or setup crash is one JSON
+ * object on stderr, so a script never has to parse a human sentence. `serve` is a service, not a one-shot
+ * operation; its failures keep the text form either way.
+ */
+export function unexpectedFailureLine(error, argv, env = process.env) {
+	const machine = ["doctor", "setup"].includes(argv[0]) && outputMode(argv, env).json;
+	return machine ? `${JSON.stringify({ ok: false, error: error.message })}\n` : `night-shift: ${error.message}\n`;
+}
+
 const entry = process.argv[1] ? realpathSync(resolve(process.argv[1])) : "";
 if (entry === realpathSync(fileURLToPath(import.meta.url))) {
 	main(process.argv.slice(2)).then(
@@ -360,7 +371,7 @@ if (entry === realpathSync(fileURLToPath(import.meta.url))) {
 			if (code !== null) process.exitCode = code;
 		},
 		(error) => {
-			process.stderr.write(`night-shift: ${error.message}\n`);
+			process.stderr.write(unexpectedFailureLine(error, process.argv.slice(2)));
 			process.exitCode = 1;
 		},
 	);
