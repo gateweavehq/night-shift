@@ -9,6 +9,7 @@ import { realpathSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { configPaths } from "./config.js";
+import { outputMode } from "./no-dna.js";
 import { setupSandbox } from "./sandbox.js";
 import { defaultRun } from "./sprite.js";
 
@@ -169,6 +170,7 @@ export async function setup(
 		bin = BIN,
 		platform = process.platform,
 		sandboxSetup = platform === "linux" ? setupSandbox : null,
+		json = false,
 	} = {},
 ) {
 	refuseEmptyValues(options);
@@ -218,7 +220,13 @@ export async function setup(
 
 	const base = String(options.url ?? env.NIGHT_SHIFT_PUBLIC_URL ?? "").replace(/\/+$/, "");
 	const webhookUrl = `${base || "https://<your-sprite-url>"}/webhook`;
-	stdout.write(
+	const gh = [
+		`  ${secretPipe(secretPath)} | gh api repos/${config.repo}/hooks \\`,
+		`    -f name=web -f "config[url]=${webhookUrl}" -f "config[content_type]=json" \\`,
+		`    -F "config[secret]=@-" -f "events[]=issues" -f "events[]=issue_comment"`,
+	];
+	// In JSON mode the caller prints one object from the result, so nothing is written here.
+	if (!json) stdout.write(
 		[
 			`night-shift: config written to ${configPath}`,
 			newSecret ? `night-shift: webhook secret created at ${secretPath} (not shown)` : `night-shift: webhook secret kept at ${secretPath} (not shown)`,
@@ -231,9 +239,7 @@ export async function setup(
 			"Give GitHub the secret without printing it. Run this on your own machine, where `gh` is signed in.",
 			"It reads the secret from the Sprite over a pipe and never shows it. The webhook is active by default:",
 			"",
-			`  ${secretPipe(secretPath)} | gh api repos/${config.repo}/hooks \\`,
-			`    -f name=web -f "config[url]=${webhookUrl}" -f "config[content_type]=json" \\`,
-			`    -F "config[secret]=@-" -f "events[]=issues" -f "events[]=issue_comment"`,
+			...gh,
 			"",
 			"Or paste the secret in the webhook form on GitHub, copying it from the pipe to your clipboard instead of the screen.",
 			"",
@@ -241,7 +247,7 @@ export async function setup(
 			.filter((line, index, all) => !(line === "" && all[index - 1] === ""))
 			.join("\n"),
 	);
-	return { configPath, secretPath, config, newSecret, newService, webhookUrl };
+	return { configPath, secretPath, config, newSecret, newService, webhookUrl, sandbox: sandboxLines, next: gh.map((line) => line.trim()) };
 }
 
 const USAGE = `usage: night-shift setup --repo OWNER/NAME --owner-login LOGIN [options]
@@ -256,23 +262,30 @@ const USAGE = `usage: night-shift setup --repo OWNER/NAME --owner-login LOGIN [o
 `;
 
 /** The command line. Resolves with the exit code: 0 done, 1 failed, 2 wrong arguments. */
-export async function main(argv, { stdout = process.stdout, stderr = process.stderr, ...deps } = {}) {
-	if (argv.includes("--help") || argv.includes("-h")) {
-		stdout.write(USAGE);
+export async function main(argv, { stdout = process.stdout, stderr = process.stderr, env = process.env, ...deps } = {}) {
+	const { json, rest } = outputMode(argv, env);
+	const refuse = (message) => (json ? `${JSON.stringify({ ok: false, error: message })}\n` : null);
+	if (rest.includes("--help") || rest.includes("-h")) {
+		stdout.write(json ? `${JSON.stringify({ ok: true, usage: USAGE })}\n` : USAGE);
 		return 0;
 	}
 	let options;
 	try {
-		options = parseSetupArgs(argv);
+		options = parseSetupArgs(rest);
 	} catch (error) {
-		stderr.write(`${error.message}\n${USAGE}`);
+		stderr.write(refuse(error.message) ?? `${error.message}\n${USAGE}`);
 		return 2;
 	}
 	try {
-		await setup(options, { ...deps, stdout });
+		const done = await setup(options, { ...deps, env, stdout, json });
+		if (json) {
+			const { configPath, secretPath, newSecret, newService, webhookUrl, sandbox, next } = done;
+			stdout.write(`${JSON.stringify({ ok: true, configPath, secretPath, newSecret, newService, webhookUrl, sandbox, next })}\n`);
+		}
 		return 0;
 	} catch (error) {
-		stderr.write(`night-shift setup: ${error.message.replace(/^setup: /, "")}\n`);
+		const message = `night-shift setup: ${error.message.replace(/^setup: /, "")}`;
+		stderr.write(refuse(message) ?? `${message}\n`);
 		return 1;
 	}
 }

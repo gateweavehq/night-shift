@@ -11,6 +11,7 @@ import { createCoder } from "../src/coder/index.js";
 import { createGateway, modelBaseUrl, redactingGateway } from "../src/gateway.js";
 import { createJournal } from "../src/journal.js";
 import { createLog, createRedactor, hasKeyShape } from "../src/log.js";
+import { outputMode } from "../src/no-dna.js";
 import { createModelProxy } from "../src/model-proxy.js";
 import { createPeriodicScan } from "../src/periodic.js";
 import { createModelClient } from "../src/models.js";
@@ -102,37 +103,41 @@ export async function startSandbox({ sandbox, modelBase, log, configPath, secret
  * `deps` is for tests: `platform`, `sandbox`, `gateway`, `createProxy`, `run`, `find`.
  * @returns {Promise<boolean>}
  */
-async function doctorSandbox({ env, stdout, stderr, deps = {} }) {
-	const say = (text) => stdout.write(`night-shift doctor: ${text}\n`);
-	const fail = (text) => stderr.write(`night-shift doctor: ${text}\n`);
+async function doctorSandbox({ env, stdout, stderr, deps = {}, json = false }) {
+	// In JSON mode nothing is written here: the checks are returned for the one object doctor prints.
+	const checks = [];
+	const say = (text) => {
+		if (!json) stdout.write(`night-shift doctor: ${text}\n`);
+	};
+	const fail = (text) => {
+		if (!json) stderr.write(`night-shift doctor: ${text}\n`);
+	};
+	const skip = (text) => {
+		say(text);
+		return { ok: true, sandbox: { skipped: text } };
+	};
+	const broke = (name, text) => {
+		fail(text);
+		checks.push({ name, ok: false, detail: text });
+		return { ok: false, sandbox: { ok: false, checks } };
+	};
 	const platform = deps.platform ?? process.platform;
 	let loaded;
 	try {
 		loaded = await loadConfig({ env });
 	} catch (error) {
-		if (platform !== "linux") {
-			say(`sandbox off on ${platform}, for development only`);
-			return true;
-		}
+		if (platform !== "linux") return skip(`sandbox off on ${platform}, for development only`);
 		// Before setup there is no service to protect yet.
-		if (error?.code === "ENOENT") {
-			say(`sandbox self-test not run: no config yet (${error.path ?? "config"}); run setup, then doctor again`);
-			return true;
-		}
-		fail(`sandbox self-test not run: the config could not be read (${error.message})`);
-		return false;
+		if (error?.code === "ENOENT") return skip(`sandbox self-test not run: no config yet (${error.path ?? "config"}); run setup, then doctor again`);
+		return broke("config read", `sandbox self-test not run: the config could not be read (${error.message})`);
 	}
 	let setting;
 	try {
 		setting = resolveSandboxSetting({ config: loaded.config, platform });
 	} catch (error) {
-		fail(error.message);
-		return false;
+		return broke("sandbox setting", error.message);
 	}
-	if (!setting.enabled) {
-		say(setting.warning);
-		return true;
-	}
+	if (!setting.enabled) return skip(setting.warning);
 	const paths = configPaths({ env });
 	const stateDir = dirname(resolve(paths.configPath));
 	const sandbox = deps.sandbox ?? createSandbox();
@@ -144,11 +149,15 @@ async function doctorSandbox({ env, stdout, stderr, deps = {} }) {
 		const modelBase = await modelBaseUrl({ config: loaded.config, env, gateway });
 		const { proxy, result } = await startSandbox({ sandbox, modelBase, log, ...paths, socketPath, createProxy: deps.createProxy, refuse: false });
 		await proxy.close();
-		for (const check of result.checks) (check.ok ? say : fail)(`sandbox ${check.ok ? "ok  " : "FAIL"} ${check.name} (${check.detail})`);
+		for (const check of result.checks) {
+			(check.ok ? say : fail)(`sandbox ${check.ok ? "ok  " : "FAIL"} ${check.name} (${check.detail})`);
+			checks.push({ name: check.name, ok: check.ok, detail: check.detail });
+		}
 		ok = result.ok;
 	} catch (error) {
 		ok = false;
 		fail(`sandbox self-test not run: ${error.message}`);
+		checks.push({ name: "the self-test ran", ok: false, detail: error.message });
 	}
 	const status = await binaryStatus({
 		coderKind: loaded.config.coder?.kind,
@@ -158,9 +167,10 @@ async function doctorSandbox({ env, stdout, stderr, deps = {} }) {
 	});
 	if (status) {
 		(status.ok ? say : fail)(status.line);
+		checks.push({ name: "coder binary", ok: status.ok, detail: status.line });
 		ok = ok && status.ok;
 	}
-	return ok;
+	return { ok, sandbox: { ok, checks } };
 }
 
 /**
@@ -318,12 +328,17 @@ async function serve({ env, stdout, hooks, deps = {} }) {
 
 export async function main(argv, { env = process.env, stdout = process.stdout, stderr = process.stderr, hooks, deps } = {}) {
 	const command = argv[0];
+	const { json } = outputMode(argv, env);
 	if (command === "doctor") {
 		const { ok, problems } = doctor({ env });
-		if (ok) stdout.write("night-shift doctor: ok\n");
-		for (const problem of problems) stderr.write(`night-shift doctor: ${problem}\n`);
-		const sandboxOk = await doctorSandbox({ env, stdout, stderr, deps: deps?.doctor });
-		return ok && sandboxOk ? 0 : 1;
+		if (!json) {
+			if (ok) stdout.write("night-shift doctor: ok\n");
+			for (const problem of problems) stderr.write(`night-shift doctor: ${problem}\n`);
+		}
+		const sandbox = await doctorSandbox({ env, stdout, stderr, deps: deps?.doctor, json });
+		const allOk = ok && sandbox.ok;
+		if (json) stdout.write(`${JSON.stringify({ ok: allOk, problems, sandbox: sandbox.sandbox })}\n`);
+		return allOk ? 0 : 1;
 	}
 	if (command === "setup") {
 		// The same code as `node src/setup.js`: it prints its own usage and returns the exit code.
@@ -333,7 +348,8 @@ export async function main(argv, { env = process.env, stdout = process.stdout, s
 		await serve({ env, stdout, hooks, deps });
 		return null; // keeps running
 	}
-	stderr.write("usage: night-shift <serve|doctor|setup>\n");
+	const usage = "usage: night-shift <serve|doctor|setup>";
+	stderr.write(json ? `${JSON.stringify({ ok: false, error: usage })}\n` : `${usage}\n`);
 	return 2;
 }
 
