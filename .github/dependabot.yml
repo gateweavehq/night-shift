@@ -1,0 +1,22 @@
+version: 2
+# Proposes updates once a week. Every entry waits 3 days after a release (the team's rule: no
+# version younger than 3 days), so it proposes nothing the rule would refuse. Security updates
+# are not held back by the wait. A major version comes by hand, in a reviewed pull request of its
+# own.
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 3
+    commit-message:
+      prefix: ci
+    groups:
+      actions:
+        patterns: ["*"]
+        update-types: [minor, patch]
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
+    open-pull-requests-limit: 5
