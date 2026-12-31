@@ -41,7 +41,7 @@ export function createQueue({ process: work, log, halted = () => false }) {
 				drained = new Promise((resolve) => {
 					release = resolve;
 				});
-				setImmediate(drain);
+				setImmediate(() => void drain());
 			}
 			return true;
 		},

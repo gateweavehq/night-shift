@@ -10,7 +10,9 @@ export function createPeriodicScan({ scan, intervalMs, log, setTimer = setTimeou
 	let active = Promise.resolve();
 
 	function schedule() {
-		timer = setTimer(tick, waitMs);
+		// The tick answers with its run, which a test's timer waits for; tick catches what can fail.
+		const arm = /** @type {(run: () => unknown, ms: number) => any} */ (setTimer);
+		timer = arm(tick, waitMs);
 		timer?.unref?.();
 	}
 

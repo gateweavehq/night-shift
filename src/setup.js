@@ -292,7 +292,5 @@ export async function main(argv, { stdout = process.stdout, stderr = process.std
 
 const entry = process.argv[1] ? realpathSync(resolve(process.argv[1])) : "";
 if (entry === realpathSync(fileURLToPath(import.meta.url))) {
-	main(process.argv.slice(2)).then((code) => {
-		process.exitCode = code;
-	});
+	process.exitCode = await main(process.argv.slice(2));
 }

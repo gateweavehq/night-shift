@@ -7,6 +7,8 @@ family read the diff, opens a pull request and asks its owner once before it mer
 ## Commands (Node 22 or later, no dependencies to install)
 
 - `npm test`: fakes only, no Sprite, network or keys.
+- `npm run lint`: Oxlint, faults only, with types. It fetches the pinned linter into `node_modules`
+  without writing it to the package; CI runs it in the test job.
 - `npm run test:sandbox`: the real sandbox. Needs Linux and passwordless sudo, and creates then removes
   the user `night-shift-coder`: not for a Sprite in use. Without them it skips, which is not a pass.
 - `npm install`: only wires the pre-commit secret scan into git. The scan needs `gitleaks` on `PATH`;

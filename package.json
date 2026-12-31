@@ -14,6 +14,7 @@
 	},
 	"scripts": {
 		"prepare": "node scripts/secret-scan/install-hook.mjs",
+    "lint": "npm install --no-save --no-package-lock --ignore-scripts --no-audit --no-fund oxlint@1.100.0 oxlint-tsgolint@7.1.2000 @types/node@22.20.8 && oxlint --deny-warnings",
 		"test": "node --test \"test/**/*.test.js\"",
 		"test:sandbox": "node --test test/integration/sandbox.linux.js"
 	}

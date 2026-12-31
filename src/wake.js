@@ -43,7 +43,7 @@ export function createWake({ spriteEnv, log, name = "night-shift-wake", expire =
 				return;
 			}
 		}
-		timer = setInterval(refresh, everyMs);
+		timer = setInterval(() => void refresh(), everyMs);
 		timer.unref?.();
 	}
 

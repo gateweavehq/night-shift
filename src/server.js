@@ -87,7 +87,7 @@ export function createServer({
 						bodyTimedOut = true;
 						log.info("request body timed out", request);
 						closeAfterResponse();
-						if (!res.headersSent) reply(res, 408, { error: "request body timed out" }, { close: true });
+						if (!res.headersSent) void reply(res, 408, { error: "request body timed out" }, { close: true });
 					}, bodyTimeoutMs)
 				: null;
 			req.once("end", stopBodyTimer);
@@ -111,7 +111,7 @@ export function createServer({
 				for await (const chunk of req) {
 					size += chunk.length;
 					if (size > maxBodyBytes) {
-						reply(res, 413, { error: "body too large" });
+						void reply(res, 413, { error: "body too large" });
 						serverClosing = true;
 						req.destroy();
 						return;
@@ -133,7 +133,7 @@ export function createServer({
 				return;
 			}
 			log.error("request failed", { ...request, error });
-			if (!res.headersSent) reply(res, 500, { error: "internal error" });
+			if (!res.headersSent) void reply(res, 500, { error: "internal error" });
 		}
 	});
 	// The timer above keeps Node's request deadline even for an upload answered before its body is read.

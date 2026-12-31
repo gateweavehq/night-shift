@@ -418,6 +418,7 @@ test("the self-test fails closed: no answer, a garbled answer or a missing check
 
 test("the self-test counts the answer only from a probe that exited cleanly, even when the answer is complete", () => {
 	const stdout = `${JSON.stringify(allHeld())}\n`;
+	/** @type {Array<[object, RegExp]>} */
 	const cases = [
 		[{ ...clean, timedOut: true, exitCode: null, signal: "SIGKILL" }, /not run: the self-test timed out/],
 		[{ ...clean, exitCode: 1 }, /not run: the self-test ended with exit 1/],

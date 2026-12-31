@@ -23,6 +23,11 @@ jobs:
         with:
           node-version: ${{ matrix.node }}
       - run: npm test
+      # Faults only, with types (.oxlintrc.json). The linter is installed here and nowhere else:
+      # the package keeps no dependencies. Once is enough for the matrix.
+      - name: lint
+        if: runner.os == 'Linux' && matrix.node == 24
+        run: npm run lint
       # The real sandbox: it creates a user and namespaces with sudo, so it runs only here, never in npm test.
       - name: sandbox integration test (Linux)
         if: runner.os == 'Linux'

@@ -69,21 +69,25 @@ export async function runBridge(argv, { spawn = nodeSpawn, start = startBridge, 
 		const finish = async (code) => {
 			if (done) return;
 			done = true;
-			await bridge.close();
-			resolve(code);
+			try {
+				await bridge.close();
+			} finally {
+				// The caller still gets the exit code when the close fails.
+				resolve(code);
+			}
 		};
 		try {
 			child = spawn(command, args, { stdio: "inherit", env: process.env });
 		} catch (error) {
 			stderr.write(`night-shift bridge: could not start ${command}: ${error.message}\n`);
-			finish(127);
+			void finish(127);
 			return;
 		}
 		child.on("error", (error) => {
 			stderr.write(`night-shift bridge: could not start ${command}: ${error.message}\n`);
-			finish(127);
+			void finish(127);
 		});
 		// A death on a signal is reported the way a shell does.
-		child.on("exit", (code, signal) => finish(code ?? 128 + (constants.signals[signal] ?? 0)));
+		child.on("exit", (code, signal) => void finish(code ?? 128 + (constants.signals[signal] ?? 0)));
 	});
 }
