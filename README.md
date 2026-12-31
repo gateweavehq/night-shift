@@ -330,7 +330,7 @@ answer. Today the comment is the only way to ask, and `/merge` and `/close` are 
   - a kernel escape is out of scope.
 - `npm test` uses fakes only. `npm run test:sandbox` runs the real sandbox on Linux with passwordless
   sudo; CI runs it on its Ubuntu runner.
-- The full threat model is in [`AGENTS.md`](AGENTS.md#threat-model).
+- The full threat model is in [`docs/design.md`](docs/design.md#threat-model).
 
 ## Development
 
@@ -338,7 +338,7 @@ answer. Today the comment is the only way to ask, and `/merge` and `/close` are 
 npm test
 ```
 
-The tests use fakes only: no Sprite, no network, no keys. See `AGENTS.md` for the layout and the
+The tests use fakes only: no Sprite, no network, no keys. See `docs/design.md` for the layout and the
 contracts between modules.
 
 ## Author
