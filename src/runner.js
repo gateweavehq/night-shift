@@ -306,7 +306,7 @@ function quietly(write) {
  * @param {{ info: Function, warn: Function, error: Function }} deps.log
  * @param {string} deps.dataDir where the working copies and saved changes live; it must be on the
  *   disk a checkpoint covers
- * @param {{ afterPullRequest?: Function, onIssueComment?: Function }} [deps.hooks] see AGENTS.md
+ * @param {{ afterPullRequest?: Function, onIssueComment?: Function }} [deps.hooks] see docs/design.md
  * @param {(text: string) => string} [deps.redact] cleans every text that reaches the ledger or a pull request, before
  *   it is cut to length: the webhook secret and key shapes (from `createRedactor` in src/log.js). Key shapes only by default.
  * @param {object} [deps.retry] `{ delays, sleep }` for GitHub calls
