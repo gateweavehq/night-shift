@@ -84,7 +84,7 @@ export function verifySignature(secret, rawBody, header) {
 	return given.length === expected.length && timingSafeEqual(given, expected);
 }
 
-const NO_WAKE = { hold: async () => () => {} };
+const NO_WAKE = { hold: async () => async () => {} };
 
 function first(value) {
 	return Array.isArray(value) ? value[0] : value;
@@ -184,7 +184,7 @@ export function createWebhookHandler({ secret, label, repo, queue, onComment = a
 					response.body.queued = added;
 					log.info("issue queued", { issue: number, delivery: deliveryId, alreadyQueued: !added });
 					// The queue goes on to the next waiting issue before it is idle, so back-to-back issues share one task.
-					Promise.resolve(queue.idle()).finally(release);
+					void Promise.resolve(queue.idle()).finally(release);
 				},
 			};
 		}

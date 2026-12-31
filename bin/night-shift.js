@@ -289,7 +289,7 @@ async function serve({ env, stdout, hooks, deps = {} }) {
 	// interval-driven: one timer is outstanding at a time, so a frozen Sprite wakes to one late scan, not a burst.
 	let closing = false;
 	let periodic = null;
-	startupScan.then(() => {
+	void startupScan.then(() => {
 		if (closing || !askAndMerge) return;
 		periodic = createPeriodicScan({
 			intervalMs: deps.scanIntervalMs ?? 10 * minute,
@@ -320,7 +320,14 @@ async function serve({ env, stdout, hooks, deps = {} }) {
 		return;
 	}
 	const stop = () => {
-		close().then(() => process.exit(0));
+		// A failed close must still end the process.
+		close().then(
+			() => process.exit(0),
+			(error) => {
+				log.error("close failed", { error });
+				process.exit(1);
+			},
+		);
 	};
 	process.once("SIGTERM", stop);
 	process.once("SIGINT", stop);

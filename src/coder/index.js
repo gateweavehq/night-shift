@@ -222,7 +222,7 @@ export function runProcess({ command, args, cwd, env, spawn = nodeSpawn, wallClo
 			exit = { exitCode, signal };
 			if (!timedOut) finish(exit);
 		});
-		timer = setTimeout(async () => {
+		const expire = async () => {
 			timedOut = true;
 			// A grandchild may hold the pipes open, so do not wait for "close".
 			child.stdout.destroy();
@@ -236,7 +236,8 @@ export function runProcess({ command, args, cwd, env, spawn = nodeSpawn, wallClo
 			// An injected `kill` may answer with a plain boolean.
 			const stopped = typeof outcome === "object" && outcome !== null ? outcome.stopped : outcome === true;
 			finish(stopped ? exit : { ...exit, cleanupFailed: true, error: outcome?.detail ?? NOT_STOPPED });
-		}, wallClockMs);
+		};
+		timer = setTimeout(() => void expire(), wallClockMs);
 	});
 }
 

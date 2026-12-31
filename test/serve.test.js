@@ -64,6 +64,7 @@ async function startService({ coderKind = "edit-loop", configExtra = {}, deps: e
 	// `github` is a GitHub that outlives this service, as GitHub does when the service restarts.
 	const github = sharedGithub ?? createFakeGithub({ agentLogin: OWNER, issues, hexShas: true });
 	// A read of a pull request that a test holds back until it says so.
+	/** @type {{ gate: Promise<unknown> | null, reads: number }} */
 	const held = { gate: null, reads: 0 };
 	const gatewayOf = baseUrl ? { call: github.call, baseUrl } : github;
 	const script = { coder: [], tests: [], reviews: [] };
@@ -425,12 +426,13 @@ function fakeClaude(captured) {
 		const child = new EventEmitter();
 		child.stdout = new EventEmitter();
 		child.stderr = new EventEmitter();
-		setImmediate(async () => {
+		const answer = async () => {
 			captured.push({ command, env: options.env });
 			await writeFile(path.join(options.cwd, "src", "app.js"), "export const value = 2;\n");
 			child.stdout.emit("data", JSON.stringify({ type: "result", is_error: false, result: "Changed the value." }));
 			child.emit("close", 0, null);
-		});
+		};
+		setImmediate(() => void answer());
 		return child;
 	};
 }

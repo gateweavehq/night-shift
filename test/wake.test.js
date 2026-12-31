@@ -179,7 +179,7 @@ test("a delivery is recorded and started in one step, so a restore cannot come b
 		has: (id) => ids.has(id),
 		add(id) {
 			ids.add(id);
-			Promise.resolve().then(() => {
+			void Promise.resolve().then(() => {
 				halted = true;
 			});
 		},

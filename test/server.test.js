@@ -136,7 +136,7 @@ test("a queued timeout answer reaches the wire before close, and its late body n
 				);
 				// The body finishes while the first answer keeps the 408 queued.
 				setTimeout(() => socket.write("x".repeat(993)), 45);
-				setTimeout(double.releaseFirst, 90);
+				setTimeout(() => double.releaseFirst(), 90);
 			});
 			socket.on("data", (chunk) => {
 				data += chunk;
@@ -173,7 +173,7 @@ test("a queued 404 or 405 answer closes instead of draining its upload", async (
 						"POST /webhook HTTP/1.1\r\nhost: 127.0.0.1\r\ncontent-length: 2\r\n\r\n{}" +
 							`${method} ${path} HTTP/1.1\r\nhost: 127.0.0.1\r\ncontent-length: 1000\r\n\r\npartial`,
 					);
-					setTimeout(double.releaseFirst, 60);
+					setTimeout(() => double.releaseFirst(), 60);
 				});
 				socket.on("data", (chunk) => {
 					data += chunk;

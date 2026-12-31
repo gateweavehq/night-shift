@@ -307,7 +307,7 @@ export async function runTests({
 			if (!timedOut) finish(code);
 		});
 
-		timer = setTimeout(async () => {
+		const expire = async () => {
 			timedOut = true;
 			let killed;
 			try {
@@ -329,6 +329,7 @@ export async function runTests({
 			else if (!closed) cleanup = { confirmed: false, detail: `the process was still open ${graceMs} ms after the kill` };
 			else cleanup = { confirmed: true };
 			finish(null);
-		}, timeoutMs);
+		};
+		timer = setTimeout(() => void expire(), timeoutMs);
 	});
 }

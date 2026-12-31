@@ -185,7 +185,7 @@ function createHeartbeat({ spriteEnv, name, expire, everyMs, log }) {
 				log.warn("heartbeat could not start", { error });
 				return;
 			}
-			timer = setInterval(beat, everyMs);
+			timer = setInterval(() => void beat(), everyMs);
 			timer.unref?.();
 		},
 		// Safe to call twice. It is called before a restore, so nothing is left to do after one.

@@ -1,0 +1,13 @@
+{
+  // For the linter's types only. Nothing is compiled: the code is plain JavaScript.
+  "compilerOptions": {
+    "target": "es2024",
+    "module": "nodenext",
+    "moduleResolution": "nodenext",
+    "allowJs": true,
+    "noEmit": true,
+    "strict": true,
+    "types": ["node"]
+  },
+  "include": ["bin", "src", "scripts", "test"]
+}

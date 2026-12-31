@@ -1,0 +1,35 @@
+{
+  // Faults only, with types: promises, comparisons and code that cannot run. No style rules.
+  "plugins": ["typescript"],
+  "categories": { "correctness": "off" },
+  "options": { "typeAware": true },
+  "rules": {
+    "typescript/await-thenable": "error",
+    // node:test's test() and its hooks answer with a promise the runner itself waits for.
+    "typescript/no-floating-promises": [
+      "error",
+      {
+        "allowForKnownSafeCalls": [
+          {
+            "from": "package",
+            "package": "node:test",
+            "name": ["test", "describe", "it", "suite", "before", "after", "beforeEach", "afterEach"]
+          }
+        ]
+      }
+    ],
+    "typescript/no-implied-eval": "error",
+    "typescript/no-misused-promises": "error",
+    "typescript/no-misused-spread": "error",
+    "typescript/no-unsafe-enum-comparison": "error",
+    "eslint/no-unreachable": "error"
+  },
+  "overrides": [
+    // HTTP servers answer from an async handler: the service's handler catches what can fail and
+    // answers 500, and the fake gateway's failures are meant to fail its test.
+    {
+      "files": ["src/server.js", "test/fakes/fake-gateway.js"],
+      "rules": { "typescript/no-misused-promises": "off" }
+    }
+  ]
+}
