@@ -34,6 +34,7 @@ Merging, updating or setting up a Sprite, connector policies and keys, spending 
 - Read how a tool behaves in the version in use; do not write it from memory. Say what was not checked.
 - This repository is public: no secret, account id, email address or internal tracker key in code,
   tests, docs, logs or commits. Test keys look fake, like `sk-test-not-a-key`.
+- Commits, pull requests and comments carry no AI attribution: no `Co-authored-by` trailer naming an AI and no "Generated with" line.
 - English, short plain sentences. Comment why, not what. If a shape in `docs/design.md` changes, update it and say
   so in the pull request.
 - Team rules are in gateweavehq/bench `RULES.md`. Where they name other tools (Bun, Vitest,
